@@ -675,8 +675,15 @@
             }
         });
         loadPrintJobs();
+        loadPrinterActions();
         stopPrinterPolling();
-        printerTimer = setInterval(() => { loadPrinters(); loadPrintJobs(); }, 5000);
+        // Nothing is fetched while the tab is hidden
+        printerTimer = setInterval(() => {
+            if (document.hidden) return;
+            loadPrinters();
+            loadPrintJobs();
+            loadPrinterActions();
+        }, 5000);
         cameraTimer = setInterval(() => camera.refresh(printers), 2000);
     }
 
@@ -699,6 +706,7 @@
     });
 
     let printJobs = [];
+    let printerActions = [];
     let busyPrinter = '';
 
     // Sending sliced files to a printer, so nobody has to switch wifi
@@ -722,6 +730,8 @@
     let startLevel = true;
     let startFlow = false;
     let startTimelapse = false;
+    // The sender's word that the plate is empty; a P1S cannot tell
+    let startPlateClear = false;
 
     const BED_TYPES = [
         { value: 'textured_plate', label: 'Textured PEI' },
@@ -749,6 +759,7 @@
         startLevel = true;
         startFlow = false;
         startTimelapse = false;
+        startPlateClear = false;
 
         // Default to the first loaded AMS slot, or the external spool when
         // there is no AMS fitted
@@ -786,6 +797,10 @@
             showMessage('Choose a file to print', 'error');
             return;
         }
+        if (!startPlateClear) {
+            showMessage('Confirm the plate is clear first - check the camera picture', 'error');
+            return;
+        }
 
         const bed = BED_TYPES.find((b) => b.value === startBed)?.label || startBed;
         const useAMS = startSpool !== 'external';
@@ -819,7 +834,8 @@
                     ams_slot: slot,
                     bed_levelling: startLevel,
                     flow_cali: startFlow,
-                    timelapse: startTimelapse
+                    timelapse: startTimelapse,
+                    plate_clear: startPlateClear
                 })
             });
             if (!response) return;
@@ -933,7 +949,9 @@
             // progress bar matters
             const result = await new Promise((resolve) => {
                 const xhr = new XMLHttpRequest();
-                xhr.open('POST', `/api/printers/${printer.id}/files`);
+                // The name goes ahead of the file, so a taken or bad name is
+                // refused before the whole file has been uploaded
+                xhr.open('POST', `/api/printers/${printer.id}/files?name=${encodeURIComponent(file.name)}`);
                 xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
                 xhr.upload.onprogress = (e) => {
                     if (e.lengthComputable) {
@@ -1032,6 +1050,33 @@
     let showAllJobs = false;
     $: jobPrinters = [...new Set(printJobs.map((j) => j.printer_name).filter(Boolean))].sort();
     $: shownJobs = jobPrinter ? printJobs.filter((j) => j.printer_name === jobPrinter) : printJobs;
+
+    async function loadPrinterActions() {
+        const response = await apiFetch('/api/admin/printer-actions?limit=50');
+        if (response && response.ok) {
+            printerActions = await response.json();
+        }
+    }
+
+    const ACTION_LABELS = {
+        start: 'Started a print',
+        stop: 'Stopped',
+        pause: 'Paused',
+        resume: 'Resumed',
+        light: 'Light',
+        upload: 'Sent a file',
+        'delete-file': 'Deleted a file',
+        'clear-files': 'Cleared all files',
+        'access-code': 'Changed the access code'
+    };
+    const ACTION_VERBS = { stop: 'Stopped', pause: 'Paused', resume: 'Resumed', start: 'Started' };
+    function lastActionText(printer) {
+        const verb = ACTION_VERBS[printer.last_action] || 'Last changed';
+        const at = printer.last_action_at
+            ? ` at ${new Date(printer.last_action_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+            : '';
+        return `${verb} by ${printer.last_action_by}${at}`;
+    }
 
     async function loadPrintJobs() {
         const response = await apiFetch('/api/admin/print-jobs');
@@ -1140,7 +1185,7 @@
 
     // Tabler badge colour for a printer state and a print log result
     const STATE_BADGE = { running: 'blue', failed: 'red', paused: 'yellow', finished: 'green', idle: 'secondary', offline: 'secondary' };
-    const RESULT_BADGE = { finished: 'green', failed: 'red', stopped: 'orange', running: 'blue' };
+    const RESULT_BADGE = { finished: 'green', failed: 'red', stopped: 'orange', running: 'blue', interrupted: 'yellow' };
 
     function formatRemaining(minutes) {
         if (!minutes || minutes <= 0) return '';
@@ -1923,6 +1968,7 @@
                                                 <div class="d-flex align-items-center gap-1 mb-2 min-w-0" title={printer.file_name}>
                                                     <IconFile size={16} class="icon text-secondary flex-shrink-0" />
                                                     <span class="text-truncate">{printer.file_name}</span>
+                                                    {#if printer.sent_by}<span class="text-nowrap text-secondary small">· sent by {printer.sent_by}</span>{/if}
                                                 </div>
                                             {/if}
 
@@ -2169,17 +2215,22 @@
                                                     </div>
 
                                                     <div class="alert alert-warning py-2 my-3" role="alert">
-                                                        Check the camera above: the plate must be clear and the plate type must match what you chose.
+                                                        <label class="form-check mb-0">
+                                                            <input class="form-check-input" type="checkbox" bind:checked={startPlateClear} />
+                                                            <span class="form-check-label">
+                                                                I have checked the camera above (or the printer): the plate is clear and matches what I chose.
+                                                            </span>
+                                                        </label>
                                                     </div>
 
-                                                    <button type="button" class="btn btn-primary w-100" on:click={() => startPrint(printer)} disabled={starting === printer.id || !startFile}>
+                                                    <button type="button" class="btn btn-primary w-100" on:click={() => startPrint(printer)} disabled={starting === printer.id || !startFile || !startPlateClear}>
                                                         <IconPlay size={18} class="icon" />{starting === printer.id ? 'Starting...' : 'Start print'}
                                                     </button>
                                                 </div>
                                             {/if}
 
                                             {#if printer.last_action_by}
-                                                <p class="small text-secondary mt-3 mb-0">Last stopped by {printer.last_action_by}</p>
+                                                <p class="small text-secondary mt-3 mb-0">{lastActionText(printer)}</p>
                                             {/if}
                                         {/if}
                                     </div>
@@ -2193,7 +2244,7 @@
                     <div class="card-header flex-wrap gap-2">
                         <div class="me-auto">
                             <h3 class="card-title">Print log</h3>
-                            <p class="card-subtitle">Recorded automatically from the printers; nobody fills in a form. Whose print it is comes from the file name.</p>
+                            <p class="card-subtitle">Recorded automatically from the printers. "Sent by" is known for files sent through this site; for others, go by the file name.</p>
                         </div>
                         <div class="d-flex gap-2">
                             <select class="form-select form-select-sm w-auto" bind:value={jobPrinter} aria-label="Show prints from">
@@ -2218,6 +2269,7 @@
                                         <th>When</th>
                                         <th>Printer</th>
                                         <th>File</th>
+                                        <th>Sent by</th>
                                         <th>Duration</th>
                                         <th>Result</th>
                                     </tr>
@@ -2231,6 +2283,7 @@
                                             </td>
                                             <td class="text-nowrap">{job.printer_name}</td>
                                             <td class="file-cell"><div class="text-truncate" title={job.file_name}>{job.file_name || '(unnamed)'}</div></td>
+                                            <td class="text-nowrap">{job.sent_by || '—'}</td>
                                             <td class="text-nowrap tabular">{jobDuration(job)}</td>
                                             <td><span class="badge bg-{RESULT_BADGE[job.result] || 'secondary'}-lt">{jobResult(job)}</span></td>
                                         </tr>
@@ -2245,6 +2298,50 @@
                                 </button>
                             </div>
                         {/if}
+                    {/if}
+                </div>
+
+                <div class="card mt-3">
+                    <div class="card-header">
+                        <div>
+                            <h3 class="card-title">Printer actions</h3>
+                            <p class="card-subtitle">Who started, stopped, sent or deleted what from this site. The latest 50.</p>
+                        </div>
+                    </div>
+                    {#if printerActions.length === 0}
+                        <div class="empty">
+                            <p class="empty-title">Nothing recorded yet.</p>
+                        </div>
+                    {:else}
+                        <div class="table-responsive">
+                            <table class="table table-vcenter card-table">
+                                <thead>
+                                    <tr>
+                                        <th>When</th>
+                                        <th>Printer</th>
+                                        <th>Who</th>
+                                        <th>What</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {#each printerActions as action (action.id)}
+                                        <tr>
+                                            <td class="text-nowrap tabular">
+                                                {new Date(action.created_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}
+                                                {new Date(action.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                            </td>
+                                            <td class="text-nowrap">{action.printer_name}</td>
+                                            <td class="text-nowrap">{action.user_name}</td>
+                                            <td class="file-cell">
+                                                <div class="text-truncate" title={action.detail}>
+                                                    {ACTION_LABELS[action.action] || action.action}{action.detail ? `: ${action.detail}` : ''}
+                                                </div>
+                                            </td>
+                                        </tr>
+                                    {/each}
+                                </tbody>
+                            </table>
+                        </div>
                     {/if}
                 </div>
             {/if}
