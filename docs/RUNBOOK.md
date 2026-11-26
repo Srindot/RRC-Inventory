@@ -1,4 +1,4 @@
-# 🛠️ RRC Inventory - Maintainer Runbook
+# RRC Inventory - Maintainer Runbook
 
 For whoever looks after the server next. The lab has few maintainers and students move
 on, so this is written to be followed without the person who wrote it. The
@@ -6,7 +6,7 @@ on, so this is written to be followed without the person who wrote it. The
 
 ---
 
-## 📦 What runs where
+## What runs where
 
 Everything runs with Docker Compose on one machine (`docker-compose.yml`):
 
@@ -26,7 +26,7 @@ Data lives in named volumes, which survive stops, reboots and rebuilds:
 | `caddy_data` | The HTTPS certificate authority (keep it, or every device must re-trust a new one) |
 | `caddy_config` | Caddy's own state |
 
-> ⚠️ Never run `docker compose down -v` - it deletes the volumes. `./stop.sh` is safe.
+> **Warning:** never run `docker compose down -v` - it deletes the volumes. `./stop.sh` is safe.
 
 Settings live in `.env` (copied from `.env.example`, never committed): database password,
 first admin login, `SITE_HOST`, `ALLOWED_ORIGINS`, `PRINTERS`, `TZ`. The site is only
@@ -34,7 +34,7 @@ reachable on the IIIT network (wifi@iiith or OpenVPN).
 
 ---
 
-## 🚀 First install
+## First install
 
 1. Install Docker and Docker Compose. Add the user that will run the system to the
    `docker` group.
@@ -52,7 +52,7 @@ Moving to a new machine: do steps 1-4, copy `.env` and a backup archive over, th
 
 ---
 
-## ⬆️ Upgrading
+## Upgrading
 
 ```bash
 ./backup.sh            # always first - this is your undo
@@ -73,44 +73,44 @@ Everyone else signs up fresh at `/register`.
 
 ---
 
-## 🖱️ Day-to-day tasks
+## Day-to-day tasks
 
 Most of this is on the **Admin** page (the Admin link appears once you log in with
 management access); threads are on the **Threads** page. Users only see the tabs their
 permissions allow.
 
 ### Check what needs doing
-Open **📊 Dashboard**. **Needs you** lists only things you can act on (sign-ups, approvals,
+Open **Dashboard**. **Needs you** lists only things you can act on (sign-ups, approvals,
 thread access requests, overdue loans, reported problems, unconfirmed tracked items, fewer
 than two Server Admins), each linking to where you deal with it. An empty list means
 nothing is waiting. There is nothing to set up.
 
 ### Approve a sign-up
-**Admin → 👥 Users → Waiting for approval**: check the group they picked (change it in the
-dropdown if wrong), then **✓ Approve**. **Reject** disables the account.
+**Admin → Users & groups → Waiting for approval**: check the group they picked (change it in the
+dropdown if wrong), then **Approve**. **Reject** disables the account.
 
 ### Reset a forgotten password
-There is no email. **Admin → 👥 Users → Everyone → Reset password** on their row, type a
+There is no email. **Admin → Users & groups → Everyone → Reset password** on their row, type a
 temporary password (8+ characters), tell them in person, and ask them to change it on their
 **Account** page. Resetting logs them out everywhere.
 
 ### Make someone a Lab Admin
 
 Lab Admins are the designated people who sign off on robot bookings, threads' robot access
-and loans, and look after the hardware (inventory, printers, robots). **Admin → 👥 Users → Everyone**: set their
+and loans, and look after the hardware (inventory, printers, robots). **Admin → Users & groups → Everyone**: set their
 group dropdown to **Lab Admin**. Profs don't sign off; give an individual the approve
 permissions under **Access** only if you really mean it.
 
 ### Make someone a Server Admin
-**Admin → 👥 Users → Everyone**: set their group dropdown to **Server Admin**. You cannot
+**Admin → Users & groups → Everyone**: set their group dropdown to **Server Admin**. You cannot
 change your own account, so another admin has to change yours.
 
-> 🔑 **Keep at least two Server Admins at all times.** If the only one leaves, nobody can
+> **Keep at least two Server Admins at all times.** If the only one leaves, nobody can
 > approve sign-ups or reset passwords. Before you hand over, make your successor a Server
 > Admin and check they can log in.
 
 ### Change what a group can do, or give one person extra access
-- Whole group: **Admin → 👥 Users → Groups** grid, tick or untick.
+- Whole group: **Admin → Users & groups → Groups** grid, tick or untick.
 - One person: **Access** on their row, then grant or revoke individual permissions.
 
 Defaults: Student and Intern borrow, book mocap and mech, and send prints. Prof adds *own
@@ -119,7 +119,7 @@ for others. Lab Admin adds approving robot bookings and loans and managing inven
 printers and bookings. Server Admin has everything.
 
 ### Set up a robot
-**Admin → Bookings → 🦾 Robots and labs → + Add robot**:
+**Admin → Bookings → Robots and labs → + Add robot**:
 - **Name** (e.g. "UR5 #1") and **Id** (e.g. `ur5-1`, lowercase; it cannot be changed later).
 - **Lab**: Mech Lab or Mocap Lab.
 - **Only research threads with access can book it** - tick this for robots booked by
@@ -131,7 +131,7 @@ To retire a robot, **Edit** it and untick **Bookable**.
 ### Create a thread and add members
 A prof (or anyone with *create research threads*): **Threads** page → create the thread
 with a name and description. You are its lead. Add or remove members on the thread card,
-then ask for access to the robots it needs; a lab admin gets a 🔔 notification.
+then ask for access to the robots it needs; a lab admin gets a notification.
 
 ### Sign off a thread's robot access, set weekly hours, or withdraw it
 Lab Admins (*approve robot bookings*): **Threads** page → **Waiting for your sign-off**.
@@ -145,17 +145,17 @@ Admins can also edit or deactivate any thread there.
 A person cannot borrow or book while either is true:
 - **A loan 7+ days overdue.** Best: they answer the notice on their **Account** page (still
   using / returned / lost). If they can't: **Admin →** the lab's tab → that loan →
-  **📅 Extend**, or **❓ Can't Find This Item** if it is really gone.
+  **Extend**, or **Can't Find This Item** if it is really gone.
 - **Two no-shows in 30 days.** If a report was wrong, someone with *manage bookings*
   opens that booking on the calendar and clicks **Clear no-show**. Otherwise it lifts by
   itself once the older no-show is 30 days old.
 
 ### Merge duplicate items
-**Admin → 🧰 Items**: on the duplicate's row pick the real item in **Merge into…**, then click
+**Admin → Items**: on the duplicate's row pick the real item in **Merge into…**, then click
 **Merge into**. Its loans move to the real item and the duplicate is deleted.
 
 ### Mark an item tracked (or lab only / needs approval)
-**Admin → 🧰 Items → Edit** on its row: tick **Tracked**, pick a **Custodian**, **Save**. The
+**Admin → Items → Edit** on its row: tick **Tracked**, pick a **Custodian**, **Save**. The
 custodian then gets a monthly "is it where the system says?" check. **Lab only** and
 **Borrowing needs approval** are on the same form.
 
@@ -166,7 +166,7 @@ these bookings, but a robot that only threads can book still needs a thread with
 
 ---
 
-## 💾 Backups and restore
+## Backups and restore
 
 Commands and details are in the README ("Data, backups and portability"). In short:
 
@@ -177,7 +177,7 @@ Commands and details are in the README ("Data, backups and portability"). In sho
 
 ---
 
-## 🧪 Running the tests
+## Running the tests
 
 ```bash
 cd backend && go test ./...
@@ -189,7 +189,7 @@ the tests before deploying any backend change.
 
 ---
 
-## 🗺️ Where the code lives
+## Where the code lives
 
 **Backend** (`backend/`, Go + Gin + GORM):
 
@@ -219,7 +219,7 @@ the tests before deploying any backend change.
 | `routes/printers/` | 3D printers |
 | `lib/auth.js` | Login state and API calls with the session token |
 | `lib/BookingPage.svelte` | The calendar shared by both labs |
-| `lib/NotificationBell.svelte` | The 🔔 bell |
+| `lib/NotificationBell.svelte` | The bell |
 
 Permission names used in code: `borrow_items`, `book_mocap`, `book_mech`,
 `approve_mech_bookings`, `approve_loans`, `auto_approve`, `create_threads`, `upload_prints`,
