@@ -163,6 +163,7 @@ type PublicLoan struct {
 	UserID             *uint      `json:"user_id"`
 	Overdue            bool       `json:"overdue,omitempty"`
 	DaysOverdue        int        `json:"days_overdue,omitempty"`
+	Extensions         int        `json:"extensions,omitempty"` // "still using it" answers so far
 	CreatedAt          time.Time  `json:"CreatedAt"`
 	BorrowerName       string     `json:"borrower_name"`
 	ItemName           string     `json:"item_name"`
@@ -190,6 +191,7 @@ func toPublicLoans(loans []Loan) []PublicLoan {
 			PhotoFilename:      l.PhotoFilename,
 			Status:             l.Status,
 			ReturnedAt:         l.ReturnedAt,
+			Extensions:         l.Extensions,
 		})
 	}
 	return out
@@ -357,6 +359,9 @@ type Item struct {
 	CustodianID     *uint      `json:"custodian_id"`
 	LastVerifiedAt  *time.Time `json:"last_verified_at"`
 	VerifyAskedAt   *time.Time `json:"-"`
+	// When the custodian last answered "can't find it", so a repeat answer
+	// in the same monthly check does not notify everyone again.
+	MissingReportedAt *time.Time `json:"missing_reported_at"`
 }
 
 // Admin is the pre-accounts admin table, read only by setupAccounts to carry
@@ -376,6 +381,8 @@ type Loan struct {
 	AcceptedAt           *time.Time `json:"accepted_at"`          // took responsibility for a tracked item
 	DueReminderSent      bool       `json:"-"`
 	OverdueReminderSent  bool       `json:"-"`
+	OverdueReminderAt    *time.Time `json:"-"`          // last overdue reminder; repeated weekly while overdue
+	Extensions           int        `json:"extensions"` // times the borrower answered "still using it"
 	BorrowerName         string     `json:"borrower_name"`
 	BorrowerPhone        string     `json:"borrower_phone"`
 	ItemName             string     `json:"item_name"`
@@ -384,7 +391,7 @@ type Loan struct {
 	ExpectedReturnDate   string     `json:"expected_return_date"`
 	Purpose              string     `json:"purpose"`
 	PhotoFilename        string     `json:"photo_filename"`
-	Status               string     `json:"status" gorm:"default:'active'"`            // active, returned, not_found
+	Status               string     `json:"status" gorm:"default:'active'"`            // pending, active, returned, not_found, denied, withdrawn
 	ApprovalStatus       string     `json:"approval_status" gorm:"default:'approved'"` // kept for historical records; borrowing no longer needs approval
 	ApprovedBy           string     `json:"approved_by"`                               // admin who last acted on the loan (marked missing/found)
 	ApprovedAt           *time.Time `json:"approved_at"`
@@ -413,6 +420,9 @@ type Booking struct {
 	ReviewedAt       *time.Time `json:"reviewed_at"`
 	NoShow           bool       `json:"no_show"`
 	NoShowReportedBy string     `json:"no_show_reported_by"`
+	// The approved booking this request was declined in favour of, so its
+	// owner can be told if that booking is cancelled and the slot frees up.
+	DeclinedFor *uint `json:"-" gorm:"index"`
 }
 
 // parseReturnDate reads the expected return date. It is stored as a plain
@@ -727,8 +737,9 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				} else {
 					// For "all" status, exclude returned items older than 2 weeks
 					twoWeeksAgo := time.Now().AddDate(0, 0, -14)
+					// Declined and withdrawn requests never left the lab.
 					query = query.Where(`
-						(status != 'returned') OR 
+						(status NOT IN ('returned', 'denied', 'withdrawn')) OR
 						(status = 'returned' AND updated_at > ?)
 					`, twoWeeksAgo)
 				}
@@ -846,20 +857,23 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 					return
 				}
 
-				// Restore the item to borrowed status
-				now := time.Now()
-				loan.Status = "active"
-				loan.ReturnRequested = false
-				loan.ReturnApprovalStatus = "not_requested"
-				loan.ApprovedBy = currentUser(c).Name
-				loan.ApprovedAt = &now
-
-				if err := db.Save(&loan).Error; err != nil {
+				// Found means it is back in the lab: the loan closes as
+				// returned. Reviving it as an active loan would leave the
+				// borrower with an overdue loan for an item they no longer
+				// have, and pause their borrowing.
+				me := currentUser(c)
+				loan.Purpose = strings.TrimSpace(loan.Purpose + " · found by " + me.Name)
+				if err := markReturned(db, &loan); err != nil {
 					c.JSON(500, gin.H{"error": "Failed to mark item as found"})
 					return
 				}
+				now := time.Now()
+				db.Model(&loan).Updates(map[string]interface{}{"return_approval_status": "found", "approved_by": me.Name, "approved_at": now})
+				if loan.UserID != nil {
+					notify(db, []uint{*loan.UserID}, fmt.Sprintf("%s found the %s that was missing - the loan is closed", me.Name, loan.ItemName), "/account")
+				}
 
-				c.JSON(200, gin.H{"message": "Item successfully marked as found and restored to borrowed status"})
+				c.JSON(200, gin.H{"message": "Marked as found - it's back in the lab and the loan is closed"})
 			})
 
 			// Get missing items
@@ -1051,7 +1065,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 			admin.GET("/bookings", manageBookings, func(c *gin.Context) {
 				from, to := parseRange(c)
 				var bookings []Booking
-				if err := bookingQuery(db, c).Where("status <> ? AND start_time < ? AND end_time > ?", BookingRejected, to, from).
+				if err := bookingQuery(db, c).Where("start_time < ? AND end_time > ?", to, from).Where(liveBookingSQL, time.Now()).
 					Order("start_time ASC").Find(&bookings).Error; err != nil {
 					c.JSON(500, gin.H{"error": "Failed to retrieve bookings"})
 					return
@@ -1071,6 +1085,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 					c.JSON(500, gin.H{"error": "Failed to delete booking"})
 					return
 				}
+				announceSlotFree(db, booking)
 
 				c.JSON(200, gin.H{"message": "Booking deleted"})
 			})

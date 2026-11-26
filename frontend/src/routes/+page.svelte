@@ -25,6 +25,7 @@
     import IconCheck from '@tabler/icons-svelte-runes/icons/check';
     import IconCircleCheck from '@tabler/icons-svelte-runes/icons/circle-check';
     import IconExchange from '@tabler/icons-svelte-runes/icons/arrows-exchange';
+    import { handoverRequest } from '$lib/handover.js';
     import IconSearch from '@tabler/icons-svelte-runes/icons/search';
     import IconX from '@tabler/icons-svelte-runes/icons/x';
     import IconInbox from '@tabler/icons-svelte-runes/icons/inbox';
@@ -34,7 +35,6 @@
     import IconEye from '@tabler/icons-svelte-runes/icons/eye';
     import IconEyeOff from '@tabler/icons-svelte-runes/icons/eye-off';
     import IconExternal from '@tabler/icons-svelte-runes/icons/external-link';
-    import IconInfo from '@tabler/icons-svelte-runes/icons/info-circle';
     import IconHelp from '@tabler/icons-svelte-runes/icons/help';
     import IconBan from '@tabler/icons-svelte-runes/icons/ban';
     import IconShield from '@tabler/icons-svelte-runes/icons/shield';
@@ -120,9 +120,6 @@
 
     function enter(view) {
         if (view === 'borrow') {
-            // No account needed: without one, name and phone are asked for
-            // (and remembered on this device, like the old form).
-            if (!user) loadSavedContact();
             showCustomDuration = false;
             loadItems();
         } else if (view === 'return') {
@@ -240,52 +237,8 @@
             due_date: dateIn(1),
             purpose: browser ? savedPurpose() : '',
             accept: false,
-            item_photo: null,
-            // Only sent when not logged in
-            borrower_name: prev.borrower_name || '',
-            borrower_phone: prev.borrower_phone || ''
+            item_photo: null
         };
-    }
-
-    // Name and phone are remembered on this device so repeat borrowers
-    // without an account only have to fill in the item.
-    function loadSavedContact() {
-        try {
-            const saved = JSON.parse(localStorage.getItem(CONTACT_KEY) || 'null');
-            if (saved) {
-                borrowForm.borrower_name = borrowForm.borrower_name || saved.name || '';
-                borrowForm.borrower_phone = borrowForm.borrower_phone || saved.phone || '';
-            }
-        } catch {
-            // Unreadable storage: start with an empty form
-        }
-    }
-
-    function saveContact() {
-        try {
-            localStorage.setItem(CONTACT_KEY, JSON.stringify({ name: borrowForm.borrower_name.trim(), phone: borrowForm.borrower_phone }));
-        } catch {
-            // Saving is a convenience - never block a borrow on it
-        }
-    }
-
-    function forgetContact() {
-        try {
-            localStorage.removeItem(CONTACT_KEY);
-        } catch {
-            // Nothing to do
-        }
-        borrowForm.borrower_name = '';
-        borrowForm.borrower_phone = '';
-        showMessage('Saved details cleared', 'success');
-    }
-
-    // Digits only, at most 10, with the same "exactly 10" check as before
-    function onPhoneInput(e) {
-        const cleaned = e.target.value.replace(/[^0-9]/g, '').slice(-10);
-        borrowForm.borrower_phone = cleaned;
-        e.target.value = cleaned;
-        e.target.setCustomValidity(cleaned.length === 10 ? '' : 'Please enter exactly 10 digits');
     }
 
     // Same rule as the server: case, spaces and punctuation don't matter
@@ -301,8 +254,6 @@
             ? Math.max(0, selectedItem.total_quantity - selectedItem.out.reduce((n, l) => n + (l.quantity_borrowed || 0), 0))
             : null;
     $: needsApproval = !!(selectedItem && selectedItem.needs_approval && !can(user, 'auto_approve'));
-    // Without an account such an item can't be requested at all
-    $: loginToRequest = needsApproval && !user;
 
     // The backend stores only a date and an item is due at the end of it,
     // so "Today" means back by tonight.
@@ -472,7 +423,8 @@
 
     // Submit a borrow. Who is borrowing comes from the account.
     async function submitBorrow(confirmOver = false) {
-        if (loginToRequest) {
+        // Borrowing needs an account
+        if (!user) {
             location.href = loginUrl();
             return;
         }
@@ -490,10 +442,6 @@
             formData.append('purpose', borrowForm.purpose);
             formData.append('accept', String(borrowForm.accept));
             formData.append('confirm_over', String(confirmOver));
-            if (!user) {
-                formData.append('borrower_name', borrowForm.borrower_name.trim());
-                formData.append('borrower_phone', borrowForm.borrower_phone);
-            }
             if (borrowForm.item_photo) {
                 formData.append('item_photo', borrowForm.item_photo);
             }
@@ -502,10 +450,8 @@
             const result = await response.json().catch(() => ({}));
 
             if (response.ok) {
-                if (!user) saveContact();
                 clearPhoto();
-                // Keep the name and phone for next time
-                borrowForm = newBorrowForm(borrowForm);
+                borrowForm = newBorrowForm();
                 goHome();
                 showMessage(result.message || 'Item borrowed successfully!', 'success');
             } else if (response.status === 409 && result.confirm_over) {
@@ -513,10 +459,9 @@
                 if (confirm(result.error)) await submitBorrow(true);
                 return;
             } else if (response.status === 401) {
-                // The session ended mid-form: carry on without an account
+                // The session ended mid-form
                 user = null;
-                loadSavedContact();
-                showMessage('Your login has expired. Fill in your name and phone, or log in again.', 'error');
+                showMessage('Your login has expired. Log in again to borrow.', 'error');
             } else if (response.status === 413) {
                 showMessage(result.error || 'That photo is too large. Photos can be up to 10MB.', 'error');
             } else {
@@ -557,18 +502,12 @@
             location.href = loginUrl();
             return;
         }
-        let phone = '';
-        if (can(user, 'manage_inventory')) {
-            if (!confirm(`Move ${loan.item_name} from ${loan.borrower_name} to your account?`)) return;
-        } else {
-            // The holder's phone is the proof they handed it over, as for a return.
-            phone = prompt(`Take ${loan.item_name} over from ${loan.borrower_name}?\n\nIt moves to your account and you're responsible for it. Enter ${loan.borrower_name}'s phone number to confirm they gave it to you:`);
-            if (phone === null) return;
-        }
+        const body = handoverRequest(user, loan);
+        if (!body) return;
         const response = await api(`/api/loans/${loan.ID}/handover`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ accept: true, phone })
+            body: JSON.stringify(body)
         }).catch(() => null);
         if (!response) {
             showMessage('Network error. Please try again.', 'error');
@@ -914,46 +853,11 @@
                     {:else}
                         <div class="alert alert-info" role="note">
                             <div class="d-flex gap-2">
-                                <IconInfo size={20} class="icon alert-icon flex-shrink-0" />
-                                <div>Have an account? <a href={loginUrl()}>Log in</a>, then you only fill in the item and the date.</div>
-                            </div>
-                        </div>
-
-                        <div class="row g-3 mb-3">
-                            <div class="col-12 col-md-6">
-                                <div class="d-flex align-items-center justify-content-between">
-                                    <label class="form-label required" for="name">Name</label>
-                                    {#if borrowForm.borrower_name}
-                                        <button type="button" class="btn btn-link btn-sm p-0 mb-2" on:click={forgetContact}>Not you?</button>
-                                    {/if}
+                                <IconLock size={20} class="icon alert-icon flex-shrink-0" />
+                                <div>
+                                    Borrowing needs an account, so reminders reach you and everyone can see who has what.
+                                    <a href={loginUrl()}>Log in</a> or <a href="/register">sign up</a> - a lab admin approves new accounts.
                                 </div>
-                                <input
-                                    type="text"
-                                    id="name"
-                                    class="form-control"
-                                    bind:value={borrowForm.borrower_name}
-                                    required
-                                    maxlength="100"
-                                    autocomplete="name"
-                                    placeholder="Your name"
-                                />
-                                <div class="form-hint">Your name and phone are saved on this device for next time.</div>
-                            </div>
-                            <div class="col-12 col-md-6">
-                                <label class="form-label required" for="phone">Phone number</label>
-                                <input
-                                    type="tel"
-                                    id="phone"
-                                    class="form-control"
-                                    value={borrowForm.borrower_phone}
-                                    required
-                                    placeholder="10-digit phone number"
-                                    title="Please enter exactly 10 digits"
-                                    inputmode="numeric"
-                                    autocomplete="tel-national"
-                                    on:input={onPhoneInput}
-                                />
-                                <div class="form-hint">You'll need this number to return the item.</div>
                             </div>
                         </div>
                     {/if}
@@ -1019,14 +923,7 @@
                                     </div>
                                 </div>
                             {/if}
-                            {#if loginToRequest}
-                                <div class="alert alert-danger mt-2 mb-0" role="note">
-                                    <div class="d-flex gap-2">
-                                        <IconLock size={20} class="icon alert-icon flex-shrink-0" />
-                                        <div>Needs a lab admin's approval. <a href={loginUrl()}>Log in</a> to request it.</div>
-                                    </div>
-                                </div>
-                            {:else if needsApproval}
+                            {#if needsApproval}
                                 <div class="alert alert-info mt-2 mb-0" role="note">
                                     <div class="d-flex gap-2">
                                         <IconClock size={20} class="icon alert-icon flex-shrink-0" />
@@ -1162,7 +1059,7 @@
                 <div class="card-footer d-flex justify-content-end">
                     <button type="submit" class="btn btn-primary w-100 w-md-auto" disabled={isSubmitting}>
                         {#if isSubmitting}<span class="spinner-border spinner-border-sm me-2" role="status"></span>{/if}
-                        {isSubmitting ? 'Processing...' : loginToRequest ? 'Log in to request' : needsApproval ? 'Request to borrow' : 'Borrow item'}
+                        {isSubmitting ? 'Processing...' : !user ? 'Log in to borrow' : needsApproval ? 'Request to borrow' : 'Borrow item'}
                     </button>
                 </div>
             </form>
@@ -1187,13 +1084,13 @@
                             <div class="fw-medium">Return it here</div>
                             <div class="text-secondary small">
                                 Use <a href="/?view=return" on:click={(e) => openTile(e, tiles[1])}>Return</a>.
-                                {user ? 'Your loans return in one tap.' : 'You return it with the phone number you borrowed with.'}
+                                Your loans return in one tap.
                             </div>
                         </li>
                     </ol>
                 </div>
                 <div class="card-footer text-secondary small">
-                    Some items need a lab admin's approval first. Those can only be requested with an account.
+                    Some items need a lab admin's approval first. You'll get a notification once it's decided.
                 </div>
             </div>
         </div>
@@ -1205,7 +1102,7 @@
         <div class="page-pretitle">Equipment</div>
         <h2 class="page-title">Return equipment</h2>
         <div class="text-secondary mt-1">
-            Your own loans are at the top.{#if !user}{' '}Borrowed without an account? Return it with the phone number you used.{/if}
+            Your own loans are at the top.{#if !user}{' '}Borrowed before accounts existed? Return it with the phone number you used.{/if}
         </div>
     </div>
 

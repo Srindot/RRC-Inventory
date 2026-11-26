@@ -140,7 +140,7 @@ func registerDashboardRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin
 		for _, v := range threadViews(db, me, threads) {
 			d := threadDashboard{threadView: v, Upcoming: []PublicBooking{}, Gear: []PublicLoan{}}
 			var upcoming []Booking
-			db.Where("thread_id = ? AND status IN ? AND end_time > ?", v.ID, []string{BookingPending, BookingApproved}, now).
+			db.Where("thread_id = ? AND end_time > ?", v.ID, now).Where(liveBookingSQL, now).
 				Order("start_time").Limit(10).Find(&upcoming)
 			d.Upcoming = toPublicBookings(upcoming)
 			memberIDs := make([]uint, 0, len(v.Members))

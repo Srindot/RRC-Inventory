@@ -23,11 +23,13 @@
     import IconKey from '@tabler/icons-svelte-runes/icons/key';
     import IconLock from '@tabler/icons-svelte-runes/icons/lock';
     import IconArrowRight from '@tabler/icons-svelte-runes/icons/arrow-right';
+    import IconExchange from '@tabler/icons-svelte-runes/icons/arrows-exchange';
 
     let user = null;
     let loans = [];
     let bookings = [];
     let custodianItems = [];
+    let handovers = []; // people asking to take over something you have
     let notice = '';
     let noticeError = false;
     let pw = { old_password: '', new_password: '', confirm: '' };
@@ -64,6 +66,13 @@
     $: upcoming = bookings.filter((b) => new Date(b.end_time) > new Date() && b.status !== 'rejected');
     // Tracked items not confirmed in the last month
     $: toVerify = custodianItems.filter((i) => !i.last_verified_at || Date.now() - new Date(i.last_verified_at) > 30 * 864e5);
+    // Said "can't find it" in this month's check already (the managers were told)
+    const reportedMissing = (i) =>
+        !!i.missing_reported_at &&
+        Date.now() - new Date(i.missing_reported_at).getTime() < 30 * 864e5 &&
+        (!i.last_verified_at || new Date(i.missing_reported_at) > new Date(i.last_verified_at));
+    // "Still using it" answers a borrower can give one loan (the server's limit)
+    const MAX_SELF_EXTENDS = 3;
 
     onMount(async () => {
         user = await refreshUser();
@@ -80,15 +89,17 @@
     }
 
     async function load() {
-        const [l, b, c, r] = await Promise.all([
+        const [l, b, c, h, r] = await Promise.all([
             getJSON('/api/loans/mine'),
             getJSON('/api/bookings/mine'),
             getJSON('/api/items/custodian'),
+            getJSON('/api/handovers/mine'),
             robotsLoaded ? null : getJSON('/api/resources')
         ]);
         loans = l || [];
         bookings = b || [];
         custodianItems = c || [];
+        handovers = h || [];
         if (r) {
             robots = Object.fromEntries(r.map((x) => [x.id, x]));
             robotsLoaded = true;
@@ -216,8 +227,31 @@
         </div>
     </nav>
 
-    {#if overdue.length || toVerify.length}
+    {#if handovers.length || overdue.length || toVerify.length}
         <div class="row row-cards g-3 mb-3">
+            {#each handovers as h (h.id)}
+                <div class="col-12 col-lg-6">
+                    <div class="card h-100">
+                        <div class="card-status-start bg-primary"></div>
+                        <div class="card-body">
+                            <div class="d-flex align-items-center gap-2 text-primary small fw-bold text-uppercase mb-2">
+                                <IconExchange size={16} class="icon" /> Hand-over
+                            </div>
+                            <h3 class="card-title mb-1">
+                                {h.to_name} says you gave them {h.quantity === 1 ? 'the' : `${h.quantity} ×`} {h.item_name}
+                            </h3>
+                            <p class="text-secondary">
+                                Confirm and {h.quantity < h.held ? `${h.quantity} of your ${h.held} move` : 'it moves'} to their account{h.quantity < h.held ? '; you keep the rest' : ''}.
+                            </p>
+                            <div class="btn-list">
+                                <button class="btn btn-primary" type="button" on:click={() => post(`/api/handovers/${h.id}/confirm`)}>Yes, I gave it to them</button>
+                                <button class="btn btn-outline-secondary" type="button" on:click={() => post(`/api/handovers/${h.id}/decline`)}>No, I still have it</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            {/each}
+
             {#each overdue as loan (loan.ID)}
                 <div class="col-12 col-lg-6">
                     <div class="card h-100">
@@ -232,8 +266,13 @@
                             <p class="text-secondary">
                                 What happened? Your answer keeps the records right{loan.days_overdue >= 7 ? ' and lifts the pause on borrowing and booking' : ''}.
                             </p>
+                            {#if (loan.extensions || 0) >= MAX_SELF_EXTENDS}
+                                <p class="text-secondary small">You've extended this {MAX_SELF_EXTENDS} times - to keep it longer, ask a lab admin.</p>
+                            {/if}
                             <div class="btn-list">
-                                <button class="btn btn-outline-secondary" type="button" on:click={() => post(`/api/loans/${loan.ID}/overdue-answer`, { answer: 'extend' })}>Still using it (+7 days)</button>
+                                {#if (loan.extensions || 0) < MAX_SELF_EXTENDS}
+                                    <button class="btn btn-outline-secondary" type="button" on:click={() => post(`/api/loans/${loan.ID}/overdue-answer`, { answer: 'extend' })}>Still using it (+7 days)</button>
+                                {/if}
                                 <button class="btn btn-outline-secondary" type="button" on:click={() => post(`/api/loans/${loan.ID}/overdue-answer`, { answer: 'returned' })}>I returned it</button>
                                 <button
                                     class="btn btn-outline-danger"
@@ -258,9 +297,14 @@
                             <p class="text-secondary">
                                 You look after this tracked item. A quick check each month keeps it from going missing.{#if item.last_verified_at} Last confirmed {shortDate(item.last_verified_at)}.{/if}
                             </p>
+                            {#if reportedMissing(item)}
+                                <p class="text-secondary small">You reported it missing on {shortDate(item.missing_reported_at)}; the inventory managers know. Found it since?</p>
+                            {/if}
                             <div class="btn-list">
                                 <button class="btn btn-primary" type="button" on:click={() => post(`/api/items/${item.ID}/verify`, { answer: 'yes' })}>Yes, it's there</button>
-                                <button class="btn btn-outline-secondary" type="button" on:click={() => post(`/api/items/${item.ID}/verify`, { answer: 'no' })}>No, can't find it</button>
+                                {#if !reportedMissing(item)}
+                                    <button class="btn btn-outline-secondary" type="button" on:click={() => post(`/api/items/${item.ID}/verify`, { answer: 'no' })}>No, can't find it</button>
+                                {/if}
                             </div>
                         </div>
                     </div>
@@ -380,14 +424,17 @@
                                         <div class="fw-medium d-flex align-items-center flex-wrap gap-2">
                                             <span class="status-dot" style="background: {b.thread_id ? hueFor(b.thread_id) : 'var(--tblr-tertiary-color)'}"></span>
                                             {robots[b.resource_id]?.name || 'Booking'}
-                                            {#if b.status === 'pending'}<span class="badge bg-warning-lt">Awaiting approval</span>{/if}
+                                            {#if b.lapsed}<span class="badge bg-secondary-lt">Not approved in time</span>
+                                            {:else if b.status === 'pending'}<span class="badge bg-warning-lt">Awaiting approval</span>{/if}
                                         </div>
                                         <div class="small text-secondary mt-1">
                                             <span class="tabular">{when(b)}</span>{#if b.thread_name || b.purpose}{' · '}{b.thread_name || b.purpose}{/if}
                                         </div>
                                     </div>
                                     <div class="col-12 col-sm-auto">
-                                        {#if new Date(b.start_time) > new Date()}
+                                        {#if b.lapsed}
+                                            <button class="btn btn-outline-secondary w-100" type="button" on:click={() => post(`/api/bookings/${b.ID}/cancel`)}>Remove</button>
+                                        {:else if new Date(b.start_time) > new Date()}
                                             <button class="btn btn-outline-secondary w-100" type="button" on:click={() => confirm('Cancel this booking?') && post(`/api/bookings/${b.ID}/cancel`)}>Cancel</button>
                                         {:else}
                                             <span class="badge bg-success-lt">On now</span>
