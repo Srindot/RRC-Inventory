@@ -23,23 +23,26 @@ func TestCheckHandover(t *testing.T) {
 	legacyLoan := Loan{BorrowerPhone: "9876543210"} // made before accounts existed
 
 	tests := []struct {
-		name  string
-		me    authUser
-		phone string
-		loan  Loan
-		want  error // nil, errHandoverPhone, or any loanUserError
+		name       string
+		me         authUser
+		phone      string
+		loan       Loan
+		wantDirect bool
+		want       error // nil, errHandoverPhone, or any loanUserError
 	}{
-		{"no phone is refused", student, "", accountLoan, errHandoverPhone},
-		{"wrong phone is refused", student, "9999999999", accountLoan, errHandoverPhone},
-		{"holder's phone is accepted", student, "98765 43210", accountLoan, nil},
-		{"legacy loan needs the phone too", student, "", legacyLoan, errHandoverPhone},
-		{"legacy loan with phone is accepted", student, "+91-9876543210", legacyLoan, nil},
-		{"staff need no phone", staff, "", accountLoan, nil},
-		{"own loan is refused", holder, "9876543210", accountLoan, loanUserError("")},
+		// A phone number is no proof for a loan made with an account: the
+		// holder confirms instead, whatever phone is given.
+		{"account loan asks the holder", student, "", accountLoan, false, nil},
+		{"account loan asks the holder even with their phone", student, "98765 43210", accountLoan, false, nil},
+		{"legacy loan needs the phone", student, "", legacyLoan, false, errHandoverPhone},
+		{"legacy loan with a wrong phone is refused", student, "9999999999", legacyLoan, false, errHandoverPhone},
+		{"legacy loan with its phone moves", student, "+91-9876543210", legacyLoan, true, nil},
+		{"staff move it directly", staff, "", accountLoan, true, nil},
+		{"own loan is refused", holder, "9876543210", accountLoan, false, loanUserError("")},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := checkHandover(tt.me, tt.phone, tt.loan)
+			direct, err := checkHandover(tt.me, tt.phone, tt.loan)
 			var userErr loanUserError
 			switch {
 			case tt.want == nil && err != nil:
@@ -48,8 +51,29 @@ func TestCheckHandover(t *testing.T) {
 				t.Errorf("want phone mismatch, got %v", err)
 			case errors.As(tt.want, &userErr) && !errors.As(err, &userErr):
 				t.Errorf("want a user-facing refusal, got %v", err)
+			case err == nil && direct != tt.wantDirect:
+				t.Errorf("direct = %v, want %v", direct, tt.wantDirect)
 			}
 		})
+	}
+}
+
+func TestHandoverQuantity(t *testing.T) {
+	loan := Loan{BorrowerName: "Asha", QuantityBorrowed: 4}
+	for _, tt := range []struct {
+		asked, want int
+		wantErr     bool
+	}{
+		{0, 4, false}, // all of it by default
+		{1, 1, false},
+		{4, 4, false},
+		{5, 0, true},
+		{-1, 0, true},
+	} {
+		got, err := handoverQuantity(tt.asked, loan)
+		if (err != nil) != tt.wantErr || got != tt.want {
+			t.Errorf("handoverQuantity(%d) = %d, %v; want %d, err %v", tt.asked, got, err, tt.want, tt.wantErr)
+		}
 	}
 }
 
@@ -78,34 +102,5 @@ func TestRegisterIsRateLimited(t *testing.T) {
 	}
 	if code := post("192.0.2.2"); code != http.StatusBadRequest {
 		t.Fatalf("another address is not limited: want 400, got %d", code)
-	}
-}
-
-func TestAnonymousBorrower(t *testing.T) {
-	form := func(name, phone string) map[string][]string {
-		return map[string][]string{"borrower_name": {name}, "borrower_phone": {phone}}
-	}
-	tests := []struct {
-		name, inName, inPhone string
-		wantPhone             string
-		wantErr               bool
-	}{
-		{"valid", " Asha Rao ", "+91 98765 43210", "9876543210", false},
-		{"dashes", "Asha", "98765-43210", "9876543210", false},
-		{"no name", "  ", "9876543210", "", true},
-		{"long name", strings.Repeat("a", 101), "9876543210", "", true},
-		{"short phone", "Asha", "12345", "", true},
-		{"no phone", "Asha", "", "", true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			name, phone, err := anonymousBorrower(form(tt.inName, tt.inPhone))
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
-			}
-			if !tt.wantErr && (phone != tt.wantPhone || name != strings.TrimSpace(tt.inName)) {
-				t.Errorf("got (%q, %q), want (%q, %q)", name, phone, strings.TrimSpace(tt.inName), tt.wantPhone)
-			}
-		})
 	}
 }

@@ -67,12 +67,14 @@ func weekStart(t time.Time) time.Time {
 
 // threadHoursInWeek is how many hours a thread has booked (or asked for) on
 // a robot in the week containing at. A booking counts in the week it starts.
+// Requests that lapsed without approval don't count.
 func threadHoursInWeek(db *gorm.DB, threadID, resourceID uint, at time.Time) float64 {
 	from := weekStart(at)
 	var hours float64
 	db.Model(&Booking{}).
-		Where("thread_id = ? AND resource_id = ? AND status IN ? AND start_time >= ? AND start_time < ?",
-			threadID, resourceID, []string{BookingPending, BookingApproved}, from, from.AddDate(0, 0, 7)).
+		Where("thread_id = ? AND resource_id = ? AND start_time >= ? AND start_time < ?",
+			threadID, resourceID, from, from.AddDate(0, 0, 7)).
+		Where(liveBookingSQL, time.Now()).
 		Select("COALESCE(SUM(EXTRACT(EPOCH FROM end_time - start_time)), 0) / 3600").Scan(&hours)
 	return hours
 }
