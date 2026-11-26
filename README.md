@@ -56,10 +56,11 @@ Stop the site with `./stop.sh`.
 ## Accounts and access
 
 Everyone signs up at `/register` with their name, email, phone and whether they
-are a student, intern or prof. New accounts stay pending until a Server Admin
-approves them under **Admin → Users & groups**. Server Admins are notified of
+are a student, intern or prof. New accounts stay pending until a Lab Admin or
+Server Admin approves them under **Admin → Sign-ups**. Both are notified of
 each sign-up, and pending sign-ups also appear under **Needs you** on their
-dashboard.
+dashboard. Approving can only put someone in Student, Intern or Prof; moving
+people into Lab Admin or Server Admin is done by a Server Admin.
 
 Every account belongs to one group, and the group sets its default access:
 
@@ -67,8 +68,8 @@ Every account belongs to one group, and the group sets its default access:
 |---|---|
 | Student, Intern | Borrow equipment, book the mocap lab and Mech Lab robots, send prints |
 | Prof | As above; their own bookings and loans need no sign-off, and they can create research threads |
-| Lab Admin | As Prof, plus sign off robot bookings, thread robot access and loans, and manage inventory, printers and bookings |
-| Server Admin | Everything, including approving sign-ups and managing users |
+| Lab Admin | As Prof, plus approve sign-ups, sign off robot bookings, thread robot access and loans, and manage inventory, printers and bookings |
+| Server Admin | Everything, including managing users, groups and permissions |
 
 Nobody can choose Lab Admin or Server Admin when signing up; a Server Admin
 moves people into those groups. Accounts that sign up as Prof are checked on
@@ -329,3 +330,10 @@ Database migrations run automatically on start. See
 ## License
 
 [MIT](LICENSE)
+
+---
+
+<p align="center">
+  Created with ❤️ for the Robotics Research Centre<br>
+  <a href="https://github.com/Srindot">Developer</a>
+</p>

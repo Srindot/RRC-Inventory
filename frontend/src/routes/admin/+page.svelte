@@ -14,6 +14,7 @@
     import IconHistory from '@tabler/icons-svelte-runes/icons/history';
     import IconPackage from '@tabler/icons-svelte-runes/icons/package';
     import IconUsers from '@tabler/icons-svelte-runes/icons/users';
+    import IconUserPlus from '@tabler/icons-svelte-runes/icons/user-plus';
     import IconKey from '@tabler/icons-svelte-runes/icons/key';
     import IconLock from '@tabler/icons-svelte-runes/icons/lock';
     import IconLogout from '@tabler/icons-svelte-runes/icons/logout';
@@ -190,17 +191,23 @@
         manage_inventory: 'Manage inventory and loans',
         manage_printers: 'Control printers',
         manage_bookings: 'Manage all bookings',
-        manage_users: 'Manage users (server admin)'
+        manage_users: 'Manage users (server admin)',
+        approve_signups: 'Approve sign-ups'
     };
     const permLabel = (p) => PERM_LABELS[p] || p;
     $: draftPerms = [...allPermissions, ...Object.keys(overrideDraft).filter((p) => !allPermissions.includes(p))];
-    $: pendingUsers = users.filter((u) => u.status === 'pending');
+    // Sign-ups waiting for approval (lab admins and server admins). Kept
+    // apart from the users list: approving needs only approve_signups.
+    let signups = [];
+    let signupGroups = []; // groups a sign-up may be put in: Student, Intern, Prof
+    let signupGroupChoice = {}; // user id -> group id picked before approving
     let userSearch = '';
     let userFilter = 'all'; // all, active, disabled, extra
     $: activeUserCount = users.filter((u) => u.status === 'active').length;
     $: disabledUserCount = users.filter((u) => u.status === 'disabled').length;
     $: shownUsers = users.filter((u) => {
-        if (u.status === 'pending') return false;
+        // Pending sign-ups live in their own tab for people who can approve them
+        if (u.status === 'pending' && can(adminInfo, 'approve_signups')) return false;
         if (userFilter === 'active' && u.status !== 'active') return false;
         if (userFilter === 'disabled' && u.status !== 'disabled') return false;
         if (userFilter === 'extra' && !(u.overrides && u.overrides.length)) return false;
@@ -234,7 +241,7 @@
         authToken = getToken();
         isLoggedIn = true;
         if (can(adminInfo, 'manage_inventory')) { loadLostMissingItems(); loadCatalogue(); }
-        if (can(adminInfo, 'manage_users')) loadUsers(); // pending sign-ups badge and card
+        if (can(adminInfo, 'approve_signups')) loadSignups(); // pending sign-ups badge and card
         if (can(adminInfo, 'approve_loans') || can(adminInfo, 'approve_mech_bookings')) loadApprovals(); // approvals badge
         const tab = new URLSearchParams(location.search).get('tab');
         openTab(tab || 'overview');
@@ -244,7 +251,10 @@
     // same permission as its nav button; anything else opens the overview.
     function openTab(tab) {
         const inv = can(adminInfo, 'manage_inventory');
-        if (tab === 'users' && can(adminInfo, 'manage_users')) showUsers();
+        if (tab === 'signups' && can(adminInfo, 'approve_signups')) showSignups();
+        else if (tab === 'users' && can(adminInfo, 'manage_users')) showUsers();
+        // Older sign-up notifications link to the users tab
+        else if (tab === 'users' && can(adminInfo, 'approve_signups')) showSignups();
         else if (tab === 'items' && inv) showItems();
         else if (tab === 'missing' && inv) showLostMissingItems();
         else if (tab === 'history' && inv) showItemHistory();
@@ -279,7 +289,8 @@
                         { key: 'items', label: 'Items', icon: IconPackage, open: showItems }
                     ]
                   : []),
-              ...(can(adminInfo, 'manage_users') ? [{ key: 'users', label: 'Users & groups', icon: IconUsers, count: pendingUsers.length, open: showUsers }] : []),
+              ...(can(adminInfo, 'approve_signups') ? [{ key: 'signups', label: 'Sign-ups', icon: IconUserPlus, count: signups.length, open: showSignups }] : []),
+              ...(can(adminInfo, 'manage_users') ? [{ key: 'users', label: 'Users & groups', icon: IconUsers, open: showUsers }] : []),
               { key: 'change-password', label: 'Change password', icon: IconKey, open: showChangePasswordView }
           ];
     $: currentTabKey = currentView === 'lab-view' ? `lab:${selectedLab}` : currentView;
@@ -293,7 +304,7 @@
         replaceState(tab === 'overview' ? location.pathname : `?tab=${encodeURIComponent(tab)}`, {});
     }
 
-    const ADMIN_PERMS = ['manage_inventory', 'manage_printers', 'manage_bookings', 'manage_users', 'approve_mech_bookings', 'approve_loans'];
+    const ADMIN_PERMS = ['manage_inventory', 'manage_printers', 'manage_bookings', 'manage_users', 'approve_mech_bookings', 'approve_loans', 'approve_signups'];
     $: hasAdminArea = ADMIN_PERMS.some((p) => can(adminInfo, p));
 
     // Authenticated fetch. Sends the user back to log in on 401.
@@ -1265,6 +1276,36 @@
         stopPrinterPolling();
     }
 
+    // Sign-ups
+    async function showSignups() {
+        currentView = 'signups';
+        await loadSignups();
+    }
+
+    async function loadSignups() {
+        const r = await apiFetch('/api/signups');
+        if (!r?.ok) {
+            if (r) showMessage('Failed to load sign-ups', 'error');
+            return;
+        }
+        const body = await r.json();
+        signups = body.users;
+        signupGroups = body.groups;
+    }
+
+    $: signupGroupName = (id) => signupGroups.find((g) => g.id === id)?.name ?? '—';
+
+    async function decideSignup(user, approve) {
+        if (!approve && !confirm(`Reject ${user.name}'s sign-up?`)) return;
+        const data = { approve };
+        const group = signupGroupChoice[user.id];
+        if (approve && group && group !== user.group_id) data.group_id = group;
+        const done = approve ? `${user.name} approved` : `${user.name} rejected`;
+        await sendJSON(`/api/signups/${user.id}`, 'POST', data, done);
+        loadSignups(); // also refreshes after a 409, when someone else got there first
+        if (can(adminInfo, 'manage_users') && currentView === 'users') loadUsers();
+    }
+
     // Users & groups
     async function showUsers() {
         currentView = 'users';
@@ -1582,14 +1623,14 @@
             <!-- Dashboard -->
             {#if currentView === 'dashboard'}
                 <div class="row row-cards g-3">
-                    {#if can(adminInfo, 'manage_users')}
+                    {#if can(adminInfo, 'approve_signups')}
                         <div class="col-12 col-sm-6 col-xl-4">
                             <div class="card card-sm h-100">
-                                {#if pendingUsers.length > 0}<div class="card-status-top bg-warning"></div>{/if}
+                                {#if signups.length > 0}<div class="card-status-top bg-warning"></div>{/if}
                                 <div class="card-body d-flex flex-column">
                                     <div class="subheader">Pending sign-ups</div>
-                                    <div class="h1 my-2 tabular">{pendingUsers.length}</div>
-                                    <div class="mt-auto"><button type="button" class="btn btn-outline-primary btn-sm" on:click={showUsers}>Review</button></div>
+                                    <div class="h1 my-2 tabular">{signups.length}</div>
+                                    <div class="mt-auto"><button type="button" class="btn btn-outline-primary btn-sm" on:click={showSignups}>Review</button></div>
                                 </div>
                             </div>
                         </div>
@@ -2923,24 +2964,27 @@
                 </div>
             {/if}
 
-            <!-- Users & groups (server admins) -->
-            {#if currentView === 'users' && can(adminInfo, 'manage_users')}
-                <!-- Sign-ups waiting -->
+            <!-- Sign-ups waiting (lab admins and server admins) -->
+            {#if currentView === 'signups' && can(adminInfo, 'approve_signups')}
                 <div class="card mb-3">
-                    {#if pendingUsers.length > 0}<div class="card-status-top bg-warning"></div>{/if}
+                    {#if signups.length > 0}<div class="card-status-top bg-warning"></div>{/if}
                     <div class="card-header">
                         <h3 class="card-title me-auto">
                             <IconHourglass size={18} class="icon text-secondary" />
                             Waiting for approval
-                            {#if pendingUsers.length}<span class="badge bg-red-lt ms-1">{pendingUsers.length}</span>{/if}
+                            {#if signups.length}<span class="badge bg-red-lt ms-1">{signups.length}</span>{/if}
                         </h3>
-                        <button type="button" class="btn btn-outline-secondary btn-sm" on:click={loadUsers}>
+                        <button type="button" class="btn btn-outline-secondary btn-sm" on:click={loadSignups}>
                             <IconRefresh size={16} class="icon" />Refresh
                         </button>
                     </div>
-                    {#if pendingUsers.length === 0}
+                    {#if signups.length === 0}
                         <div class="card-body text-secondary">Nobody is waiting. New sign-ups appear here.</div>
                     {:else}
+                        <div class="card-body pb-0 text-secondary small">
+                            Check the person is in the lab and that the group they picked is right, then approve.
+                            Moving someone into Lab Admin or Server Admin is done by a server admin under Users &amp; groups.
+                        </div>
                         <div class="table-responsive">
                             <table class="table table-vcenter card-table">
                                 <thead>
@@ -2953,7 +2997,7 @@
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {#each pendingUsers as user (user.id)}
+                                    {#each signups as user (user.id)}
                                         <tr>
                                             <td>
                                                 <div class="fw-medium">{user.name}</div>
@@ -2962,16 +3006,22 @@
                                             <td class="text-nowrap tabular">{user.phone}</td>
                                             <td class="text-nowrap">{new Date(user.created_at).toLocaleDateString()}</td>
                                             <td>
-                                                <select class="form-select form-select-sm group-select" value={user.group_id} on:change={(e) => changeGroup(e, user)} aria-label="Group for {user.name}">
-                                                    {#each groups as g}<option value={g.id}>{g.name}</option>{/each}
+                                                <select
+                                                    class="form-select form-select-sm group-select"
+                                                    value={signupGroupChoice[user.id] ?? user.group_id}
+                                                    on:change={(e) => (signupGroupChoice = { ...signupGroupChoice, [user.id]: Number(e.target.value) })}
+                                                    aria-label="Group for {user.name}"
+                                                >
+                                                    {#if !signupGroups.some((g) => g.id === user.group_id)}<option value={user.group_id} disabled>{signupGroupName(user.group_id)}</option>{/if}
+                                                    {#each signupGroups as g}<option value={g.id}>{g.name}</option>{/each}
                                                 </select>
                                             </td>
                                             <td>
                                                 <div class="btn-list flex-nowrap">
-                                                    <button type="button" class="btn btn-success btn-sm" on:click={() => updateUser(user, { status: 'active' }, `${user.name} approved`)}>
+                                                    <button type="button" class="btn btn-success btn-sm" on:click={() => decideSignup(user, true)}>
                                                         <IconCheck size={16} class="icon" />Approve
                                                     </button>
-                                                    <button type="button" class="btn btn-outline-danger btn-sm" on:click={() => confirm(`Reject ${user.name}'s sign-up?`) && updateUser(user, { status: 'disabled' }, `${user.name} rejected`)}>
+                                                    <button type="button" class="btn btn-outline-danger btn-sm" on:click={() => decideSignup(user, false)}>
                                                         <IconX size={16} class="icon" />Reject
                                                     </button>
                                                 </div>
@@ -2983,7 +3033,10 @@
                         </div>
                     {/if}
                 </div>
+            {/if}
 
+            <!-- Users & groups (server admins) -->
+            {#if currentView === 'users' && can(adminInfo, 'manage_users')}
                 <!-- Everyone -->
                 <div class="card mb-3">
                     <div class="card-header">

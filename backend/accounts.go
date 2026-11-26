@@ -3,7 +3,7 @@ package main
 // Accounts for everyone who uses the lab - students, interns, profs and the
 // server admins. Each user is in one group whose permissions are the
 // defaults; per-user overrides grant or revoke on top. New accounts wait for
-// a server admin to approve them.
+// a lab admin or server admin to approve them.
 
 import (
 	"crypto/rand"
@@ -22,6 +22,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // --- PERMISSIONS ---
@@ -39,11 +40,12 @@ const (
 	PermManagePrinters      = "manage_printers"
 	PermManageBookings      = "manage_bookings"
 	PermManageUsers         = "manage_users"
+	PermApproveSignups      = "approve_signups" // approve or reject pending sign-ups, nothing else
 )
 
 var allPerms = []string{
 	PermBorrowItems, PermBookMocap, PermBookMech, PermApproveMechBookings, PermApproveLoans, PermAutoApprove, PermCreateThreads, PermUploadPrints,
-	PermManageInventory, PermManagePrinters, PermManageBookings, PermManageUsers,
+	PermManageInventory, PermManagePrinters, PermManageBookings, PermManageUsers, PermApproveSignups,
 }
 
 func validPerm(p string) bool {
@@ -96,6 +98,47 @@ type GroupPermission struct {
 	Perm    string `gorm:"uniqueIndex:idx_group_perm"`
 }
 
+// PermRollout records that a permission added after the first start has been
+// handed to the existing groups that should have it, so it happens once and
+// the admin UI owns the groups from then on.
+type PermRollout struct {
+	Perm string `gorm:"primaryKey"`
+}
+
+// permRollouts gives a new permission to every group that already holds any
+// of the listed permissions.
+var permRollouts = []struct {
+	Perm string
+	To   []string
+}{
+	// Lab Admins (and Server Admins) approve sign-ups.
+	{PermApproveSignups, []string{PermManageUsers, PermApproveLoans}},
+}
+
+func rollOutPerms(db *gorm.DB) error {
+	for _, r := range permRollouts {
+		err := db.Transaction(func(tx *gorm.DB) error {
+			res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&PermRollout{Perm: r.Perm})
+			if res.Error != nil || res.RowsAffected == 0 {
+				return res.Error // already rolled out
+			}
+			var groupIDs []uint
+			tx.Model(&GroupPermission{}).Where("perm IN ?", r.To).Distinct().Pluck("group_id", &groupIDs)
+			for _, id := range groupIDs {
+				if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&GroupPermission{GroupID: id, Perm: r.Perm}).Error; err != nil {
+					return err
+				}
+			}
+			log.Printf("Gave %s to %d existing groups", r.Perm, len(groupIDs))
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("roll out %s: %w", r.Perm, err)
+		}
+	}
+	return nil
+}
+
 type UserPermission struct {
 	ID     uint   `json:"-"`
 	UserID uint   `json:"-" gorm:"uniqueIndex:idx_user_perm"`
@@ -122,12 +165,13 @@ const labAdminGroup = "Lab Admin"
 var studentPerms = []string{PermBorrowItems, PermBookMocap, PermBookMech, PermUploadPrints}
 
 var labAdminPerms = append(slices.Clone(studentPerms), PermAutoApprove, PermCreateThreads,
-	PermApproveMechBookings, PermApproveLoans, PermManageInventory, PermManagePrinters, PermManageBookings)
+	PermApproveMechBookings, PermApproveLoans, PermManageInventory, PermManagePrinters, PermManageBookings,
+	PermApproveSignups)
 
 // staffPerms are what nobody may give themselves by picking a group at
 // sign-up; a server admin moves people into groups that hold them.
 var staffPerms = []string{PermApproveMechBookings, PermApproveLoans, PermManageInventory,
-	PermManagePrinters, PermManageBookings, PermManageUsers}
+	PermManagePrinters, PermManageBookings, PermManageUsers, PermApproveSignups}
 
 // defaultGroups are created on first start; after that the admin UI owns them.
 var defaultGroups = []struct {
@@ -155,6 +199,10 @@ func setupAccounts(db *gorm.DB) error {
 		if _, err := ensureGroup(db, g.Name, g.Perms); err != nil {
 			return err
 		}
+	}
+
+	if err := rollOutPerms(db); err != nil {
+		return err
 	}
 
 	var admins Group
@@ -493,8 +541,8 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 		}
 		var group Group
 		db.First(&group, req.GroupID)
-		notify(db, usersWithPerm(db, PermManageUsers), fmt.Sprintf("%s signed up as %s - approve or reject", req.Name, group.Name), "/admin?tab=users")
-		c.JSON(201, gin.H{"message": "Account created. A server admin will approve it soon."})
+		notify(db, usersWithPerm(db, PermApproveSignups), fmt.Sprintf("%s signed up as %s - approve or reject", req.Name, group.Name), "/admin?tab=signups")
+		c.JSON(201, gin.H{"message": "Account created. A lab admin will approve it soon."})
 	})
 
 	auth.POST("/login", func(c *gin.Context) {
@@ -529,7 +577,7 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 		limits.succeed(ip)
 		switch u.Status {
 		case UserPending:
-			c.JSON(403, gin.H{"error": "Your account is waiting for a server admin to approve it"})
+			c.JSON(403, gin.H{"error": "Your account is waiting for a lab admin to approve it"})
 			return
 		case UserDisabled:
 			c.JSON(403, gin.H{"error": "Your account has been disabled"})
@@ -585,6 +633,69 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 		// Anyone else signed in with the old password is logged out; this session stays.
 		sessions.revokeUser(u.ID, bearerToken(c))
 		c.JSON(200, gin.H{"message": "Password changed successfully"})
+	})
+
+	// --- SIGN-UPS (lab admins and server admins) ---
+	// Approving a sign-up is narrower than managing users: only pending
+	// accounts, and only into a group anyone could have picked at sign-up.
+	// Moving people into staff groups stays with manage_users.
+	signups := api.Group("/signups", limitBody(defaultBodyLimit), requireLogin, requirePerm(PermApproveSignups))
+
+	signups.GET("", func(c *gin.Context) {
+		var pending []User
+		if err := db.Where("status = ?", UserPending).Order("created_at").Find(&pending).Error; err != nil {
+			c.JSON(500, gin.H{"error": "Failed to load sign-ups"})
+			return
+		}
+		users := make([]gin.H, 0, len(pending))
+		for _, u := range pending {
+			users = append(users, gin.H{"id": u.ID, "name": u.Name, "email": u.Email, "phone": u.Phone,
+				"group_id": u.GroupID, "created_at": u.CreatedAt})
+		}
+		groups := selfServiceGroups(db)
+		out := make([]gin.H, 0, len(groups))
+		for _, g := range groups {
+			out = append(out, gin.H{"id": g.ID, "name": g.Name})
+		}
+		c.JSON(200, gin.H{"users": users, "groups": out})
+	})
+
+	signups.POST("/:id", func(c *gin.Context) {
+		var req struct {
+			Approve *bool `json:"approve" binding:"required"`
+			GroupID *uint `json:"group_id"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(400, gin.H{"error": "Invalid data"})
+			return
+		}
+		updates := map[string]interface{}{"status": UserDisabled}
+		if *req.Approve {
+			updates["status"] = UserActive
+		}
+		if req.GroupID != nil {
+			if !slices.ContainsFunc(selfServiceGroups(db), func(g Group) bool { return g.ID == *req.GroupID }) {
+				c.JSON(400, gin.H{"error": "Sign-ups can only go into Student, Intern or Prof - a server admin moves people into staff groups"})
+				return
+			}
+			updates["group_id"] = *req.GroupID
+		}
+		// Only a still-pending account changes, so two admins acting at once
+		// cannot approve a sign-up the other just rejected.
+		res := db.Model(&User{}).Where("id = ? AND status = ?", c.Param("id"), UserPending).Updates(updates)
+		if res.Error != nil {
+			c.JSON(500, gin.H{"error": "Failed to update sign-up"})
+			return
+		}
+		if res.RowsAffected == 0 {
+			c.JSON(409, gin.H{"error": "This sign-up was already handled or no longer exists"})
+			return
+		}
+		if *req.Approve {
+			c.JSON(200, gin.H{"message": "Sign-up approved"})
+		} else {
+			c.JSON(200, gin.H{"message": "Sign-up rejected"})
+		}
 	})
 
 	// --- USER MANAGEMENT (server admins) ---

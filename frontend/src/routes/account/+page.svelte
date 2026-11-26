@@ -52,7 +52,8 @@
         manage_inventory: [IconTools, 'Manage the inventory'],
         manage_printers: [IconPrinter, 'Manage the printers'],
         manage_bookings: [IconCalendar, 'Manage bookings and robots'],
-        manage_users: [IconShield, 'Manage user accounts']
+        manage_users: [IconShield, 'Manage user accounts'],
+        approve_signups: [IconCircleCheck, 'Approve new sign-ups']
     };
 
     $: initial = (user?.name || '?').trim().charAt(0).toUpperCase();

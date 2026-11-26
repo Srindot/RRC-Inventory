@@ -458,7 +458,7 @@ func main() {
 	log.Println("Running database migrations...")
 	if err := db.AutoMigrate(&Item{}, &Loan{}, &Admin{}, &Booking{}, &PrinterCredential{}, &PrintJob{}, &PrintUpload{},
 		&User{}, &Group{}, &GroupPermission{}, &UserPermission{}, &Session{},
-		&Resource{}, &Notification{}, &Thread{}, &ThreadMember{}, &ThreadResource{}); err != nil {
+		&Resource{}, &Notification{}, &Thread{}, &ThreadMember{}, &ThreadResource{}, &PermRollout{}); err != nil {
 		log.Fatalf("database migration failed: %v", err)
 	}
 

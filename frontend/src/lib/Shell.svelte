@@ -34,7 +34,7 @@
     // The home page also hosts the borrow/return/guide views, opened either
     // with a ?view= link or with shallow routing (page.state), so both count.
     $: view = $page.state?.view || $page.url.searchParams.get('view') || ($page.url.searchParams.has('borrow') ? 'borrow' : 'home');
-    $: isAdmin = ['manage_users', 'manage_inventory', 'manage_printers', 'manage_bookings', 'approve_mech_bookings', 'approve_loans'].some((p) => can(user, p));
+    $: isAdmin = ['manage_users', 'manage_inventory', 'manage_printers', 'manage_bookings', 'approve_mech_bookings', 'approve_loans', 'approve_signups'].some((p) => can(user, p));
     $: initial = (user?.name || '?').trim().charAt(0).toUpperCase();
     $: firstName = (user?.name || '').trim().split(/\s+/)[0];
 

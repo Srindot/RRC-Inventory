@@ -61,7 +61,7 @@
                 <IconCheck size={56} class="icon mb-3 text-success" />
                 <h1 class="h2 mb-2">Account created</h1>
                 <p class="text-secondary mb-4">
-                    A server admin approves new accounts, usually within a day. You can log in as soon as yours is approved. In a hurry? Ask a lab admin in the lab.
+                    A lab admin approves new accounts, usually within a day. You can log in as soon as yours is approved. In a hurry? Ask a lab admin in the lab.
                 </p>
                 <a class="btn btn-primary w-100" href="/login">Go to log in</a>
             </div>

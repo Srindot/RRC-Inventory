@@ -86,8 +86,10 @@ than two Server Admins), each linking to where you deal with it. An empty list m
 nothing is waiting. There is nothing to set up.
 
 ### Approve a sign-up
-**Admin → Users & groups → Waiting for approval**: check the group they picked (change it in the
-dropdown if wrong), then **Approve**. **Reject** disables the account.
+Lab Admins and Server Admins can do this. **Admin → Sign-ups**: check the person is in the lab
+and the group they picked (Student, Intern or Prof; change it in the dropdown if wrong), then
+**Approve**. **Reject** disables the account. To make someone a Lab Admin or Server Admin, approve
+them first, then a Server Admin changes their group under **Users & groups** (below).
 
 ### Reset a forgotten password
 There is no email. **Admin → Users & groups → Everyone → Reset password** on their row, type a
