@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/csv"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -271,6 +270,28 @@ func (l *loginLimiter) fail(ip string, now time.Time) {
 	a.failures++
 }
 
+// reserve counts an attempt from ip before it is checked, and reports
+// whether the attempt may go ahead. Checking and counting under one lock
+// means parallel requests cannot all slip in under the limit while their
+// password checks run; a successful login clears the count with succeed.
+func (l *loginLimiter) reserve(ip string, now time.Time) bool {
+	if l.blocked(ip, now) {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a, ok := l.attempts[ip]
+	if !ok || now.Sub(a.first) > loginWindow {
+		l.attempts[ip] = &loginAttempts{failures: 1, first: now}
+		return true
+	}
+	if a.failures >= loginMaxFailures {
+		return false // another request took the last slot after blocked() ran
+	}
+	a.failures++
+	return true
+}
+
 // succeed clears the failure count for ip.
 func (l *loginLimiter) succeed(ip string) {
 	l.mu.Lock()
@@ -455,6 +476,12 @@ func main() {
 		log.Fatalf("failed to connect to database: %v", err)
 	}
 
+	// Maintenance commands run against the database and exit without
+	// starting the server, e.g. `main reset-admin <login>`.
+	if len(os.Args) > 1 {
+		os.Exit(runCommand(db, os.Args[1:]))
+	}
+
 	log.Println("Running database migrations...")
 	if err := db.AutoMigrate(&Item{}, &Loan{}, &Admin{}, &Booking{}, &PrinterCredential{}, &PrintJob{}, &PrintUpload{},
 		&User{}, &Group{}, &GroupPermission{}, &UserPermission{}, &Session{},
@@ -523,21 +550,23 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 
 	router := gin.Default()
 
-	// CORS. Set ALLOWED_ORIGINS (comma separated) to restrict which sites may
-	// call the API from a browser; defaults to allowing any origin so that the
-	// "login via IP" fallback keeps working on the lab network.
+	// CORS. The site calls the API from its own origin, which needs no CORS
+	// header at all. ALLOWED_ORIGINS (comma separated) lists any other
+	// origins allowed to call it from a browser; left empty, none are, so a
+	// page on another site cannot drive the API with a visitor's browser.
 	allowedOrigins := map[string]bool{}
 	for _, o := range strings.Split(os.Getenv("ALLOWED_ORIGINS"), ",") {
 		if o = strings.TrimSpace(o); o != "" {
 			allowedOrigins[o] = true
 		}
 	}
+	if len(allowedOrigins) == 0 {
+		log.Println("ALLOWED_ORIGINS is not set: only the site itself (same origin) can call the API from a browser")
+	}
 
 	router.Use(func(c *gin.Context) {
 		origin := c.GetHeader("Origin")
-		if len(allowedOrigins) == 0 {
-			c.Header("Access-Control-Allow-Origin", "*")
-		} else if allowedOrigins[origin] {
+		if allowedOrigins[origin] {
 			c.Header("Access-Control-Allow-Origin", origin)
 			c.Header("Vary", "Origin")
 		}
@@ -967,7 +996,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				c.Header("Content-Type", "text/csv")
 				c.Header("Content-Disposition", "attachment; filename=print_jobs.csv")
 
-				writer := csv.NewWriter(c.Writer)
+				writer := newSafeCSVWriter(c.Writer)
 				defer writer.Flush()
 				writer.Write([]string{"ID", "Printer", "File", "Started", "Ended",
 					"Minutes", "Result", "Stopped By", "Last Percent"})
@@ -1080,7 +1109,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				c.Header("Content-Type", "text/csv")
 				c.Header("Content-Disposition", "attachment; filename=robotics_research_centre_loans.csv")
 
-				writer := csv.NewWriter(c.Writer)
+				writer := newSafeCSVWriter(c.Writer)
 				defer writer.Flush()
 
 				// Write CSV header
@@ -1146,7 +1175,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				c.Header("Content-Type", "text/csv")
 				c.Header("Content-Disposition", "attachment; filename=bookings.csv")
 
-				writer := csv.NewWriter(c.Writer)
+				writer := newSafeCSVWriter(c.Writer)
 				defer writer.Flush()
 
 				writer.Write([]string{"ID", "Resource", "Thread", "Status", "No-show", "Booked By", "Phone", "Purpose", "Start Time", "End Time", "Hours", "Created At"})

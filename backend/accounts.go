@@ -23,6 +23,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 )
 
 // --- PERMISSIONS ---
@@ -214,6 +215,9 @@ func setupAccounts(db *gorm.DB) error {
 	var legacy []Admin
 	db.Find(&legacy)
 	for _, a := range legacy {
+		if a.Password == "" {
+			continue // already carried over and cleared
+		}
 		login := normalizeEmail(a.Username)
 		var n int64
 		db.Unscoped().Model(&User{}).Where("email = ?", login).Count(&n)
@@ -233,6 +237,14 @@ func setupAccounts(db *gorm.DB) error {
 			return err
 		}
 		log.Printf("Moved admin %q to an account (super admin: %v)", a.Username, a.IsSuperAdmin)
+	}
+
+	// The old table kept unsalted SHA-256 hashes, and it goes into every
+	// backup. Once an admin's account exists it holds its own copy of the
+	// login, so the old hash is dropped. The row stays, so carrying admins
+	// over remains a no-op on every later start.
+	if err := clearLegacyAdminPasswords(db); err != nil {
+		return err
 	}
 
 	var users int64
@@ -265,6 +277,23 @@ func setupAccounts(db *gorm.DB) error {
 	if generated {
 		log.Printf("ADMIN_PASSWORD was not set. Generated one-time password: %s", password)
 		log.Println("Log in and change it immediately.")
+	}
+	return nil
+}
+
+// clearLegacyAdminPasswords blanks the password of every old admin whose
+// login already has an account. An admin with no account yet keeps theirs,
+// so a failed carry-over is retried next start instead of locking them out.
+func clearLegacyAdminPasswords(db *gorm.DB) error {
+	res := db.Model(&Admin{}).
+		Where("password <> ''").
+		Where("LOWER(TRIM(username)) IN (?)", db.Unscoped().Model(&User{}).Select("email")).
+		Update("password", "")
+	if res.Error != nil {
+		return fmt.Errorf("clear old admin passwords: %w", res.Error)
+	}
+	if res.RowsAffected > 0 {
+		log.Printf("Cleared %d old admin password hashes (their accounts keep their logins)", res.RowsAffected)
 	}
 	return nil
 }
@@ -504,11 +533,10 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 		// and a notification per server admin, so an unlimited form is an easy
 		// way to flood the approval queue.
 		ip, now := c.ClientIP(), time.Now()
-		if registerLimits.blocked(ip, now) {
+		if !registerLimits.reserve(ip, now) {
 			c.JSON(429, gin.H{"error": "Too many sign-ups from this network. Try again in a few minutes."})
 			return
 		}
-		registerLimits.fail(ip, now)
 
 		var req registerRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
@@ -550,8 +578,12 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 			Email    string `json:"email"`
 			Password string `json:"password" binding:"required"`
 		}
+		// Every attempt is counted before the password check; only a
+		// successful login to an active account clears the count. A correct
+		// password for a pending or disabled account (say, one the guesser
+		// signed up themselves) must not reset it.
 		ip := c.ClientIP()
-		if limits.blocked(ip, time.Now()) {
+		if !limits.reserve(ip, time.Now()) {
 			c.JSON(429, gin.H{"error": "Too many failed login attempts. Try again in a few minutes."})
 			return
 		}
@@ -564,17 +596,14 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 			// Spend the same time as a real check, so response time does not
 			// reveal which accounts exist.
 			bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(req.Password))
-			limits.fail(ip, time.Now())
 			c.JSON(401, gin.H{"error": "Wrong email or password"})
 			return
 		}
 		ok, needsUpgrade := verifyPassword(u.Password, req.Password)
 		if !ok {
-			limits.fail(ip, time.Now())
 			c.JSON(401, gin.H{"error": "Wrong email or password"})
 			return
 		}
-		limits.succeed(ip)
 		switch u.Status {
 		case UserPending:
 			c.JSON(403, gin.H{"error": "Your account is waiting for a lab admin to approve it"})
@@ -594,6 +623,7 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 			c.JSON(500, gin.H{"error": "Failed to create session"})
 			return
 		}
+		limits.succeed(ip)
 		c.JSON(200, gin.H{"token": token, "user": loadAuthUser(db, u).json()})
 	})
 
@@ -913,4 +943,69 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 		}
 		c.JSON(200, gin.H{"message": "Group permissions saved"})
 	})
+}
+
+// --- MAINTENANCE COMMANDS ---
+
+// runCommand runs a maintenance command given on the command line and
+// returns the process exit code.
+func runCommand(db *gorm.DB, args []string) int {
+	db = db.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)})
+	switch args[0] {
+	case "reset-admin":
+		if len(args) != 2 {
+			fmt.Fprintln(os.Stderr, "usage: main reset-admin <email or username>")
+			return 2
+		}
+		password, err := resetAdmin(db, args[1])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "reset-admin:", err)
+			return 1
+		}
+		fmt.Printf("%s is now an active Server Admin. Temporary password: %s\n", normalizeEmail(args[1]), password)
+		fmt.Println("Log in with it and change it on the Account page straight away.")
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q (known: reset-admin)\n", args[0])
+		return 2
+	}
+}
+
+// resetAdmin is the way back in when every Server Admin is locked out: it
+// gives the account a new random password, makes it an active Server Admin,
+// removes any per-person revokes, and logs it out everywhere.
+func resetAdmin(db *gorm.DB, login string) (string, error) {
+	login = normalizeEmail(login)
+	var u User
+	if err := db.Where("email = ?", login).First(&u).Error; err != nil {
+		return "", fmt.Errorf("no account with the email or username %q", login)
+	}
+	var admins Group
+	if err := db.Where("name = ?", serverAdminGroup).First(&admins).Error; err != nil {
+		return "", errors.New("the Server Admin group is missing")
+	}
+	buf := make([]byte, 12)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	password := base64.RawURLEncoding.EncodeToString(buf)
+	hash, err := hashPassword(password)
+	if err != nil {
+		return "", err
+	}
+	err = db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&u).Updates(map[string]interface{}{
+			"password": hash, "status": UserActive, "group_id": admins.ID,
+		}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ? AND allow = ?", u.ID, false).Delete(&UserPermission{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("user_id = ?", u.ID).Delete(&Session{}).Error
+	})
+	if err != nil {
+		return "", err
+	}
+	return password, nil
 }
