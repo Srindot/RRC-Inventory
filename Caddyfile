@@ -57,7 +57,9 @@
         # SvelteKit's static build boots from an inline <script> in index.html,
         # and Svelte injects <style> for transitions, hence 'unsafe-inline'.
         # Photos and camera snapshots are same-origin; previews use blob: / data:.
-        Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+        # "?" sets it only when the backend sent none, so the stricter
+        # sandboxed policy the backend puts on uploaded photos survives.
+        ?Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
         # Prevent MIME sniffing
         X-Content-Type-Options nosniff
         # Enable XSS protection

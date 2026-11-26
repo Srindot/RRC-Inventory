@@ -236,8 +236,9 @@ docker compose exec caddy cat /data/caddy/pki/authorities/local/root.crt > rrc-r
 and import `rrc-root.crt` as a trusted root on each device. The CA lives in the
 `caddy_data` volume and survives restarts and rebuilds.
 
-Also set `ALLOWED_ORIGINS` to every address the site is opened on, for example
-`ALLOWED_ORIGINS=http://10.1.69.243,https://10.1.69.243`.
+`ALLOWED_ORIGINS` lists other origins allowed to call the API from a
+browser. The site itself needs nothing there; left empty, no other site can
+use the API through a visitor's browser.
 
 Uploads are capped at the proxy: 220 MB for printer files, 15 MB for everything
 else.

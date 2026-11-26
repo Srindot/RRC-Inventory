@@ -108,8 +108,20 @@ permissions under **Access** only if you really mean it.
 change your own account, so another admin has to change yours.
 
 > **Keep at least two Server Admins at all times.** If the only one leaves, nobody can
-> approve sign-ups or reset passwords. Before you hand over, make your successor a Server
+> manage users or reset passwords. Before you hand over, make your successor a Server
 > Admin and check they can log in.
+
+### Locked out: no Server Admin can log in
+On the server, in the repository folder, give an existing account a new password and make
+it an active Server Admin:
+
+```bash
+docker-compose exec backend /app/main reset-admin <email or username>
+```
+
+It prints a temporary password and logs that account out everywhere; nothing else changes
+and the site keeps running. Log in with it and change the password on the **Account** page.
+Use `docker compose` instead of `docker-compose` if that is what the server has.
 
 ### Change what a group can do, or give one person extra access
 - Whole group: **Admin → Users & groups → Groups** grid, tick or untick.
