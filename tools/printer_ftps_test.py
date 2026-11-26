@@ -14,7 +14,7 @@ Nothing is printed and nothing is started - this only moves a file.
 
 Usage:
     cd /tmp && python3 ~/projects/RRC-Inventory/tools/printer_ftps_test.py \\
-        --ip 192.168.2.101 --code 89a8541a
+        --ip 192.168.1.50 --code 12345678
 
 Add --keep to leave the test file on the printer, so you can check whether it
 shows up in the printer's own screen menu next time you walk past.

@@ -112,7 +112,7 @@ func TestUploadListDeleteAgainstFTPServer(t *testing.T) {
 	host, port := splitHostPort(t, addr)
 
 	p := &printer{
-		cfg:          PrinterConfig{Name: "mock", Host: host, AccessCode: "89a8541a"},
+		cfg:          PrinterConfig{Name: "mock", Host: host, AccessCode: "12345678"},
 		ftpPort:      port,
 		ftpPlaintext: true,
 	}
@@ -171,7 +171,7 @@ func TestManagerUploadPath(t *testing.T) {
 
 	m := &PrinterManager{byID: map[string]*printer{
 		"printer-1": {
-			cfg:          PrinterConfig{Name: "Printer 1", Host: host, AccessCode: "89a8541a"},
+			cfg:          PrinterConfig{Name: "Printer 1", Host: host, AccessCode: "12345678"},
 			ftpPort:      port,
 			ftpPlaintext: true,
 		},

@@ -190,7 +190,7 @@ func TestStatusHidesStaleFieldsWhenOffline(t *testing.T) {
 }
 
 func TestValidateAccessCode(t *testing.T) {
-	if code, err := validateAccessCode("  89a8541a \n"); err != nil || code != "89a8541a" {
+	if code, err := validateAccessCode("  12345678 \n"); err != nil || code != "12345678" {
 		t.Errorf("a normal code was refused or not trimmed: %q %v", code, err)
 	}
 	if _, err := validateAccessCode(strings.Repeat("a", maxAccessCodeLength)); err != nil {
