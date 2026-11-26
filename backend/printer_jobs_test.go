@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -308,5 +309,34 @@ func TestLegacySavedAccessCodeGetsABaseline(t *testing.T) {
 	db.First(&saved)
 	if saved.EnvCode != "envcode1" {
 		t.Errorf("baseline not recorded: %+v", saved)
+	}
+}
+
+// Leftover "running" rows from restarts before reconciliation existed are
+// closed without messaging their senders; only a recent one is announced.
+func TestReconcileOnlyAnnouncesARecentInterruptedJob(t *testing.T) {
+	db := testJobsDB(t)
+	sender := User{Name: "Asha", Email: "asha@x.in", Status: UserActive}
+	db.Create(&sender)
+	for _, f := range []string{"old_part", "recent_part"} {
+		db.Create(&PrintUpload{PrinterID: "printer-1", UserID: sender.ID, FileName: f + ".3mf", NameKey: printNameKey(f)})
+	}
+	db.Create(&PrintJob{PrinterID: "printer-1", PrinterName: "Printer 1", FileName: "old_part", StartedAt: time.Now().Add(-10 * 24 * time.Hour), Result: "running"})
+	db.Create(&PrintJob{PrinterID: "printer-1", PrinterName: "Printer 1", FileName: "recent_part", StartedAt: time.Now().Add(-time.Hour), Result: "running"})
+
+	p := dbPrinter(db)
+	p.report("IDLE", "", 0)
+	p.flushJobEvents()
+
+	jobs := jobsByFile(t, db)
+	for _, f := range []string{"old_part", "recent_part"} {
+		if jobs[f].Result != "interrupted" {
+			t.Errorf("%s: expected interrupted, got %q", f, jobs[f].Result)
+		}
+	}
+	var texts []string
+	db.Model(&Notification{}).Where("user_id = ?", sender.ID).Pluck("text", &texts)
+	if len(texts) != 1 || !strings.Contains(texts[0], "recent_part") {
+		t.Errorf("expected one message about recent_part, got %q", texts)
 	}
 }

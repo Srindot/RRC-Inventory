@@ -1232,6 +1232,10 @@ func (p *printer) closeJob(event jobEvent) error {
 	return nil
 }
 
+// reconcileNotifyWindow is how recent an interrupted print must be for its
+// sender to be told about it after a restart.
+const reconcileNotifyWindow = 48 * time.Hour
+
 // reconcileJobs settles the print log after a restart, from the first report
 // the printer sends:
 //
@@ -1239,7 +1243,10 @@ func (p *printer) closeJob(event jobEvent) error {
 //   - the printer finished or failed that file while the site was down: the
 //     row is closed with that result, and its sender hears about it
 //   - anything else: the row is closed as interrupted, since nobody can say
-//     how it ended
+//     how it ended. Only the newest such row, and only if it started in the
+//     last reconcileNotifyWindow, tells its sender: older rows are leftovers
+//     from restarts before this code existed, and a message about a print
+//     from weeks ago is noise.
 func (p *printer) reconcileJobs(event jobEvent) error {
 	var open []PrintJob
 	if err := p.jobs.Where("printer_id = ? AND result = ?", p.cfg.ID, "running").
@@ -1282,7 +1289,9 @@ func (p *printer) reconcileJobs(event jobEvent) error {
 		}
 		log.Printf("printer %s: print log entry for %s closed as %s after a restart",
 			p.cfg.Name, row.FileName, result)
-		announcePrintEnd(p.jobs, row)
+		if result != "interrupted" || (i == 0 && now.Sub(row.StartedAt) < reconcileNotifyWindow) {
+			announcePrintEnd(p.jobs, row)
+		}
 	}
 
 	if adopted != nil {
