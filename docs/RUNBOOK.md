@@ -139,22 +139,32 @@ then ask for access to the robots it needs; a lab admin gets a notification.
 Lab Admins (*approve robot bookings*): **Threads** page → **Waiting for your sign-off**.
 Approve with a weekly allowance in hours (0 = no limit), or decline (the request just
 disappears). To change the hours or withdraw access later, use the thread's card. Withdrawing
-stops new bookings; bookings already made stay. The allowance counts the thread's pending and
-approved hours on that robot in the Monday-Sunday week; Lab Admins can book over it. Lab
+stops new bookings; bookings already made stay, and requests still waiting can no longer be
+approved. The allowance counts the thread's approved hours and its still-approvable requests on
+that robot in the Monday-Sunday week; Lab Admins can book over it. Lab
 Admins can also edit or deactivate any thread there.
 
 ### Unblock someone
 A person cannot borrow or book while either is true:
 - **A loan 7+ days overdue.** Best: they answer the notice on their **Account** page (still
-  using / returned / lost). If they can't: **Admin →** the lab's tab → that loan →
-  **Extend**, or **Can't Find This Item** if it is really gone.
+  using / returned / lost). "Still using it" works three times per loan; after that, or if
+  they can't answer: **Admin →** the lab's tab → that loan → **Extend**, or **Can't Find
+  This Item** if it is really gone. If it turns up later, **Mark as found** closes the loan.
 - **Two no-shows in 30 days.** If a report was wrong, someone with *manage bookings*
   opens that booking on the calendar and clicks **Clear no-show**. Otherwise it lifts by
   itself once the older no-show is 30 days old.
 
 ### Merge duplicate items
 **Admin → Items**: on the duplicate's row pick the real item in **Merge into…**, then click
-**Merge into**. Its loans move to the real item and the duplicate is deleted.
+**Merge into**. Its loans move to the real item and the duplicate is deleted. Its name keeps
+pointing at the real item, so nobody recreates it by typing the old name. The real item
+takes over any rules, custodian and counted quantity it didn't have.
+
+### Move a loan to someone else
+When gear changes hands without coming back, the new holder clicks **I have this now** and
+the old holder confirms on their **Account** page. If the old holder can't (they've left,
+say), anyone with *manage inventory* can do it: **I have this now** on the loan moves it
+straight to their account, then hand it on the same way.
 
 ### Mark an item tracked (or lab only / needs approval)
 **Admin → Items → Edit** on its row: tick **Tracked**, pick a **Custodian**, **Save**. The

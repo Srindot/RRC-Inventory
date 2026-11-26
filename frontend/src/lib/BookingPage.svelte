@@ -107,8 +107,11 @@
     // Ticks every minute so past hours and the "now" line stay current
     let now = Date.now();
     // Clashes with what's already on the calendar, shown before submitting
+    // An end time at or before the start is the next morning, so overnight
+    // runs can be booked; the robot's maximum length still applies.
     $: formStart = new Date(`${form.date}T${form.start_hour}`);
-    $: formEnd = new Date(`${form.date}T${form.end_hour}`);
+    $: formEnd = bookingEnd(form.date, form.start_hour, form.end_hour);
+    $: overnight = formEnd.getDate() !== formStart.getDate();
     $: clashes = showForm && formEnd > formStart
         ? bookings.filter((b) => new Date(b.start_time) < formEnd && new Date(b.end_time) > formStart)
         : [];
@@ -144,8 +147,18 @@
 
     function setDuration(hours) {
         const [h, m] = form.start_hour.split(':').map(Number);
-        const total = Math.min(h * 60 + m + hours * 60, 24 * 60 - 1);
+        // Past midnight wraps round; bookingEnd reads it as the next day
+        const total = (h * 60 + m + hours * 60) % (24 * 60);
         form.end_hour = `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+    }
+
+    // The end of a booking that starts on date at start: end on the same
+    // day, or on the next day when it is not after the start.
+    function bookingEnd(date, start, end) {
+        const s = new Date(`${date}T${start}`);
+        const e = new Date(`${date}T${end}`);
+        if (!(e > s)) e.setDate(e.getDate() + 1);
+        return e;
     }
 
     // --- date helpers ---
@@ -295,7 +308,7 @@
 
     async function submitBooking() {
         const start = new Date(`${form.date}T${form.start_hour}`);
-        const end = new Date(`${form.date}T${form.end_hour}`);
+        const end = bookingEnd(form.date, form.start_hour, form.end_hour);
         if (!(end > start)) {
             showMessage('End time must be after the start time', 'error');
             return;
@@ -419,8 +432,9 @@
 
     const isMine = (b) => user && b.user_id === user.id;
     // Same rules as the server: owners only before it starts, managers always
+    // A request that lapsed unapproved can always be removed by its owner
     const mayCancel = (b) => can(user, 'manage_bookings') ||
-        (isMine(b) && !b.no_show && new Date(b.start_time).getTime() > Date.now());
+        (isMine(b) && !b.no_show && (b.lapsed || new Date(b.start_time).getTime() > Date.now()));
     const HALF_DAY_MS = 12 * 3600 * 1000;
     function mayReportNoShow(b) {
         const now = Date.now();
@@ -775,6 +789,9 @@
                                         <label class="form-label" for="bk-to-{lab}">To</label>
                                         <input id="bk-to-{lab}" class="form-control" type="time" bind:value={form.end_hour} required step="900" />
                                     </div>
+                                    {#if overnight}
+                                        <div class="col-12 form-hint mt-0">Ends the next day, {formEnd.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })}.</div>
+                                    {/if}
                                 </div>
                                 <div class="mb-3">
                                     <div class="form-label">Length</div>
@@ -948,7 +965,8 @@
                                                 {/if}
                                                 {#if b.status === 'pending' || b.no_show}
                                                     <span class="d-flex flex-wrap gap-1 mt-1">
-                                                        {#if b.status === 'pending'}<span class="badge bg-warning-lt">Pending</span>{/if}
+                                                        {#if b.lapsed}<span class="badge bg-secondary-lt">Not approved in time</span>
+                                                        {:else if b.status === 'pending'}<span class="badge bg-warning-lt">Pending</span>{/if}
                                                         {#if b.no_show}<span class="badge bg-danger-lt">No-show</span>{/if}
                                                     </span>
                                                 {/if}

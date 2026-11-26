@@ -458,7 +458,11 @@
         }
     }
 
-    // Mark item as found (restore from missing status)
+    // Words for loan statuses that never left the lab, or are on their way
+    const LOAN_STATUS = { pending: 'Requested', denied: 'Declined', withdrawn: 'Withdrawn', not_found: 'Missing', returned: 'Returned', active: 'Borrowed' };
+    const loanStatusLabel = (s) => LOAN_STATUS[s] || (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
+
+    // Mark a missing item as found: it's back in the lab, so the loan closes
     async function markAsFound(loanId) {
         loading = true;
         try {
@@ -467,7 +471,7 @@
             });
 
             if (response && response.ok) {
-                showMessage('Item marked as found and restored to borrowed', 'success');
+                showMessage("Marked as found - it's back in the lab and the loan is closed", 'success');
                 refreshCurrentView();
             } else if (response) {
                 const error = await readJSON(response);
@@ -2616,7 +2620,7 @@
                                                     {#if item.status === 'returned'}<span class="badge bg-green-lt">Returned</span>
                                                     {:else if item.status === 'not_found'}<span class="badge bg-red-lt">Missing</span>
                                                     {:else if item.status === 'active'}<span class="badge bg-blue-lt">Borrowed</span>
-                                                    {:else}<span class="badge bg-secondary-lt">{item.status.charAt(0).toUpperCase() + item.status.slice(1)}</span>{/if}
+                                                    {:else}<span class="badge bg-secondary-lt">{loanStatusLabel(item.status)}</span>{/if}
                                                     {#if item.status === 'active' && late}
                                                         <span class="badge bg-red">Overdue</span>
                                                     {:else if item.status === 'returned' && late}
@@ -2626,7 +2630,7 @@
                                             </td>
                                             <td class="text-nowrap">
                                                 <div class="small text-secondary">
-                                                    {#if item.status === 'returned'}Returned{:else if item.status === 'not_found'}Marked missing{:else}Borrowed{/if}
+                                                    {#if item.status === 'returned'}Returned{:else if item.status === 'not_found'}Marked missing{:else if item.status === 'active'}Borrowed{:else}{loanStatusLabel(item.status)}{/if}
                                                 </div>
                                                 {#if item.status === 'returned' && item.returned_at}{formatDate(item.returned_at)}
                                                 {:else if item.status === 'not_found' && item.approved_at}{formatDate(item.approved_at)}
@@ -2708,8 +2712,12 @@
                                                     <span class="badge bg-red-lt">Missing</span>
                                                 {:else if loan.status === 'returned'}
                                                     <span class="badge bg-green-lt">Returned</span>
-                                                {:else}
+                                                {:else if loan.status === 'pending'}
+                                                    <span class="badge bg-yellow-lt">Requested</span>
+                                                {:else if loan.status === 'active'}
                                                     <span class="badge bg-blue-lt">Borrowed</span>
+                                                {:else}
+                                                    <span class="badge bg-secondary-lt">{loanStatusLabel(loan.status)}</span>
                                                 {/if}
                                                 {#if overdue}<span class="badge bg-red">Overdue</span>{/if}
                                             </div>

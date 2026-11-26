@@ -88,16 +88,22 @@ Admins; other former admins became Lab Admins.
 
 ### Borrowing equipment
 
-Borrowing needs an account. Pick an item, or type its name: a name the system
-has not seen before is added to the catalogue, so the catalogue grows as people
+Borrowing needs an account, so reminders reach the borrower and the overdue
+pause applies to them. Pick an item, or type its name: a name the system has
+not seen before is added to the catalogue, so the catalogue grows as people
 borrow. Names match regardless of case, spaces and punctuation ("RealSense
 D435i" and "realsense-d435i" are the same item). A loan is an item, a quantity
 and a return day. Current loans appear at the top of the home page with an
-**I've returned it** button.
+**I've returned it** button. A request for an item that needs approval can be
+withdrawn from the **Account** page until it is decided. Loans made before
+accounts existed are still returned with the phone number they were made with.
 
 **What's in the lab** (`/items`) lists every item and who has it. If someone
-hands you an item directly, **I have this now** closes their loan and opens one
-for you. Anyone can report a problem with an item, and clear it once fixed.
+hands you an item directly, **I have this now** moves it to your account; with
+several on one loan you say how many, and they keep the rest. The person who
+had it is asked to confirm on their **Account** page first (a phone number is
+no proof among lab-mates); inventory managers can move a loan directly. Anyone
+can report a problem with an item, and clear it once fixed.
 
 Inventory managers can set rules per item:
 
@@ -105,12 +111,20 @@ Inventory managers can set rules per item:
 - **Needs approval**: the loan waits for someone with *approve loans*.
 - **Tracked**: for valuable equipment. Borrowers confirm they take
   responsibility, and the item's custodian is asked monthly to confirm it is
-  where the system says.
+  where the system says. Answering "can't find it" tells the inventory
+  managers once per check.
 
-**Overdue loans.** Borrowers are reminded the day before an item is due and
-again once it is overdue. They answer on their **Account** page: still using it
-(extends by seven days), returned, or lost. A loan seven or more days overdue
-pauses that person's borrowing and booking until they answer.
+Merging a duplicate into another item keeps the duplicate's name as an alias,
+so typing it again finds the real item instead of recreating the duplicate. The
+real item takes over any rules, custodian and counted quantity it lacked.
+
+**Overdue loans.** Borrowers are reminded the day before an item is due, once
+it is overdue, and again every week while it stays overdue. They answer on
+their **Account** page: still using it (extends by seven days, at most three
+times; after that an inventory manager has to extend it), returned, or lost. A
+loan seven or more days overdue pauses that person's borrowing and booking
+until they answer. A missing item that turns up is marked found, which closes
+the loan.
 
 ### Booking the Motion Capture Lab and Mech Lab robots
 
@@ -126,12 +140,21 @@ labs**:
   threads, and only if that thread has access to the robot.
 - **Needs approval**: the booking stays pending until someone with *approve
   robot bookings* approves it. Approving one request declines the others for
-  the same slot. A request not approved before its start time lapses.
+  the same slot, and so does a booking that needs no approval (a prof's, or one
+  made on someone's behalf). If the approved booking is later cancelled, the
+  people it beat are told the slot is free again. Approval is refused if the
+  requester has since been paused, or their thread has lost access. A request
+  not approved before its start time lapses: it no longer counts toward any
+  limit or allowance, leaves the calendar, and its owner can remove it.
 - **Limits**: the longest single booking (12 hours by default) and the number
   of upcoming bookings one person may hold.
 
+Bookings can run past midnight: an end time before the start time means the
+next day, within the robot's longest booking.
+
 **No-shows.** From 15 minutes after a booking starts, someone else with a
-booking on that robot that day, or a booking manager, can report a no-show. Two
+booking on that robot that day (made before the missed one started), or a
+booking manager, can report a no-show. Two
 no-shows in 30 days pause that person's booking until the older one is 30 days
 old. Booking managers can clear a no-show reported by mistake.
 
@@ -145,8 +168,9 @@ which robot.
   a weekly allowance in hours, and can change the allowance or withdraw access
   later. A lab admin's own request is approved immediately.
 - Members book that robot for the thread, and the booking is labelled with the
-  thread's name. The allowance counts the thread's pending and approved hours
-  in the Monday-to-Sunday week of the booking; lab admins can exceed it.
+  thread's name. The allowance counts the thread's approved hours and its
+  requests that can still be approved, in the Monday-to-Sunday week of the
+  booking; lab admins can exceed it.
 - Withdrawing access stops new bookings; existing bookings stay.
 
 Lab admins can edit or deactivate any thread.
@@ -167,9 +191,11 @@ Lab admins can edit or deactivate any thread.
 
 ### Notifications
 
-There is no email. Sign-ups, access requests, approvals, overdue reminders,
-no-show reports, monthly checks and finished or failed prints all appear under
-the notification bell in the site header.
+There is no email. Sign-ups, access requests, approvals, hand-over requests,
+overdue reminders, no-show reports, monthly checks and finished or failed
+prints all appear under the notification bell in the site header. The bell
+checks for new ones every minute while the page is open, and marks read only
+the ones it showed. Read notifications are deleted after 90 days.
 
 ## 3D printers
 

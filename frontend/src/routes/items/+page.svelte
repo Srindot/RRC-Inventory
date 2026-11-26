@@ -4,6 +4,7 @@
     // issues - so nobody has to run a stocktake.
     import { onMount } from 'svelte';
     import { api, can, getUser, loginUrl, refreshUser } from '$lib/auth.js';
+    import { handoverRequest } from '$lib/handover.js';
     import { LAB } from '$lib/palette.js';
     import IconBorrow from '@tabler/icons-svelte-runes/icons/package-export';
     import IconOut from '@tabler/icons-svelte-runes/icons/arrow-up-right';
@@ -103,16 +104,12 @@
     }
 
     function takeOver(item, loan) {
-        const holder = loan.borrower_name || 'the current holder';
-        if (can(user, 'manage_inventory')) {
-            if (confirm(`Move ${item.name} from ${holder} to your account?`)) {
-                post(`/api/loans/${loan.ID}/handover`, { accept: true }, load);
-            }
+        if (!user) {
+            location.href = loginUrl();
             return;
         }
-        // The holder's phone is the proof they handed it over, as for a return.
-        const phone = prompt(`Take ${item.name} over from ${holder}?\n\nIt moves to your account and you're responsible for it. Enter ${holder}'s phone number to confirm they gave it to you:`);
-        if (phone !== null) post(`/api/loans/${loan.ID}/handover`, { accept: true, phone }, load);
+        const body = handoverRequest(user, loan, item.name);
+        if (body) post(`/api/loans/${loan.ID}/handover`, body, load);
     }
 
     function saveIssue(item, text) {

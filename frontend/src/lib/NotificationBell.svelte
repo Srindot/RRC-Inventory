@@ -5,22 +5,44 @@
     import { api } from '$lib/auth.js';
     import IconBell from '@tabler/icons-svelte-runes/icons/bell';
 
+    // New notifications are picked up every minute while the tab is visible
+    const POLL_MS = 60_000;
+
     let notes = [];
     let open = false;
 
     $: unread = notes.filter((n) => !n.read_at).length;
 
-    onMount(async () => {
+    async function load() {
         const response = await api('/api/notifications').catch(() => null);
         if (response?.ok) notes = await response.json();
+    }
+
+    onMount(() => {
+        load();
+        const timer = setInterval(() => {
+            if (document.visibilityState === 'visible' && !open) load();
+        }, POLL_MS);
+        const onVisible = () => document.visibilityState === 'visible' && !open && load();
+        document.addEventListener('visibilitychange', onVisible);
+        return () => {
+            clearInterval(timer);
+            document.removeEventListener('visibilitychange', onVisible);
+        };
     });
 
     async function toggle() {
         open = !open;
-        if (open && unread > 0) {
-            await api('/api/notifications/read', { method: 'POST' }).catch(() => null);
+        // Only the ones shown here are marked read; anything newer stays unread
+        const ids = notes.filter((n) => !n.read_at).map((n) => n.id);
+        if (open && ids.length) {
+            await api('/api/notifications/read', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ids })
+            }).catch(() => null);
             const now = new Date().toISOString();
-            setTimeout(() => (notes = notes.map((n) => ({ ...n, read_at: n.read_at || now }))), 1500);
+            setTimeout(() => (notes = notes.map((n) => (ids.includes(n.id) ? { ...n, read_at: n.read_at || now } : n))), 1500);
         }
     }
 
