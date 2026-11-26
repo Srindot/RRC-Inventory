@@ -32,7 +32,7 @@ func TestPrintEndMessage(t *testing.T) {
 		"finished":    "Printer 2 finished asha_bracket",
 		"failed":      "Printer 2 failed while printing asha_bracket (at 42%)",
 		"stopped":     "Printer 2 stopped printing asha_bracket at 42%",
-		"interrupted": "",
+		"interrupted": "the site lost track of asha_bracket",
 		"running":     "",
 	} {
 		job.Result = result

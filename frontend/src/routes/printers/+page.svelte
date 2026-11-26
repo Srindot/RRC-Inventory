@@ -75,6 +75,9 @@
     let startLevel = true;
     let startFlow = false;
     let startTimelapse = false;
+    // The sender's word that they have looked and the plate is empty. A P1S
+    // cannot tell, and FINISH usually means the last part is still on it.
+    let startPlateClear = false;
 
     const BED_TYPES = [
         { value: 'textured_plate', label: 'Textured PEI' },
@@ -145,9 +148,18 @@
         loadPrinters();
         statusTimer = setInterval(loadPrinters, STATUS_INTERVAL);
         cameraTimer = setInterval(() => camera.refresh(printers), CAMERA_INTERVAL);
+        // Polling stops while the tab is hidden; catch up as soon as it is back
+        document.addEventListener('visibilitychange', onVisible);
     });
 
+    function onVisible() {
+        if (document.hidden) return;
+        loadPrinters();
+        camera.refresh(printers);
+    }
+
     onDestroy(() => {
+        if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
         clearInterval(statusTimer);
         clearInterval(cameraTimer);
         pendingTimers.forEach(clearTimeout);
@@ -174,6 +186,7 @@
     }
 
     async function loadPrinters() {
+        if (document.hidden) return;
         try {
             const response = await fetch('/api/printers');
             if (response.ok) {
@@ -240,11 +253,20 @@
         if (sendFor) loadPrinterFiles(printer);
     }
 
-    // Public: anyone can see what is on a printer
+    // Logged in only: file names carry people's names
     async function loadPrinterFiles(printer) {
+        if (!user) {
+            filesError = { ...filesError, [printer.id]: 'Log in to see the files on this printer.' };
+            return;
+        }
         filesLoading = { ...filesLoading, [printer.id]: true };
         try {
-            const response = await fetch(`/api/printers/${printer.id}/files`);
+            const response = await api(`/api/printers/${printer.id}/files`);
+            if (response.status === 401) {
+                user = null;
+                filesError = { ...filesError, [printer.id]: 'Your session expired. Log in again to see the files.' };
+                return;
+            }
             const body = await response.json().catch(() => null);
             if (response.ok && Array.isArray(body)) {
                 printerFiles = { ...printerFiles, [printer.id]: body };
@@ -304,7 +326,9 @@
             // XHR rather than fetch, because sliced files are big enough that
             // a progress bar is worth having
             const xhr = new XMLHttpRequest();
-            xhr.open('POST', `/api/printers/${printer.id}/files`);
+            // The name goes ahead of the file, so a taken or bad name is
+            // refused before the whole file has been uploaded
+            xhr.open('POST', `/api/printers/${printer.id}/files?name=${encodeURIComponent(file.name)}`);
             xhr.setRequestHeader('Authorization', `Bearer ${getToken()}`);
             xhr.upload.onprogress = (e) => {
                 if (e.lengthComputable) {
@@ -472,6 +496,15 @@
         control(printer, 'stop', { method: 'POST' }, `Stop command sent to ${printer.name}`);
     }
 
+    const ACTION_VERBS = { stop: 'Stopped', pause: 'Paused', resume: 'Resumed', start: 'Started' };
+    function actionLabel(printer) {
+        const verb = ACTION_VERBS[printer.last_action] || 'Last changed';
+        const at = printer.last_action_at
+            ? ` at ${new Date(printer.last_action_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+            : '';
+        return `${verb} by ${printer.last_action_by}${at}`;
+    }
+
     // Running, or about to: pause/stop make sense
     function isActive(printer) {
         return printer.online && ACTIVE_STATES.includes(printer.state);
@@ -513,6 +546,7 @@
         startLevel = true;
         startFlow = false;
         startTimelapse = false;
+        startPlateClear = false;
         // The first loaded AMS slot, or the external spool with no AMS fitted
         const slots = amsChoices(printer);
         startSpool = slots.length > 0 ? String(slots[0].index) : 'external';
@@ -527,6 +561,10 @@
     async function startPrint(printer) {
         if (!startFile) {
             showError('Choose a file to print', 6000);
+            return;
+        }
+        if (!startPlateClear) {
+            showError('Confirm the plate is clear first - check the camera picture', 6000);
             return;
         }
 
@@ -566,7 +604,8 @@
                     ams_slot: slot,
                     bed_levelling: startLevel,
                     flow_cali: startFlow,
-                    timelapse: startTimelapse
+                    timelapse: startTimelapse,
+                    plate_clear: startPlateClear
                 })
             },
             `Started ${file} on ${printer.name}`
@@ -821,7 +860,12 @@
                     </div>
 
                     <div class="ratio ratio-16x9 camera">
-                        {#if printer.camera_online && $camera[printer.id]}
+                        {#if printer.camera_online && !user}
+                            <div class="d-flex flex-column align-items-center justify-content-center text-secondary">
+                                <img src="/P1S.png" alt="" class="camera-placeholder mb-2" width="64" height="64" />
+                                <a class="small" href={loginHref}>Log in to see the camera</a>
+                            </div>
+                        {:else if printer.camera_online && $camera[printer.id]}
                             <img src={$camera[printer.id]} alt="Camera view of {printer.name}" />
                         {:else}
                             <div class="d-flex flex-column align-items-center justify-content-center text-secondary">
@@ -948,6 +992,7 @@
                                 <div class="d-flex align-items-center gap-1 text-secondary small mb-3 min-w-0" title={printer.file_name}>
                                     <IconFile size={16} class="icon flex-shrink-0" />
                                     <span class="text-truncate">{tidyFileName(printer.file_name)}</span>
+                                    {#if printer.sent_by}<span class="text-nowrap">· sent by {printer.sent_by}</span>{/if}
                                 </div>
                             {/if}
 
@@ -1041,7 +1086,7 @@
                             {/if}
 
                             {#if printer.last_action_by}
-                                <div class="small text-secondary">Last stopped by {printer.last_action_by}</div>
+                                <div class="small text-secondary">{actionLabel(printer)}</div>
                             {/if}
 
                             {#if notifyOn[printer.id] && !secure}
@@ -1055,9 +1100,10 @@
                                 <div class="files mt-3 pt-3">
                                     {#if canUpload}
                                         <p class="small mb-2">
-                                            <strong>Name your file with your name first</strong> -
-                                            for example <code>srinath_bracket.3mf</code>. That is how
-                                            everyone knows whose print it is.
+                                            Files sent from here are marked as yours, and you get a
+                                            notification when the print ends. Sending from Bambu Studio
+                                            instead? Start the file name with yours, for example
+                                            <code>srinath_bracket.3mf</code>, so people know whose it is.
                                         </p>
 
                                         <div
@@ -1398,14 +1444,27 @@
                         </label>
                     </div>
 
-                    <div class="alert alert-warning mb-0">
-                        <div class="d-flex">
-                            <div><IconAlert size={20} class="icon alert-icon" /></div>
-                            <div>
-                                Check the camera: the plate must be clear and the plate type must
-                                match what you chose.
-                            </div>
+                    <div class="mb-2">
+                        <div class="form-label">The plate right now</div>
+                        <div class="ratio ratio-16x9 camera rounded">
+                            {#if printer.camera_online && $camera[printer.id]}
+                                <img src={$camera[printer.id]} alt="Latest camera view of {printer.name}" />
+                            {:else}
+                                <div class="d-flex align-items-center justify-content-center text-secondary small p-3 text-center">
+                                    No camera picture. Check the plate at the printer before starting.
+                                </div>
+                            {/if}
                         </div>
+                    </div>
+
+                    <div class="alert alert-warning mb-0">
+                        <label class="form-check mb-0">
+                            <input class="form-check-input" type="checkbox" bind:checked={startPlateClear} />
+                            <span class="form-check-label">
+                                I have checked the plate is clear and the plate fitted matches what I chose.
+                                The printer will start moving as soon as I press Start.
+                            </span>
+                        </label>
                     </div>
                 </div>
                 <div class="modal-footer">
@@ -1414,7 +1473,7 @@
                         type="button"
                         class="btn btn-primary"
                         on:click={() => startPrint(printer)}
-                        disabled={!!busy[printer.id] || !startFile}
+                        disabled={!!busy[printer.id] || !startFile || !startPlateClear}
                     >
                         <IconPlay size={18} class="icon" />
                         {busy[printer.id] === 'print' ? 'Starting...' : 'Start print'}

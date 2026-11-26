@@ -1,5 +1,7 @@
 #!/bin/bash
-# Restore the database and item photos from an archive made by ./backup.sh
+# Restore the database, item photos and HTTPS certificate authority from an
+# archive made by ./backup.sh. The archive's copy of .env is put next to the
+# backups for you to compare; the live .env is never overwritten.
 #
 #   ./restore.sh backups/rrc-backup-20260811-120000.tar.gz
 #
@@ -75,6 +77,7 @@ DB_CONTAINER="$($COMPOSE_CMD ps -q db 2>/dev/null | head -1)"
 # -a: also find the backend if it is stopped. The photos are copied into it
 # while it is down, and "docker cp" works on a stopped container.
 BACKEND_CONTAINER="$($COMPOSE_CMD ps -a -q backend 2>/dev/null | head -1)"
+CADDY_CONTAINER="$($COMPOSE_CMD ps -a -q caddy 2>/dev/null | head -1)"
 
 if [ -z "$DB_CONTAINER" ]; then
     echo "❌ The database container is not running. Start the system first (./start.sh)."
@@ -163,12 +166,42 @@ echo "🔄 Starting the backend..."
 $COMPOSE_CMD start backend > /dev/null
 BACKEND_STOPPED=false
 
+CA_RESTORED=false
+if [ -d "$STAGING/caddy-pki" ]; then
+    if [ -n "$CADDY_CONTAINER" ] && $DOCKER_CMD cp "$STAGING/caddy-pki/." "$CADDY_CONTAINER:/data/caddy/pki/"; then
+        echo "🔐 Restored the HTTPS certificate authority; restarting Caddy..."
+        $COMPOSE_CMD restart caddy > /dev/null || echo "⚠️  Could not restart Caddy - run ./restart.sh"
+        CA_RESTORED=true
+    else
+        echo "⚠️  Could not restore the HTTPS certificate authority (is Caddy running?)."
+        echo "   Devices that trusted the old one will warn until they trust the new one."
+    fi
+fi
+
+ENV_COPY=""
+if [ -f "$STAGING/env" ]; then
+    mkdir -p backups
+    ENV_COPY="backups/env-from-$(basename "$ARCHIVE" .tar.gz)"
+    cp "$STAGING/env" "$ENV_COPY"
+    chmod 600 "$ENV_COPY"
+fi
+
 echo ""
 if [ "$PHOTO_COUNT" = "0" ]; then
     echo "✅ Restore complete - the full database is back (photos left unchanged)."
 else
     echo "✅ Restore complete - $PHOTO_COUNT photo(s) and the full database are back."
 fi
+if [ "$CA_RESTORED" = true ]; then
+    echo "   The HTTPS certificate authority is back, so trusted devices keep working."
+fi
 if [ "$SAFETY_BACKUP" = true ]; then
     echo "   The data from before the restore is in $SAFETY_ARCHIVE"
+fi
+if [ -n "$ENV_COPY" ]; then
+    echo ""
+    echo "   The archive's .env is in $ENV_COPY - the live .env was NOT changed."
+    echo "   On a new machine, or if the printers or HTTPS do not come back, compare them:"
+    echo "     diff .env $ENV_COPY"
+    echo "   and copy across what is missing, then ./restart.sh"
 fi

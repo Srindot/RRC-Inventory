@@ -9,11 +9,20 @@ package main
 //     first 4 bytes are the payload length. Roughly one frame every 2 seconds.
 //
 // Commands (stop, pause, resume, light, start) go out on the same MQTT session,
-// and only from the admin page.
+// and only for people with the Control printers permission.
+//
+// Every connection checks the printer's certificate names it: Bambu signs each
+// printer's certificate with its own CA and puts the serial number in the CN
+// (checked on all three lab P1S, on ports 8883, 6000 and 990). The CA is not
+// published, so the chain cannot be verified, but the CN check stops the access
+// code going to some other device that has picked up the printer's address.
 
 import (
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -71,10 +80,14 @@ type PrinterStatus struct {
 	// access code, which the printer does when LAN mode is toggled.
 	AccessCodeProblem bool    `json:"access_code_problem"`
 	UpdatedAt         *string `json:"updated_at"`
-	// Set when an admin has stopped a job, so the action is visible rather
-	// than silent.
+	// The last command someone sent from the site (stop, pause, resume,
+	// start), so the action is visible rather than silent.
+	LastAction   *string `json:"last_action"`
 	LastActionBy *string `json:"last_action_by"`
 	LastActionAt *string `json:"last_action_at"`
+	// Who sent the file being printed (or just finished), when it came
+	// through the site. Empty when it was sent from Bambu Studio or a card.
+	SentBy *string `json:"sent_by"`
 }
 
 // printerReport mirrors the fields we care about from the printer's JSON.
@@ -82,10 +95,13 @@ type PrinterStatus struct {
 // missing field means "unchanged", not "zero".
 type printerReport struct {
 	Print struct {
-		GcodeState    *string  `json:"gcode_state"`
-		Percent       *int     `json:"mc_percent"`
-		RemainingTime *int     `json:"mc_remaining_time"`
-		SubtaskName   *string  `json:"subtask_name"`
+		GcodeState    *string `json:"gcode_state"`
+		Percent       *int    `json:"mc_percent"`
+		RemainingTime *int    `json:"mc_remaining_time"`
+		SubtaskName   *string `json:"subtask_name"`
+		// The printer's last error, as a number. 0x0300400C means the job was
+		// cancelled (see bambuPrintCancelled).
+		PrintError    *int     `json:"print_error"`
 		NozzleTemper  *float64 `json:"nozzle_temper"`
 		BedTemper     *float64 `json:"bed_temper"`
 		ChamberTemper *float64 `json:"chamber_temper"`
@@ -245,8 +261,20 @@ type printer struct {
 	lastFrameAt  time.Time
 	frameVersion uint64
 
+	lastAction   string
 	lastActionBy string
 	lastActionAt time.Time
+	// The last Stop sent from the site, kept apart from other actions so a
+	// later pause or light switch cannot hide who stopped a job.
+	lastStopBy string
+	lastStopAt time.Time
+
+	// The printer's last reported print_error
+	printError int
+
+	// The access code PRINTERS gave this printer, before any code saved
+	// from the admin page replaced it
+	envCode string
 
 	lightOn  bool
 	faults   []HMSFault
@@ -259,11 +287,25 @@ type printer struct {
 	currentJob *trackedJob
 	jobEvents  []jobEvent
 	jobs       *gorm.DB
+	// reconciled is set once the first report after startup has been
+	// matched against the print log rows a previous run left open.
+	reconciled bool
+	// Who sent the current (or last) job's file, and that file's name, for
+	// the status card
+	jobSentBy   string
+	jobSentFile string
 
 	// jobsMu orders database writes for the print log. Taken before mu, never
 	// while holding it.
 	jobsMu sync.Mutex
 	dbJob  *PrintJob
+	// Events that could not be written yet (the database was unreachable),
+	// retried in order on the next report. Owned by the writer, under jobsMu.
+	jobBacklog []jobEvent
+
+	// Held across "is this name taken?" and the transfer itself, so two
+	// people sending the same file name at once cannot overwrite each other
+	uploadMu sync.Mutex
 
 	// Credential health, derived from the camera handshake: the printer
 	// accepts the TCP connection and then hangs up when the code is wrong.
@@ -313,8 +355,8 @@ type PrinterManager struct {
 }
 
 // PrintJob is one print, recorded automatically from the printer's own state
-// changes. Nobody fills in a form - the file name carries who it belongs to,
-// by the naming convention in the printer guidelines.
+// changes. Nobody fills in a form: when the file was sent through the site the
+// sender is recorded, otherwise the file name is all there is to go on.
 type PrintJob struct {
 	gorm.Model
 	PrinterID   string     `json:"printer_id" gorm:"index"`
@@ -322,19 +364,107 @@ type PrintJob struct {
 	FileName    string     `json:"file_name"`
 	StartedAt   time.Time  `json:"started_at"`
 	EndedAt     *time.Time `json:"ended_at"`
-	// finished, failed, stopped, or running while still in progress
+	// finished, failed, stopped, interrupted (the site lost track of it while
+	// restarting), or running while still in progress
 	Result      string `json:"result"`
 	StoppedBy   string `json:"stopped_by"`
 	LastPercent int    `json:"last_percent"`
+	// Who sent the file through the site, when they did
+	SentByID *uint  `json:"sent_by_id"`
+	SentBy   string `json:"sent_by"`
 }
 
 // PrinterCredential stores an access code changed from the admin page, so the
 // new code survives a restart without anyone editing .env on the server.
-// It overrides whatever PRINTERS specifies.
+//
+// It overrides PRINTERS until PRINTERS itself changes: EnvCode is the code
+// PRINTERS held when this one was saved, and if somebody has since edited
+// .env on purpose, their edit wins.
 type PrinterCredential struct {
 	gorm.Model
 	PrinterID  string `gorm:"uniqueIndex"`
 	AccessCode string
+	EnvCode    string
+}
+
+// PrinterAction is one command or change someone made to a printer from the
+// site: the lasting record of who started, stopped or deleted what.
+type PrinterAction struct {
+	ID          uint      `json:"id" gorm:"primaryKey"`
+	CreatedAt   time.Time `json:"created_at" gorm:"index"`
+	PrinterID   string    `json:"printer_id" gorm:"index"`
+	PrinterName string    `json:"printer_name"`
+	UserID      uint      `json:"user_id"`
+	UserName    string    `json:"user_name"`
+	// start, stop, pause, resume, light, upload, delete-file, clear-files,
+	// access-code
+	Action string `json:"action"`
+	Detail string `json:"detail"`
+}
+
+// bambuPrintCancelled is the print_error a Bambu printer reports when a job is
+// cancelled from its screen, Bambu Handy or Studio: HMS 0300_400C, "printing
+// was cancelled" (Bambu wiki, https://wiki.bambulab.com/en/hms/error-code).
+// The printer then reports FAILED, so without this every cancel looked like a
+// failed print.
+const bambuPrintCancelled = 0x0300400C
+
+// pinPrinterCerts switches the certificate check on. Only tests turn it off,
+// because their stand-in printers use a throwaway certificate.
+var pinPrinterCerts = true
+
+// printerTLSConfig is the TLS setup for every connection to a printer.
+func printerTLSConfig(serial string) *tls.Config {
+	return &tls.Config{
+		// Self-signed by Bambu's unpublished CA, so the chain cannot be
+		// checked; the CN is checked instead, below.
+		InsecureSkipVerify: true, // #nosec G402
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if !pinPrinterCerts {
+				return nil
+			}
+			return verifyPrinterCert(rawCerts, serial)
+		},
+	}
+}
+
+// verifyPrinterCert checks the printer's certificate was issued to the serial
+// number we expect.
+func verifyPrinterCert(rawCerts [][]byte, serial string) error {
+	if len(rawCerts) == 0 {
+		return errors.New("the printer sent no certificate")
+	}
+	cert, err := x509.ParseCertificate(rawCerts[0])
+	if err != nil {
+		return fmt.Errorf("the printer's certificate is unreadable: %w", err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(cert.Subject.CommonName), strings.TrimSpace(serial)) {
+		return fmt.Errorf("the device at this address presented a certificate for %q, not printer %s - "+
+			"check the printer's IP address and serial in PRINTERS", cert.Subject.CommonName, serial)
+	}
+	return nil
+}
+
+// mqttClientSuffix makes this process's MQTT client ids unique. The printer
+// drops a session when a second client connects with the same id, so a copy of
+// the site started somewhere else (a laptop, a test run) used to knock the
+// real one off every printer in turn.
+var mqttClientSuffix = func() string {
+	b := make([]byte, 3)
+	if _, err := rand.Read(b); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano()%0xffffff, 16)
+	}
+	return hex.EncodeToString(b)
+}()
+
+// mqttClientID stays within 23 characters, the longest id MQTT 3.1.1 brokers
+// must accept.
+func mqttClientID(printerID string) string {
+	id := "rrc-" + mqttClientSuffix + "-" + printerID
+	if len(id) > 23 {
+		id = id[:23]
+	}
+	return id
 }
 
 // parsePrinterConfig reads the PRINTERS environment variable. Format:
@@ -342,8 +472,13 @@ type PrinterCredential struct {
 //	PRINTERS="Name|host|serial|accesscode,Name2|host2|serial2|accesscode2"
 //
 // Returns an empty slice when unset, so the feature simply stays switched off.
+//
+// A printer's id comes from its name, so renaming a printer in PRINTERS gives
+// it a new id: its print log, saved access code and upload history stay under
+// the old one.
 func parsePrinterConfig(raw string) ([]PrinterConfig, error) {
 	var configs []PrinterConfig
+	seen := map[string]bool{}
 
 	for _, entry := range strings.Split(raw, ",") {
 		entry = strings.TrimSpace(entry)
@@ -364,8 +499,18 @@ func parsePrinterConfig(raw string) ([]PrinterConfig, error) {
 			return nil, fmt.Errorf("printer entry %q has an empty field", entry)
 		}
 
+		id := slugifyPrinterName(parts[0])
+		if seen[id] {
+			// Two names that reduce to the same id would share one card,
+			// one print log and one saved access code. Keep the first.
+			log.Printf("Ignoring printer %q in PRINTERS: its id %q is already used by another printer - give it a different name",
+				parts[0], id)
+			continue
+		}
+		seen[id] = true
+
 		configs = append(configs, PrinterConfig{
-			ID:         slugifyPrinterName(parts[0]),
+			ID:         id,
 			Name:       parts[0],
 			Host:       parts[1],
 			Serial:     parts[2],
@@ -405,19 +550,41 @@ func NewPrinterManager(configs []PrinterConfig, db *gorm.DB) *PrinterManager {
 		quit: make(chan struct{}),
 	}
 
-	// A code changed from the admin page wins over the one in PRINTERS
+	envCodes := make(map[string]string, len(configs))
+	for _, cfg := range configs {
+		envCodes[cfg.ID] = cfg.AccessCode
+	}
+
+	// A code changed from the admin page wins over the one in PRINTERS -
+	// unless PRINTERS has been edited since, which is somebody fixing it on
+	// purpose.
 	if db != nil {
 		var saved []PrinterCredential
 		if err := db.Find(&saved).Error; err == nil {
-			overrides := make(map[string]string, len(saved))
+			byID := make(map[string]PrinterCredential, len(saved))
 			for _, credential := range saved {
-				overrides[credential.PrinterID] = credential.AccessCode
+				byID[credential.PrinterID] = credential
 			}
 			for i := range configs {
-				if code, ok := overrides[configs[i].ID]; ok && code != "" {
-					configs[i].AccessCode = code
-					log.Printf("Printer %s: using the access code saved from the admin page",
+				credential, ok := byID[configs[i].ID]
+				if !ok || credential.AccessCode == "" {
+					continue
+				}
+				env := configs[i].AccessCode
+				switch {
+				case credential.EnvCode == "":
+					// Saved before the env code was recorded: take today's
+					// PRINTERS as the baseline from now on.
+					db.Model(&credential).Update("env_code", env)
+					configs[i].AccessCode = credential.AccessCode
+					log.Printf("Printer %s: using the access code saved from the admin page", configs[i].Name)
+				case credential.EnvCode != env:
+					db.Delete(&credential)
+					log.Printf("Printer %s: PRINTERS has a new access code since one was saved from the admin page - using PRINTERS",
 						configs[i].Name)
+				default:
+					configs[i].AccessCode = credential.AccessCode
+					log.Printf("Printer %s: using the access code saved from the admin page", configs[i].Name)
 				}
 			}
 		}
@@ -426,6 +593,7 @@ func NewPrinterManager(configs []PrinterConfig, db *gorm.DB) *PrinterManager {
 	for _, cfg := range configs {
 		p := &printer{
 			cfg:        cfg,
+			envCode:    envCodes[cfg.ID],
 			cameraPort: printerCameraPort,
 			restart:    make(chan struct{}, 1),
 			quit:       m.quit,
@@ -679,12 +847,10 @@ func (p *printer) newStatusClient() (mqtt.Client, <-chan error) {
 
 	opts := mqtt.NewClientOptions()
 	opts.AddBroker(fmt.Sprintf("ssl://%s", net.JoinHostPort(p.cfg.Host, strconv.Itoa(port))))
-	opts.SetClientID(fmt.Sprintf("rrc-inventory-%s", p.cfg.ID))
+	opts.SetClientID(mqttClientID(p.cfg.ID))
 	opts.SetUsername("bblp")
 	opts.SetPassword(p.accessCode())
-	// The printer uses a self-signed certificate; there is no CA to check it
-	// against, and this traffic never leaves the printer network.
-	opts.SetTLSConfig(&tls.Config{InsecureSkipVerify: true}) // #nosec G402
+	opts.SetTLSConfig(printerTLSConfig(p.cfg.Serial))
 	// Both off: runStatus does its own retrying, so that it can stop and
 	// pick up a new access code between attempts.
 	opts.SetAutoReconnect(false)
@@ -760,6 +926,9 @@ func (p *printer) applyReport(payload []byte) {
 	}
 	if info.SubtaskName != nil {
 		p.fileName = *info.SubtaskName
+	}
+	if info.PrintError != nil {
+		p.printError = *info.PrintError
 	}
 	if info.NozzleTemper != nil {
 		p.nozzleTemp = *info.NozzleTemper
@@ -843,12 +1012,22 @@ type trackedJob struct {
 	FileName string
 }
 
+type jobEventKind int
+
+const (
+	jobOpen  jobEventKind = iota
+	jobClose              // close the current job
+	// jobReconcile is the first report after startup: settle whatever rows
+	// a previous run left "running", and open or adopt the current job.
+	jobReconcile
+)
+
 // jobEvent is one change to the print log, decided under mu and written later
 // by flushJobEvents, in the order it was decided.
 type jobEvent struct {
-	open bool // false means close the current job
+	kind jobEventKind
 
-	// for open
+	// for open, and reconcile
 	fileName  string
 	startedAt time.Time
 
@@ -857,18 +1036,53 @@ type jobEvent struct {
 	endedAt   time.Time
 	stoppedBy string
 
+	// for reconcile: what the printer is doing now
+	state     string
+	cancelled bool
+
 	lastPercent int
+}
+
+// maxJobBacklog caps the events kept for retry while the database is down. A
+// job opens and closes once per print, so this is hours of printing.
+const maxJobBacklog = 100
+
+// stopAttribution is how long after a Stop from the site the job ending is
+// put down to it.
+const stopAttribution = 2 * time.Minute
+
+func isRunningState(state string) bool {
+	return state == "RUNNING" || state == "PAUSE"
 }
 
 // trackJobLocked opens a print job when a machine starts running and closes it
 // when it stops. Called with the lock held; it only queues the database work.
 func (p *printer) trackJobLocked(previousState string) {
-	if p.jobs == nil {
+	if p.jobs == nil || p.state == "" {
 		return
 	}
 
 	now := time.Now()
-	running := p.state == "RUNNING" || p.state == "PAUSE"
+	running := isRunningState(p.state)
+
+	// The first report since the site started. Memory of the open job died
+	// with the last process, so the print log decides what to do with any
+	// rows it left open (see reconcileJobs).
+	if !p.reconciled {
+		p.reconciled = true
+		p.jobEvents = append(p.jobEvents, jobEvent{
+			kind:        jobReconcile,
+			state:       p.state,
+			fileName:    p.fileName,
+			startedAt:   now,
+			cancelled:   p.printError == bambuPrintCancelled,
+			lastPercent: p.progress,
+		})
+		if running {
+			p.currentJob = &trackedJob{FileName: p.fileName}
+		}
+		return
+	}
 
 	// A new job, or the same printer moving on to a different file
 	if running && (p.currentJob == nil || p.currentJob.FileName != p.fileName) {
@@ -877,7 +1091,7 @@ func (p *printer) trackJobLocked(previousState string) {
 		}
 		p.currentJob = &trackedJob{FileName: p.fileName}
 		p.jobEvents = append(p.jobEvents, jobEvent{
-			open:        true,
+			kind:        jobOpen,
 			fileName:    p.fileName,
 			startedAt:   now,
 			lastPercent: p.progress,
@@ -902,21 +1116,41 @@ func (p *printer) trackJobLocked(previousState string) {
 	}
 }
 
+// endResultLocked turns what the printer reported into what happened. A
+// cancel shows up as FAILED on a P1S, so a recent Stop from the site, or the
+// printer's own "cancelled" error, makes it a stop rather than a failure.
+func (p *printer) endResultLocked(result string, at time.Time) (string, string) {
+	if result != "failed" && result != "stopped" {
+		return result, ""
+	}
+	if p.lastStopBy != "" && at.Sub(p.lastStopAt) < stopAttribution {
+		return "stopped", p.lastStopBy
+	}
+	if result == "failed" && p.printError == bambuPrintCancelled {
+		return "stopped", "the printer's screen or the Bambu app"
+	}
+	return result, ""
+}
+
 func (p *printer) closeJobLocked(result string, at time.Time) {
 	if p.currentJob == nil {
 		return
 	}
-	event := jobEvent{result: result, endedAt: at, lastPercent: p.progress}
-	if result == "stopped" && p.lastActionBy != "" &&
-		time.Since(p.lastActionAt) < 2*time.Minute {
-		event.stoppedBy = p.lastActionBy
-	}
-	p.jobEvents = append(p.jobEvents, event)
+	result, stoppedBy := p.endResultLocked(result, at)
+	p.jobEvents = append(p.jobEvents, jobEvent{
+		kind:        jobClose,
+		result:      result,
+		endedAt:     at,
+		stoppedBy:   stoppedBy,
+		lastPercent: p.progress,
+	})
 	p.currentJob = nil
 }
 
 // flushJobEvents writes queued print-log changes. jobsMu keeps them in the
-// order they were queued even if two reports race to flush.
+// order they were queued even if two reports race to flush. An event the
+// database refuses is kept, with everything after it, and retried on the next
+// report, so a blip at the start of a job no longer loses its end.
 func (p *printer) flushJobEvents() {
 	if p.jobs == nil {
 		return
@@ -926,47 +1160,150 @@ func (p *printer) flushJobEvents() {
 	defer p.jobsMu.Unlock()
 
 	p.mu.Lock()
-	events := p.jobEvents
+	events := append(p.jobBacklog, p.jobEvents...)
 	p.jobEvents = nil
 	p.mu.Unlock()
+	p.jobBacklog = nil
 
-	for _, event := range events {
-		if event.open {
-			job := &PrintJob{
-				PrinterID:   p.cfg.ID,
-				PrinterName: p.cfg.Name,
-				FileName:    event.fileName,
-				StartedAt:   event.startedAt,
-				Result:      "running",
-				LastPercent: event.lastPercent,
+	for i, event := range events {
+		var err error
+		switch event.kind {
+		case jobOpen:
+			err = p.openJob(event)
+		case jobClose:
+			err = p.closeJob(event)
+		case jobReconcile:
+			err = p.reconcileJobs(event)
+		}
+		if err != nil {
+			rest := events[i:]
+			if len(rest) > maxJobBacklog {
+				log.Printf("printer %s: print log backlog full, dropping %d old events",
+					p.cfg.Name, len(rest)-maxJobBacklog)
+				rest = rest[len(rest)-maxJobBacklog:]
 			}
-			if err := p.jobs.Create(job).Error; err != nil {
-				log.Printf("printer %s: could not record the start of %s: %v",
-					p.cfg.Name, event.fileName, err)
-				p.dbJob = nil
-				continue
-			}
-			p.dbJob = job
-			continue
+			p.jobBacklog = append([]jobEvent(nil), rest...)
+			log.Printf("printer %s: print log not updated, will retry: %v", p.cfg.Name, err)
+			return
 		}
-
-		if p.dbJob == nil {
-			// Its start was never recorded, so there is no row to finish
-			continue
-		}
-		endedAt := event.endedAt
-		p.dbJob.Result = event.result
-		p.dbJob.EndedAt = &endedAt
-		p.dbJob.StoppedBy = event.stoppedBy
-		p.dbJob.LastPercent = event.lastPercent
-		if err := p.jobs.Save(p.dbJob).Error; err != nil {
-			log.Printf("printer %s: could not record the end of %s: %v",
-				p.cfg.Name, p.dbJob.FileName, err)
-		} else {
-			announcePrintEnd(p.jobs, *p.dbJob)
-		}
-		p.dbJob = nil
 	}
+}
+
+// openJob records the start of a job, with its sender when the file came
+// through the site.
+func (p *printer) openJob(event jobEvent) error {
+	job := &PrintJob{
+		PrinterID:   p.cfg.ID,
+		PrinterName: p.cfg.Name,
+		FileName:    event.fileName,
+		StartedAt:   event.startedAt,
+		Result:      "running",
+		LastPercent: event.lastPercent,
+	}
+	if id, name, ok := printSender(p.jobs, p.cfg.ID, event.fileName); ok {
+		job.SentByID = &id
+		job.SentBy = name
+	}
+	if err := p.jobs.Create(job).Error; err != nil {
+		return fmt.Errorf("record the start of %s: %w", event.fileName, err)
+	}
+	p.dbJob = job
+	p.setJobSender(job)
+	return nil
+}
+
+// closeJob records how the open job ended and tells whoever needs to know.
+func (p *printer) closeJob(event jobEvent) error {
+	if p.dbJob == nil {
+		// Only possible if its start was dropped from a full backlog
+		return nil
+	}
+	endedAt := event.endedAt
+	job := *p.dbJob
+	job.Result = event.result
+	job.EndedAt = &endedAt
+	job.StoppedBy = event.stoppedBy
+	job.LastPercent = event.lastPercent
+	if err := p.jobs.Save(&job).Error; err != nil {
+		return fmt.Errorf("record the end of %s: %w", job.FileName, err)
+	}
+	p.dbJob = nil
+	announcePrintEnd(p.jobs, job)
+	return nil
+}
+
+// reconcileJobs settles the print log after a restart, from the first report
+// the printer sends:
+//
+//   - the same file still printing: that row carries on, start time and all
+//   - the printer finished or failed that file while the site was down: the
+//     row is closed with that result, and its sender hears about it
+//   - anything else: the row is closed as interrupted, since nobody can say
+//     how it ended
+func (p *printer) reconcileJobs(event jobEvent) error {
+	var open []PrintJob
+	if err := p.jobs.Where("printer_id = ? AND result = ?", p.cfg.ID, "running").
+		Order("started_at DESC").Find(&open).Error; err != nil {
+		return fmt.Errorf("look up unfinished prints: %w", err)
+	}
+
+	running := isRunningState(event.state)
+	var adopted *PrintJob
+	settledEnd := false
+	now := time.Now()
+
+	for i := range open {
+		row := open[i]
+		sameFile := row.FileName == event.fileName
+
+		if running && sameFile && adopted == nil {
+			adopted = &open[i]
+			continue
+		}
+
+		result := "interrupted"
+		stoppedBy := ""
+		if sameFile && !settledEnd && (event.state == "FINISH" || event.state == "FAILED") {
+			settledEnd = true
+			result = "finished"
+			if event.state == "FAILED" {
+				result = "failed"
+				if event.cancelled {
+					result, stoppedBy = "stopped", "the printer's screen or the Bambu app"
+				}
+			}
+			row.LastPercent = event.lastPercent
+		}
+		row.Result = result
+		row.StoppedBy = stoppedBy
+		row.EndedAt = &now
+		if err := p.jobs.Save(&row).Error; err != nil {
+			return fmt.Errorf("close unfinished print %s: %w", row.FileName, err)
+		}
+		log.Printf("printer %s: print log entry for %s closed as %s after a restart",
+			p.cfg.Name, row.FileName, result)
+		announcePrintEnd(p.jobs, row)
+	}
+
+	if adopted != nil {
+		p.dbJob = adopted
+		p.setJobSender(adopted)
+		log.Printf("printer %s: picked up %s, still printing since %s",
+			p.cfg.Name, adopted.FileName, adopted.StartedAt.Format(time.RFC3339))
+		return nil
+	}
+	if running {
+		return p.openJob(event)
+	}
+	return nil
+}
+
+// setJobSender remembers who sent the job's file, for the status card.
+func (p *printer) setJobSender(job *PrintJob) {
+	p.mu.Lock()
+	p.jobSentBy = job.SentBy
+	p.jobSentFile = job.FileName
+	p.mu.Unlock()
 }
 
 // --- camera over TLS ----------------------------------------------------
@@ -1070,8 +1407,7 @@ func (p *printer) streamCamera() error {
 	p.mu.RUnlock()
 
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	conn, err := tls.DialWithDialer(dialer, "tcp", address,
-		&tls.Config{InsecureSkipVerify: true}) // #nosec G402 - self-signed printer cert
+	conn, err := tls.DialWithDialer(dialer, "tcp", address, printerTLSConfig(p.cfg.Serial))
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
@@ -1203,8 +1539,10 @@ func (p *printer) status() PrinterStatus {
 	}
 
 	if p.lastActionBy != "" {
+		action := p.lastAction
 		by := p.lastActionBy
 		at := p.lastActionAt.Format(time.RFC3339)
+		status.LastAction = &action
 		status.LastActionBy = &by
 		status.LastActionAt = &at
 	}
@@ -1227,6 +1565,10 @@ func (p *printer) status() PrinterStatus {
 		status.Progress = p.progress
 		status.RemainingMinutes = p.remaining
 		status.FileName = p.fileName
+		if p.jobSentBy != "" && p.jobSentFile == p.fileName {
+			sender := p.jobSentBy
+			status.SentBy = &sender
+		}
 		status.NozzleTemp = p.nozzleTemp
 		status.BedTemp = p.bedTemp
 		status.ChamberTemp = p.chamberTemp
@@ -1247,14 +1589,14 @@ func (m *PrinterManager) Statuses() []PrinterStatus {
 	return statuses
 }
 
-// Frame returns the latest camera frame for one printer.
-func (m *PrinterManager) Frame(id string) ([]byte, bool) {
+// Frame returns the latest camera frame for one printer, and its version,
+// which changes with every new frame.
+func (m *PrinterManager) Frame(id string) ([]byte, uint64, bool) {
 	p, ok := m.byID[id]
 	if !ok {
-		return nil, false
+		return nil, 0, false
 	}
-	frame, _, fresh := p.latestFrame()
-	return frame, fresh
+	return p.latestFrame()
 }
 
 // stoppableStates are the states where stopping a job makes sense.
@@ -1314,7 +1656,7 @@ func (p *printer) pause(adminName string) error {
 		return err
 	}
 
-	p.recordAction(adminName)
+	p.recordAction("pause", adminName)
 	log.Printf("printer %s: pause requested by %s", p.cfg.Name, adminName)
 	return nil
 }
@@ -1334,7 +1676,7 @@ func (p *printer) resume(adminName string) error {
 		return err
 	}
 
-	p.recordAction(adminName)
+	p.recordAction("resume", adminName)
 	log.Printf("printer %s: resume requested by %s", p.cfg.Name, adminName)
 	return nil
 }
@@ -1362,10 +1704,15 @@ func (p *printer) setLight(on bool) error {
 	return nil
 }
 
-func (p *printer) recordAction(adminName string) {
+func (p *printer) recordAction(action, adminName string) {
 	p.mu.Lock()
+	p.lastAction = action
 	p.lastActionBy = adminName
 	p.lastActionAt = time.Now()
+	if action == "stop" {
+		p.lastStopBy = adminName
+		p.lastStopAt = p.lastActionAt
+	}
 	p.mu.Unlock()
 }
 
@@ -1400,10 +1747,7 @@ func (p *printer) stop(adminName string) error {
 		return fmt.Errorf("timed out sending the stop command")
 	}
 
-	p.mu.Lock()
-	p.lastActionBy = adminName
-	p.lastActionAt = time.Now()
-	p.mu.Unlock()
+	p.recordAction("stop", adminName)
 
 	log.Printf("printer %s: stop requested by %s", p.cfg.Name, adminName)
 	return nil
@@ -1459,9 +1803,11 @@ func (m *PrinterManager) UpdateAccessCode(id, code string) error {
 	}
 
 	if m.db != nil {
-		credential := PrinterCredential{PrinterID: id, AccessCode: code}
+		// EnvCode records what PRINTERS said at the time, so a later
+		// deliberate edit of .env is noticed and wins (see NewPrinterManager)
+		credential := PrinterCredential{PrinterID: id, AccessCode: code, EnvCode: p.envCode}
 		err := m.db.Where(PrinterCredential{PrinterID: id}).
-			Assign(PrinterCredential{AccessCode: code}).
+			Assign(PrinterCredential{AccessCode: code, EnvCode: p.envCode}).
 			FirstOrCreate(&credential).Error
 		if err != nil {
 			return fmt.Errorf("could not save the new access code: %w", err)
@@ -1512,6 +1858,29 @@ func (m *PrinterManager) Close() {
 	}
 }
 
+// Audit records one action someone took on a printer from the site. A failure
+// to record is logged, not returned: the action itself has already happened.
+func (m *PrinterManager) Audit(id string, userID uint, userName, action, detail string) {
+	if m.db == nil {
+		return
+	}
+	name := id
+	if p, ok := m.byID[id]; ok {
+		name = p.cfg.Name
+	}
+	entry := PrinterAction{PrinterID: id, PrinterName: name, UserID: userID, UserName: userName,
+		Action: action, Detail: detail}
+	if err := m.db.Create(&entry).Error; err != nil {
+		log.Printf("printer %s: could not record %s by %s: %v", name, action, userName, err)
+	}
+}
+
+// Has reports whether id names a configured printer.
+func (m *PrinterManager) Has(id string) bool {
+	_, ok := m.byID[id]
+	return ok
+}
+
 // Configured reports whether any printers are set up at all.
 func (m *PrinterManager) Configured() bool {
 	return len(m.printers) > 0
@@ -1519,6 +1888,12 @@ func (m *PrinterManager) Configured() bool {
 
 // loadPrinterManager builds the manager from the environment.
 func loadPrinterManager(db *gorm.DB) *PrinterManager {
+	if db != nil {
+		if err := db.AutoMigrate(&PrinterAction{}); err != nil {
+			log.Printf("could not create the printer action log: %v", err)
+		}
+	}
+
 	configs, err := parsePrinterConfig(os.Getenv("PRINTERS"))
 	if err != nil {
 		log.Printf("Ignoring PRINTERS setting: %v", err)

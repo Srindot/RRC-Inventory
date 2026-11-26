@@ -1,5 +1,7 @@
+# Base images are pinned to exact versions so a rebuild never pulls an
+# untested one. Bump them deliberately, and rebuild and test when you do.
 # Development stage
-FROM node:20-alpine AS development
+FROM node:20.19.5-alpine3.22 AS development
 WORKDIR /app
 
 # Copy package files
@@ -16,7 +18,7 @@ EXPOSE 5173
 CMD ["npm", "run", "dev", "--", "--host", "0.0.0.0"]
 
 # Build stage
-FROM node:20-alpine AS build_stage
+FROM node:20.19.5-alpine3.22 AS build_stage
 WORKDIR /app
 
 # Install dependencies
@@ -28,7 +30,7 @@ COPY . .
 RUN npm run build
 
 # Production stage - serve static files with nginx
-FROM nginx:alpine AS production
+FROM nginx:1.29.2-alpine3.22 AS production
 WORKDIR /app
 
 # Copy built static files to nginx html directory

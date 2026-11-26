@@ -553,12 +553,30 @@ func main() {
 	}
 }
 
+// quietRequest keeps routine polling out of the access log: every open
+// printer page asks for status every 5 s and a camera frame per printer every
+// 2 s, which rotated the whole log away within hours and took the record of
+// everything else with it. Errors are still logged.
+func quietRequest(c *gin.Context) bool {
+	if c.Request.Method != http.MethodGet || c.Writer.Status() >= 400 {
+		return false
+	}
+	path := c.Request.URL.Path
+	return path == "/api/printers" || (strings.HasPrefix(path, "/api/printers/") && strings.HasSuffix(path, "/snapshot"))
+}
+
 // newRouter builds every API route. Kept out of main so a test can build it
 // without a database: gin panics on conflicting paths at registration.
 func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, loginLimits *loginLimiter) *gin.Engine {
 	requireLogin := authMiddleware(db, sessions)
 
-	router := gin.Default()
+	// Release mode unless GIN_MODE says otherwise: debug mode prints every
+	// route at start and warns on every request.
+	if os.Getenv(gin.EnvGinMode) == "" {
+		gin.SetMode(gin.ReleaseMode)
+	}
+	router := gin.New()
+	router.Use(gin.LoggerWithConfig(gin.LoggerConfig{Skip: quietRequest}), gin.Recovery())
 
 	// CORS. The site calls the API from its own origin, which needs no CORS
 	// header at all. ALLOWED_ORIGINS (comma separated) lists any other
@@ -632,14 +650,23 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 			c.JSON(200, printers.Statuses())
 		})
 
-		// Latest camera frame as a single JPEG
-		api.GET("/printers/:id/snapshot", func(c *gin.Context) {
-			frame, ok := printers.Frame(c.Param("id"))
+		// Latest camera frame as a single JPEG. Logged in only: the cameras
+		// film whoever is in the room, and the site is open to the whole
+		// campus network. The ETag is the frame's version, so a browser asking
+		// again before a new frame has arrived gets a 304 instead of 90 KB.
+		api.GET("/printers/:id/snapshot", requireLogin, func(c *gin.Context) {
+			frame, version, ok := printers.Frame(c.Param("id"))
 			if !ok {
 				c.JSON(404, gin.H{"error": "No camera image available"})
 				return
 			}
-			c.Header("Cache-Control", "no-store")
+			etag := fmt.Sprintf(`"%s-%d"`, c.Param("id"), version)
+			c.Header("Cache-Control", "no-cache, private")
+			c.Header("ETag", etag)
+			if c.GetHeader("If-None-Match") == etag {
+				c.Status(http.StatusNotModified)
+				return
+			}
 			c.Data(200, "image/jpeg", frame)
 		})
 
@@ -648,6 +675,19 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 		// *uploads*. Starting the print still needs somebody at the machine
 		// who can see the plate is clear.
 		api.POST("/printers/:id/files", limitBody(printerBodyLimit), requireLogin, requirePerm(PermUploadPrints), func(c *gin.Context) {
+			// The page sends the name ahead of the file, so a bad or taken
+			// name is refused before 200 MB has been read. An older page
+			// without it is checked after the upload, as before.
+			target := ""
+			if name := c.Query("name"); name != "" {
+				safe, err := printers.CheckUpload(c.Param("id"), name)
+				if err != nil {
+					c.JSON(400, gin.H{"error": err.Error()})
+					return
+				}
+				target = safe
+			}
+
 			file, err := c.FormFile("file")
 			if err != nil {
 				if bodyTooLarge(err) {
@@ -673,15 +713,20 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 			}
 			defer opened.Close()
 
-			name, err := printers.UploadFile(c.Param("id"), file.Filename, opened, file.Size)
+			if target == "" {
+				target = file.Filename
+			}
+			name, err := printers.UploadFile(c.Param("id"), target, opened, file.Size)
 			if err != nil {
 				c.JSON(400, gin.H{"error": err.Error()})
 				return
 			}
 
-			log.Printf("printer %s: received upload %s", c.Param("id"), name)
+			me := currentUser(c)
 			// So the sender hears how the print goes (see print_notify.go)
-			recordPrintUpload(db, c.Param("id"), name, currentUser(c).ID)
+			recordPrintUpload(db, c.Param("id"), name, me.ID)
+			printers.Audit(c.Param("id"), me.ID, me.Name, "upload",
+				fmt.Sprintf("%s (%d KB)", name, file.Size/1024))
 
 			c.JSON(200, gin.H{
 				"message": fmt.Sprintf(
@@ -691,8 +736,9 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 		})
 
 		// What is already on the printer, so people can confirm their file
-		// arrived and find it on the screen
-		api.GET("/printers/:id/files", func(c *gin.Context) {
+		// arrived and find it on the screen. Logged in only: file names carry
+		// people's names.
+		api.GET("/printers/:id/files", requireLogin, func(c *gin.Context) {
 			files, err := printers.ListFiles(c.Param("id"))
 			if err != nil {
 				c.JSON(400, gin.H{"error": err.Error()})
@@ -889,20 +935,21 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 			// Stop the current print job. Admins only - a stray click here
 			// destroys someone's work, so it is deliberately not public.
 			admin.POST("/printers/:id/stop", managePrinters, func(c *gin.Context) {
-				adminName := currentUser(c).Name
-				if err := printers.Stop(c.Param("id"), adminName); err != nil {
+				me := currentUser(c)
+				if err := printers.Stop(c.Param("id"), me.Name); err != nil {
 					c.JSON(400, gin.H{"error": err.Error()})
 					return
 				}
+				printers.Audit(c.Param("id"), me.ID, me.Name, "stop", "")
 				c.JSON(200, gin.H{"message": "Stop command sent to the printer"})
 			})
 
 			// Start a print from a file already on the printer.
 			//
 			// This is the one command that makes a machine move on its own, so
-			// it is admin-only and the printer must be idle. Whoever presses it
-			// is responsible for the plate being clear - the camera on this page
-			// is there to be looked at first.
+			// it needs Control printers, the printer must not be busy, and the
+			// request must say the plate is clear (plate_clear) - the start
+			// dialog shows the camera for that.
 			admin.POST("/printers/:id/print", managePrinters, func(c *gin.Context) {
 				var req StartRequest
 				if err := c.ShouldBindJSON(&req); err != nil {
@@ -910,11 +957,13 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 					return
 				}
 
-				adminName := currentUser(c).Name
-				if err := printers.StartPrint(c.Param("id"), req, adminName); err != nil {
+				me := currentUser(c)
+				if err := printers.StartPrint(c.Param("id"), req, me.Name); err != nil {
 					c.JSON(400, gin.H{"error": err.Error()})
 					return
 				}
+				printers.Audit(c.Param("id"), me.ID, me.Name, "start",
+					fmt.Sprintf("%s, plate %d, %s, plate confirmed clear", req.FileName, req.Plate, req.BedType))
 				c.JSON(200, gin.H{"message": "Print started"})
 			})
 
@@ -925,13 +974,20 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 					c.JSON(400, gin.H{"error": err.Error()})
 					return
 				}
+				me := currentUser(c)
+				printers.Audit(c.Param("id"), me.ID, me.Name, "delete-file", c.Param("name"))
 				c.JSON(200, gin.H{"message": "File deleted from the printer"})
 			})
 
 			// Clear the whole card, for when a term's worth of plates has
 			// filled it up. Refuses while a job is running.
 			admin.DELETE("/printers/:id/files", managePrinters, func(c *gin.Context) {
-				deleted, err := printers.DeleteAllFiles(c.Param("id"), currentUser(c).Name)
+				me := currentUser(c)
+				deleted, err := printers.DeleteAllFiles(c.Param("id"), me.Name)
+				if deleted > 0 {
+					printers.Audit(c.Param("id"), me.ID, me.Name, "clear-files",
+						fmt.Sprintf("%d file(s) deleted", deleted))
+				}
 				if err != nil {
 					c.JSON(400, gin.H{"error": err.Error(), "deleted": deleted})
 					return
@@ -944,19 +1000,23 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 
 			// Pause the current job - reversible, unlike stop
 			admin.POST("/printers/:id/pause", managePrinters, func(c *gin.Context) {
-				if err := printers.Pause(c.Param("id"), currentUser(c).Name); err != nil {
+				me := currentUser(c)
+				if err := printers.Pause(c.Param("id"), me.Name); err != nil {
 					c.JSON(400, gin.H{"error": err.Error()})
 					return
 				}
+				printers.Audit(c.Param("id"), me.ID, me.Name, "pause", "")
 				c.JSON(200, gin.H{"message": "Pause command sent to the printer"})
 			})
 
 			// Resume a paused job
 			admin.POST("/printers/:id/resume", managePrinters, func(c *gin.Context) {
-				if err := printers.Resume(c.Param("id"), currentUser(c).Name); err != nil {
+				me := currentUser(c)
+				if err := printers.Resume(c.Param("id"), me.Name); err != nil {
 					c.JSON(400, gin.H{"error": err.Error()})
 					return
 				}
+				printers.Audit(c.Param("id"), me.ID, me.Name, "resume", "")
 				c.JSON(200, gin.H{"message": "Resume command sent to the printer"})
 			})
 
@@ -982,6 +1042,8 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				if *req.On {
 					state = "on"
 				}
+				me := currentUser(c)
+				printers.Audit(c.Param("id"), me.ID, me.Name, "light", "turned "+state)
 				c.JSON(200, gin.H{"message": "Chamber light turned " + state})
 			})
 
@@ -999,6 +1061,20 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				c.JSON(200, jobs)
 			})
 
+			// Who did what to the printers from the site, newest first
+			admin.GET("/printer-actions", managePrinters, func(c *gin.Context) {
+				limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
+				if limit < 1 || limit > 500 {
+					limit = 50
+				}
+				var actions []PrinterAction
+				if err := db.Order("created_at DESC").Limit(limit).Find(&actions).Error; err != nil {
+					c.JSON(500, gin.H{"error": "Failed to retrieve printer actions"})
+					return
+				}
+				c.JSON(200, actions)
+			})
+
 			// Print log as CSV
 			admin.GET("/export-print-jobs-csv", managePrinters, func(c *gin.Context) {
 				var jobs []PrintJob
@@ -1012,7 +1088,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 
 				writer := newSafeCSVWriter(c.Writer)
 				defer writer.Flush()
-				writer.Write([]string{"ID", "Printer", "File", "Started", "Ended",
+				writer.Write([]string{"ID", "Printer", "File", "Sent By", "Started", "Ended",
 					"Minutes", "Result", "Stopped By", "Last Percent"})
 
 				for _, job := range jobs {
@@ -1026,6 +1102,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 						strconv.Itoa(int(job.ID)),
 						job.PrinterName,
 						job.FileName,
+						job.SentBy,
 						job.StartedAt.Local().Format("2006-01-02 15:04:05"),
 						ended,
 						minutes,
@@ -1054,6 +1131,9 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 					c.JSON(400, gin.H{"error": err.Error()})
 					return
 				}
+				me := currentUser(c)
+				// Never the code itself
+				printers.Audit(c.Param("id"), me.ID, me.Name, "access-code", "access code changed")
 
 				c.JSON(200, gin.H{
 					"message": "Access code updated. Reconnecting to the printer...",

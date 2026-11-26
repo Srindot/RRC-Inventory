@@ -202,8 +202,10 @@ the ones it showed. Read notifications are deleted after 90 days.
 The **3D Printers** page shows live status for the lab's Bambu Lab P1S
 printers: whether each is idle or printing, progress, time remaining,
 temperatures, AMS filament and a camera view (about one frame every two
-seconds, the fastest the P1S allows over the local network). Anyone can view
-it.
+seconds, the fastest the P1S allows over the local network). Anyone can see the
+status; the camera and the list of files on each printer need a login, because
+the cameras film whoever is in the room and file names carry people's names.
+The page stops polling while its tab is hidden.
 
 **AMS filament.** Each AMS slot shows material, colour, remaining amount and
 which slot is feeding, plus the unit's humidity and temperature. This comes
@@ -214,14 +216,33 @@ amount shown as unknown.
 **Sending files.** Users with *send files to printers* (every group by default)
 can drag a sliced `.3mf` or `.gcode` onto a printer's card. The file is copied
 to the printer's storage, so nobody has to switch to the printer network to
-send it from Bambu Studio. Start file names with your own name
-(`srinath_bracket.3mf`): the printer reports the file name, and that is how the
-site shows whose print is running. Senders are notified when their print
-finishes or fails.
+send it from Bambu Studio. A name already on the printer is refused before the
+file is uploaded, and two people sending the same name at once cannot
+overwrite each other.
 
-**Control.** Starting, pausing, resuming and stopping prints, and deleting
-files from a printer, need *control printers* access. Stops are recorded and
-shown on the printer's card.
+**Whose print is it.** A file sent through the site is recorded as yours: the
+printer card shows "sent by" while it prints, the print log has a *Sent by*
+column, and you are notified when it finishes, fails or is stopped. For files
+sent from Bambu Studio or a card the site cannot know, so start those names
+with your own (`srinath_bracket.3mf`).
+
+**Control.** Starting, pausing, resuming and stopping prints, the chamber light,
+and deleting files from a printer need *control printers* access (Lab Admins
+and Server Admins by default). Prints can be started from the site: the start
+dialog shows the latest camera picture and will not send the job until you tick
+that the plate is clear, because a P1S cannot tell and a printer showing
+*Finished* usually still has the last part on it.
+
+**Print log.** Every print is recorded from the printers' own state: start,
+end, result, and who stopped it. A print cancelled on the printer's screen or
+in the Bambu app is recorded as stopped, not failed, and only genuine failures
+alert the printer admins. Restarting the site mid-print picks the job up again;
+a print that ended while the site was down is closed with its real result, or
+marked *interrupted* if that cannot be known.
+
+**Printer actions.** Admin → Printers lists who started, stopped, paused,
+resumed, sent or deleted what, and who changed an access code, with the time.
+This is kept in the database, so it survives restarts and log rotation.
 
 ### Configuration
 
@@ -237,10 +258,21 @@ printer on the network. If `PRINTERS` is unset, the printer page is hidden. The
 server must be able to reach the printers' network. Access codes are
 credentials: keep them in `.env`, never in the repository.
 
+A printer's id comes from its name, so renaming a printer in `PRINTERS` gives
+it a new id: its print log, saved access code and upload history stay with the
+old name. Two names that reduce to the same id (`Printer 1` and `printer-1`)
+are refused; the second is skipped with a message in the logs.
+
+The site checks each printer's certificate names the serial in `PRINTERS`
+before sending it the access code, so a wrong IP address shows the printer as
+offline (with the reason in `./logs.sh backend`) rather than handing the code to
+whatever device answers there.
+
 If a printer's access code changes (toggling LAN mode regenerates it), its card
 shows an **Access code changed** warning and an admin can paste the new code
 into the page. The printer reconnects without a restart, and the new code is
-stored in the database, overriding `PRINTERS` from then on.
+stored in the database, overriding `PRINTERS` - until someone edits that
+printer's code in `PRINTERS`, which then wins on the next restart.
 
 ## HTTPS
 
@@ -288,12 +320,18 @@ All data is stored in Docker named volumes and survives `./stop.sh`,
 ./backup.sh
 ```
 
-This writes a single archive to `backups/` containing a full database dump and
-every item photo. The site must be running; if the database or backend is down,
-or the photos cannot be copied, the script fails rather than writing an
-incomplete archive. Archives contain borrowers' names and phone numbers, so
-`backups/` is readable by its owner only. Copy archives off the machine
-regularly: a backup on the same disk does not survive that disk failing.
+This writes a single archive to `backups/` containing a full database dump,
+every item photo, a copy of `.env`, and Caddy's local certificate authority (so
+devices that trust the HTTPS certificate keep trusting it after a rebuild). The
+site must be running; if the database or backend is down, or the photos cannot
+be copied, the script fails rather than writing an incomplete archive.
+
+> **Archives hold secrets** - the database password, printer access codes and
+> the HTTPS CA's private key - as well as everyone's names and phone numbers.
+> `backups/` and the archives are readable by their owner only. **Copy archives
+> off this machine regularly** (a laptop, an encrypted drive): backups on the
+> same disk as the site are lost with that disk, or with the account that owns
+> them.
 
 ### Restoring
 
@@ -306,24 +344,29 @@ archive's contents. It first saves the current data to
 `backups/rrc-pre-restore-*.tar.gz`, so a mistaken restore can be undone. The
 backend is stopped during the restore and the database is restored in a single
 transaction, so a broken dump changes nothing. An archive without photos leaves
-existing photos in place.
+existing photos in place. The HTTPS certificate authority is put back if the
+archive has it. The archive's `.env` is saved as `backups/env-from-<archive>`
+for you to compare; the live `.env` is never overwritten.
 
-To move the site to a new machine: clone the repository, copy `.env` and a
-backup archive across, run `./start.sh`, then restore.
+To move the site to a new machine: clone the repository, extract `env` from the
+archive (`tar -xzf <archive> ./env`) and save it as `.env`, run `./start.sh`,
+then restore.
 
 ### Automatic daily backups
 
 `./backup.sh --cron` runs non-interactively: it prints nothing unless something
 fails, keeps the newest 14 `rrc-backup-*` archives (`--keep N` to change), and
 never prunes the safety copies made by `restore.sh`. It exits non-zero on
-failure. Add it to the crontab of the user that runs the site, who must be in
-the `docker` group:
+failure. `./setup.sh` offers to add it; to add it by hand, use the crontab of the
+user that runs the site, who must be in the `docker` group:
 
 ```bash
 30 2 * * * /home/USER/RRC-Inventory/backup.sh --cron >> /home/USER/RRC-Inventory/backups/backup.log 2>&1
 ```
 
-An empty `backups/backup.log` means every run succeeded.
+An empty `backups/backup.log` means every run succeeded (a warning about the
+certificate authority means Caddy was not running; everything else was saved).
+Nightly archives sit on this machine - still copy one off it every week or so.
 
 Admins can also export loans, bookings and print jobs as CSV from the Admin
 page. CSV exports do not include photos and are not a substitute for
