@@ -1,10 +1,10 @@
 package main
 
-// Notifications when a print ends. Prints are started on the printer, so the
-// website only knows whose a print is if they sent the file from the website:
-// each upload is remembered here, and when the print log closes a job with
-// the same file on the same printer, its sender hears how it went. Failures
-// also go to the people who look after the printers.
+// Notifications when a print ends. The website only knows whose a print is if
+// they sent the file from the website: each upload is remembered here, the
+// print log links a job to its sender when it starts, and the sender hears how
+// it went. Genuine failures also go to the people who look after the printers;
+// cancelled jobs do not, since somebody meant to cancel them.
 
 import (
 	"fmt"
@@ -49,6 +49,24 @@ func recordPrintUpload(db *gorm.DB, printerID, fileName string, userID uint) {
 	}
 }
 
+// printSender finds who sent this file to this printer through the site: the
+// most recent upload of the same name in the last two weeks.
+func printSender(db *gorm.DB, printerID, fileName string) (uint, string, bool) {
+	var upload PrintUpload
+	err := db.Where("printer_id = ? AND name_key = ? AND created_at > ?",
+		printerID, printNameKey(fileName), time.Now().Add(-printUploadWindow)).
+		Order("created_at DESC").First(&upload).Error
+	if err != nil {
+		return 0, "", false
+	}
+	var user User
+	name := ""
+	if db.Select("name").First(&user, upload.UserID).Error == nil {
+		name = user.Name
+	}
+	return upload.UserID, name, true
+}
+
 // printEndMessage is the notification text for a job that has ended, or ""
 // for results nobody needs telling about.
 func printEndMessage(job PrintJob) string {
@@ -63,6 +81,8 @@ func printEndMessage(job PrintJob) string {
 			return fmt.Sprintf("%s stopped %s on %s at %d%%", job.StoppedBy, name, job.PrinterName, job.LastPercent)
 		}
 		return fmt.Sprintf("%s stopped printing %s at %d%%", job.PrinterName, name, job.LastPercent)
+	case "interrupted":
+		return fmt.Sprintf("%s: the site lost track of %s while it was restarting - check the printer to see how it ended", job.PrinterName, name)
 	}
 	return ""
 }
@@ -76,16 +96,18 @@ func announcePrintEnd(db *gorm.DB, job PrintJob) {
 	}
 
 	var recipients []uint
-	var upload PrintUpload
-	err := db.Where("printer_id = ? AND name_key = ? AND created_at > ?",
-		job.PrinterID, printNameKey(job.FileName), time.Now().Add(-printUploadWindow)).
-		Order("created_at DESC").First(&upload).Error
-	if err == nil {
-		recipients = append(recipients, upload.UserID)
+	var sender uint
+	if job.SentByID != nil {
+		sender = *job.SentByID
+	} else if id, _, ok := printSender(db, job.PrinterID, job.FileName); ok {
+		sender = id
+	}
+	if sender != 0 {
+		recipients = append(recipients, sender)
 	}
 	if job.Result == "failed" {
 		for _, id := range usersWithPerm(db, PermManagePrinters) {
-			if id != upload.UserID {
+			if id != sender {
 				recipients = append(recipients, id)
 			}
 		}

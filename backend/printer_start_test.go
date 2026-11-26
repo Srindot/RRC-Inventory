@@ -101,7 +101,7 @@ func TestProjectFilePlateNumberIsUsed(t *testing.T) {
 func TestValidateStart(t *testing.T) {
 	// Defaults to plate 1 rather than plate 0, which names a file that does
 	// not exist inside any 3MF.
-	req := StartRequest{FileName: "a.gcode.3mf", BedType: "cool_plate"}
+	req := StartRequest{FileName: "a.gcode.3mf", BedType: "cool_plate", PlateClear: true}
 	if err := validateStart(&req); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestValidateStart(t *testing.T) {
 	}
 
 	// Names are taken as the printer lists them, spaces and brackets included
-	req = StartRequest{FileName: "Benchy (1).gcode.3mf", BedType: "cool_plate"}
+	req = StartRequest{FileName: "Benchy (1).gcode.3mf", BedType: "cool_plate", PlateClear: true}
 	if err := validateStart(&req); err != nil {
 		t.Fatalf("a name from the printer's listing was refused: %v", err)
 	}
@@ -130,6 +130,8 @@ func TestValidateStart(t *testing.T) {
 		{FileName: "a.gcode.3mf", BedType: "cool_plate", Plate: -1},
 		{FileName: "a.gcode.3mf", BedType: "cool_plate", UseAMS: true, AMSSlot: -1},
 		{FileName: "a.gcode.3mf", BedType: "cool_plate", UseAMS: true, AMSSlot: 99},
+		// Nobody said the plate is clear
+		{FileName: "a.gcode.3mf", BedType: "cool_plate", PlateClear: false},
 	} {
 		req := bad
 		if err := validateStart(&req); err == nil {
@@ -146,7 +148,7 @@ func TestStartRefusedWhileBusy(t *testing.T) {
 	for _, state := range []string{"RUNNING", "PAUSE", "PREPARE", "SLICING"} {
 		p.state = state
 		err := p.startPrint(StartRequest{
-			FileName: "a.gcode.3mf", BedType: "cool_plate",
+			FileName: "a.gcode.3mf", BedType: "cool_plate", PlateClear: true,
 		}, "tester")
 		if err == nil {
 			t.Errorf("start allowed while %s", state)
@@ -164,7 +166,7 @@ func TestStartRefusedWhenFileMissing(t *testing.T) {
 	p.state = "IDLE"
 
 	err := p.startPrint(StartRequest{
-		FileName: "missing.gcode.3mf", BedType: "cool_plate",
+		FileName: "missing.gcode.3mf", BedType: "cool_plate", PlateClear: true,
 	}, "tester")
 	if err == nil || !strings.Contains(err.Error(), "not on the printer") {
 		t.Errorf("expected a missing-file error, got: %v", err)
@@ -184,7 +186,7 @@ func TestStartAcceptsNamesFromBambuStudio(t *testing.T) {
 	for _, name := range []string{"Benchy (1).gcode.3mf", "bracket v2 [final].3mf"} {
 		fake.put(name, []byte("plate"))
 
-		err := p.startPrint(StartRequest{FileName: name, BedType: "cool_plate"}, "tester")
+		err := p.startPrint(StartRequest{FileName: name, BedType: "cool_plate", PlateClear: true}, "tester")
 		if err == nil {
 			t.Fatalf("start of %q succeeded with no printer connected", name)
 		}

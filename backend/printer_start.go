@@ -4,9 +4,9 @@ package main
 //
 // Everything else this system sends a printer is either read-only or a way to
 // stop something. This is the one command that makes a machine move on its own,
-// so it is admin-only, the printer must be idle, and the file has to be there
-// already. Whoever presses the button is responsible for the plate being clear;
-// the camera on the admin page is there to be looked at first.
+// so it needs the Control printers permission, the printer must not be busy,
+// the file has to be there already, and the sender has to confirm the plate is
+// clear (the start dialog shows the latest camera frame for that).
 
 import (
 	"bytes"
@@ -57,6 +57,10 @@ type StartRequest struct {
 	BedLevelling bool `json:"bed_levelling"`
 	FlowCali     bool `json:"flow_cali"`
 	Timelapse    bool `json:"timelapse"`
+	// PlateClear is the sender saying they have looked and the plate is
+	// empty. A P1S has no sensor for it, and FINISH or FAILED - both states a
+	// print can be started from - usually mean the last part is still there.
+	PlateClear bool `json:"plate_clear"`
 }
 
 // projectFileCommand is the body of a project_file command, in the order Bambu
@@ -141,6 +145,9 @@ func validateStart(req *StartRequest) error {
 	if strings.TrimSpace(req.FileName) == "" {
 		return fmt.Errorf("choose a file to print")
 	}
+	if !req.PlateClear {
+		return fmt.Errorf("confirm the plate is clear before starting - check the camera, or the printer itself")
+	}
 
 	// The name is taken as the printer lists it, for the same reason DeleteFile
 	// does: a file Bambu Studio put on the card keeps its spaces and brackets,
@@ -214,7 +221,7 @@ func (p *printer) startPrint(req StartRequest, adminName string) error {
 		return err
 	}
 
-	p.recordAction(adminName)
+	p.recordAction("start", adminName)
 	log.Printf("printer %s: start %s (plate %d, bed %s, ams %v slot %d) requested by %s",
 		p.cfg.Name, req.FileName, req.Plate, req.BedType, req.UseAMS, req.AMSSlot, adminName)
 	return nil
