@@ -1,5 +1,7 @@
+# Base images are pinned to exact versions so a rebuild never pulls an
+# untested one. Bump them deliberately, and rebuild and test when you do.
 # --- Development Stage ---
-FROM golang:1.24-alpine AS development
+FROM golang:1.24.9-alpine3.22 AS development
 WORKDIR /app
 
 # Copy go mod files
@@ -18,7 +20,7 @@ EXPOSE 8080
 CMD ["go", "run", "."]
 
 # --- Production Builder Stage ---
-FROM golang:1.24-alpine AS builder
+FROM golang:1.24.9-alpine3.22 AS builder
 
 # Set the working directory inside the container
 WORKDIR /app
@@ -35,7 +37,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -o /main .
 
 # --- Production Stage ---
-FROM alpine:latest AS production
+FROM alpine:3.22.2 AS production
 
 # Timezone data, so TZ (e.g. Asia/Kolkata) actually resolves - without this
 # Go silently falls back to UTC and due dates shift by hours.

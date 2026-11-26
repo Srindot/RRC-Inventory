@@ -45,10 +45,13 @@ reachable on the IIIT network (wifi@iiith or OpenVPN).
 5. Open `http://<server-ip>/login` and log in with `ADMIN_USERNAME` in the email field.
    If you left `ADMIN_PASSWORD` empty, the generated password is in `./logs.sh`.
 6. Change that password (**Account** page), then make a second Server Admin (below).
-7. Set up the nightly backup cron job (README, "Automatic daily backups").
+7. Set up the nightly backup cron job: `./setup.sh` offers to, or see the README,
+   "Automatic daily backups".
 
-Moving to a new machine: do steps 1-4, copy `.env` and a backup archive over, then
-`./restore.sh <archive>`.
+Moving to a new machine: do steps 1-2, extract `.env` from a backup archive
+(`tar -xzf <archive> ./env && mv env .env`), do steps 4-5, then `./restore.sh <archive>`.
+The restore also brings back the HTTPS certificate authority, so devices that
+trusted the old server keep working.
 
 ---
 
@@ -172,10 +175,28 @@ these bookings, but a robot that only threads can book still needs a thread with
 
 Commands and details are in the README ("Data, backups and portability"). In short:
 
-- `./backup.sh` - one archive in `backups/` with the database and photos.
+- `./backup.sh` - one archive in `backups/` with the database, photos, `.env` and the
+  HTTPS certificate authority.
 - `./backup.sh --cron` nightly via crontab, keeps 14.
-- `./restore.sh backups/<archive>` - saves a safety copy first, then restores.
-- Copy archives off the machine regularly. Check `backups/backup.log` is empty.
+- `./restore.sh backups/<archive>` - saves a safety copy first, then restores; puts the
+  archive's `.env` in `backups/env-from-<archive>` to compare, never over the live one.
+- **Archives hold secrets** (database password, printer access codes, the CA key). Keep
+  them private, and **copy one off this machine every week or so** - the backups share
+  a disk and a home directory with the site, so a dead disk or a removed account takes
+  both. Check `backups/backup.log` is empty.
+
+### Printer problems
+
+- **Who did that?** Admin → Printers → *Printer actions* lists every start, stop, pause,
+  resume, upload, file delete and access-code change made from the site, with the person.
+- **A printer shows offline and the log says "presented a certificate for ..., not
+  printer ..."**: the IP address in `PRINTERS` now belongs to a different device (or the
+  serial is wrong). Find the printer's real IP (`tools/printer_discover.py`), fix
+  `PRINTERS`, `./restart.sh`.
+- **Access code changed**: paste the new code into the printer's card. If you fix it in
+  `PRINTERS` instead, that wins on the next restart over any code saved from the page.
+- **Renaming a printer** in `PRINTERS` changes its id; its print log and saved code stay
+  under the old name.
 
 ---
 
@@ -185,9 +206,19 @@ Commands and details are in the README ("Data, backups and portability"). In sho
 cd backend && go test ./...
 ```
 
-No database is needed. Some printer tests start fake printers on `127.0.0.1`, so they fail
-in sandboxes that forbid opening local ports - that is the environment, not the code. Run
-the tests before deploying any backend change.
+Most tests need no database. Some printer tests start fake printers on `127.0.0.1`, so they
+fail in sandboxes that forbid opening local ports - that is the environment, not the code.
+Tests that do need Postgres skip themselves unless `TEST_DATABASE_URL` points at a scratch
+database (they empty the tables they use - never point it at the live one):
+
+```bash
+docker run -d --rm --name scratch-db -p 55432:5432 -e POSTGRES_PASSWORD=p postgres:16-alpine
+TEST_DATABASE_URL='postgresql://postgres:p@localhost:55432/postgres?sslmode=disable' go test ./...
+docker stop scratch-db
+```
+
+Run the tests before deploying any backend change. Base images in the Dockerfiles and
+`docker-compose.yml` are pinned to exact versions; bump them on purpose and test.
 
 ---
 
@@ -203,7 +234,7 @@ the tests before deploying any backend change.
 | `threads.go` | Research threads, members, robot access and weekly allowances |
 | `dashboard.go` | The Dashboard: needs you, my threads, lab usage |
 | `inventory.go` | Item catalogue, borrowing, returns, hand-over, overdue answers, hourly reminders, merge |
-| `printers*.go`, `printer_*.go` | Bambu printer status, camera, file upload, start/stop |
+| `printers*.go`, `printer_*.go` | Bambu printer status, camera, file upload, start/stop, print log, action log |
 | `*_test.go` | Tests |
 
 **Frontend** (`frontend/src/`, SvelteKit):

@@ -150,6 +150,26 @@ else
     print_warning "  sudo systemctl enable rrc-inventory.service"
 fi
 
+# Nightly backups. Off unless asked for: it edits this user's crontab.
+BACKUP_LINE="30 2 * * * ${REPO_DIR}/backup.sh --cron >> ${REPO_DIR}/backups/backup.log 2>&1"
+if crontab -l 2>/dev/null | grep -qF "${REPO_DIR}/backup.sh"; then
+    print_success "Nightly backups are already in the crontab."
+elif [ -t 0 ]; then
+    read -r -p "Back up every night at 02:30 (adds a line to ${USER}'s crontab)? [y/N] " ADD_CRON
+    if [[ "$ADD_CRON" =~ ^[Yy] ]]; then
+        mkdir -p "${REPO_DIR}/backups" && chmod 700 "${REPO_DIR}/backups"
+        if ( crontab -l 2>/dev/null; echo "$BACKUP_LINE" ) | crontab -; then
+            print_success "Nightly backups added. Copy archives off this machine regularly."
+        else
+            print_warning "Could not edit the crontab. Add this line with crontab -e:"
+            print_warning "  $BACKUP_LINE"
+        fi
+    else
+        print_warning "No nightly backups. To add them later: crontab -e, then"
+        print_warning "  $BACKUP_LINE"
+    fi
+fi
+
 # Note: mDNS/Bonjour support removed. Use server IP to access the application.
 print_status "Using IP-based access instructions. mDNS setup removed."
 

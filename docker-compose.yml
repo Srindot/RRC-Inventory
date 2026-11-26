@@ -65,7 +65,9 @@ services:
 
   # Caddy Reverse Proxy
   caddy:
-    image: caddy:2-alpine
+    # Pinned, like the Dockerfiles' base images, so a rebuild never pulls an
+    # untested version. Bump deliberately.
+    image: caddy:2.10.2-alpine
     restart: always
     logging: *default-logging
     environment:
