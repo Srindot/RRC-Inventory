@@ -340,3 +340,118 @@ func TestReconcileOnlyAnnouncesARecentInterruptedJob(t *testing.T) {
 		t.Errorf("expected one message about recent_part, got %q", texts)
 	}
 }
+
+// An idle printer keeps showing its last print's state and file. A weeks-old
+// orphan row with that name is a leftover, not that print: it closes as
+// interrupted with no duration, and nobody is told.
+func TestReconcileIgnoresAStaleOrphanWithTheSameFile(t *testing.T) {
+	for _, state := range []string{"FINISH", "FAILED"} {
+		t.Run(state, func(t *testing.T) {
+			db := testJobsDB(t)
+			g := Group{Name: "Lab Admin"}
+			db.Create(&g)
+			db.Create(&GroupPermission{GroupID: g.ID, Perm: PermManagePrinters})
+			db.Create(&User{Name: "Manager", Email: "m@x", Status: UserActive, GroupID: g.ID})
+			sender := User{Name: "Asha", Email: "asha@x", Status: UserActive, GroupID: g.ID}
+			db.Create(&sender)
+			recordPrintUpload(db, "printer-1", "part.gcode.3mf", sender.ID)
+
+			old := time.Now().Add(-20 * 24 * time.Hour).Truncate(time.Second)
+			db.Create(&PrintJob{PrinterID: "printer-1", PrinterName: "Printer 1", FileName: "part", StartedAt: old, Result: "running"})
+
+			p := dbPrinter(db)
+			p.report(state, "part", 0)
+			p.flushJobEvents()
+
+			got := jobsByFile(t, db)["part"]
+			if got.Result != "interrupted" || got.EndedAt == nil || !got.EndedAt.Equal(old) {
+				t.Errorf("stale orphan should close as interrupted with no duration, got %+v", got)
+			}
+			var n int64
+			db.Model(&Notification{}).Count(&n)
+			if n != 0 {
+				t.Errorf("%d notifications about a print from 20 days ago, want 0", n)
+			}
+		})
+	}
+}
+
+// An orphan older than the printer's newest finished row is not the print it
+// is reporting on, however recent it is.
+func TestReconcileIgnoresAnOrphanOlderThanTheLastClosedJob(t *testing.T) {
+	db := testJobsDB(t)
+	orphanStart := time.Now().Add(-5 * time.Hour)
+	db.Create(&PrintJob{PrinterID: "printer-1", PrinterName: "Printer 1", FileName: "part", StartedAt: orphanStart, Result: "running"})
+	ended := time.Now().Add(-time.Hour)
+	db.Create(&PrintJob{PrinterID: "printer-1", PrinterName: "Printer 1", FileName: "other", StartedAt: orphanStart.Add(time.Hour), EndedAt: &ended, Result: "finished"})
+
+	p := dbPrinter(db)
+	p.report("FINISH", "part", 0)
+	p.flushJobEvents()
+
+	if got := jobsByFile(t, db)["part"]; got.Result != "interrupted" {
+		t.Errorf("orphan older than the last closed job recorded as %q", got.Result)
+	}
+	var n int64
+	db.Model(&Notification{}).Count(&n)
+	if n != 0 {
+		t.Errorf("%d notifications, want 0", n)
+	}
+}
+
+// A printer running a file with the same name as a weeks-old orphan starts a
+// new row instead of inheriting the orphan's start time.
+func TestReconcileDoesNotAdoptAStaleOrphan(t *testing.T) {
+	db := testJobsDB(t)
+	old := time.Now().Add(-10 * 24 * time.Hour)
+	db.Create(&PrintJob{PrinterID: "printer-1", PrinterName: "Printer 1", FileName: "part", StartedAt: old, Result: "running"})
+
+	p := dbPrinter(db)
+	p.report("RUNNING", "part", 0)
+	p.flushJobEvents()
+
+	var rows []PrintJob
+	db.Order("started_at").Find(&rows)
+	if len(rows) != 2 || rows[0].Result != "interrupted" || rows[1].Result != "running" || time.Since(rows[1].StartedAt) > time.Minute {
+		t.Fatalf("expected the old row closed and a new running row, got %+v", rows)
+	}
+}
+
+// A printer moving to a different file mid-run (no restart) closes the old
+// job quietly: telling its sender the site was restarting would be false.
+func TestFileSwitchMidRunIsQuiet(t *testing.T) {
+	p := trackingPrinter()
+	p.report("RUNNING", "first", 0)
+	p.takeEvents()
+
+	p.report("RUNNING", "second", 0)
+	events := p.takeEvents()
+	if len(events) != 2 || events[0].kind != jobClose || events[0].result != "interrupted" || !events[0].quiet || events[1].kind != jobOpen {
+		t.Fatalf("expected a quiet close then an open, got %+v", events)
+	}
+}
+
+// The cancel code left over from the last job must not turn the next job's
+// genuine failure into a "stopped".
+func TestStaleCancelCodeDoesNotCarryOver(t *testing.T) {
+	p := trackingPrinter()
+	p.report("RUNNING", "first", 0)
+	p.report("FAILED", "first", bambuPrintCancelled)
+	p.takeEvents()
+
+	// The printer does not resend print_error, so the old code stays put
+	keepError := func(state, file string) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		previous := p.state
+		p.state, p.fileName = state, file
+		p.trackJobLocked(previous)
+	}
+	keepError("RUNNING", "second")
+	keepError("FAILED", "second")
+	events := p.takeEvents()
+	last := events[len(events)-1]
+	if last.kind != jobClose || last.result != "failed" {
+		t.Fatalf("a genuine failure after a cancel recorded as %+v", last)
+	}
+}

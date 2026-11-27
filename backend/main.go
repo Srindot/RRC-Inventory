@@ -685,8 +685,17 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 		// --- 3D PRINTERS (read-only status and camera) ---
 
 		// Live status of every configured printer
+		// Who sent the job and who last pressed a button are names, so only
+		// signed-in viewers see them; the rest of the status stays public.
 		api.GET("/printers", func(c *gin.Context) {
-			c.JSON(200, printers.Statuses())
+			statuses := printers.Statuses()
+			if _, ok := requestUser(db, sessions, c); !ok {
+				for i := range statuses {
+					statuses[i].SentBy = nil
+					statuses[i].LastActionBy = nil
+				}
+			}
+			c.JSON(200, statuses)
 		})
 
 		// Latest camera frame as a single JPEG. Logged in only: the cameras

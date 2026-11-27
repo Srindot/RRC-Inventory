@@ -32,6 +32,11 @@ Settings live in `.env` (copied from `.env.example`, never committed): database 
 first admin login, `SITE_HOST`, `ALLOWED_ORIGINS`, `PRINTERS`, `TZ`. The site is only
 reachable on the IIIT network (wifi@iiith or OpenVPN).
 
+Keep `.env` private: `chmod 600 .env`. It holds the printer access codes, and anyone
+on the server who can read it can drive the printers directly, bypassing the site and
+its action log. `./setup.sh` sets this, and `./restart.sh` and `./backup.sh` warn if
+it has been loosened.
+
 ---
 
 ## First install
@@ -50,8 +55,10 @@ reachable on the IIIT network (wifi@iiith or OpenVPN).
 
 Moving to a new machine: do steps 1-2, extract `.env` from a backup archive
 (`tar -xzf <archive> ./env && mv env .env`), do steps 4-5, then `./restore.sh <archive>`.
-The restore also brings back the HTTPS certificate authority, so devices that
-trusted the old server keep working.
+The restore also brings back the HTTPS certificate authority. Caddy keeps serving the
+certificate it already issued from the new machine's own CA until that renews (up to
+about a day), so trusted devices may warn until then. To switch straight away:
+`docker-compose exec caddy rm -rf /data/caddy/certificates/local && ./restart.sh`.
 
 ---
 
@@ -217,6 +224,9 @@ Commands and details are in the README ("Data, backups and portability"). In sho
   `PRINTERS`, `./restart.sh`.
 - **Access code changed**: paste the new code into the printer's card. If you fix it in
   `PRINTERS` instead, that wins on the next restart over any code saved from the page.
+  One exception: a code saved from the page before the November 2026 update keeps
+  winning after that update, until `PRINTERS` next changes. If a printer then shows an
+  access-code problem while `PRINTERS` is right, paste the right code into its card.
 - **Renaming a printer** in `PRINTERS` changes its id; its print log and saved code stay
   under the old name.
 

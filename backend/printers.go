@@ -365,7 +365,8 @@ type PrintJob struct {
 	StartedAt   time.Time  `json:"started_at"`
 	EndedAt     *time.Time `json:"ended_at"`
 	// finished, failed, stopped, interrupted (the site lost track of it while
-	// restarting), or running while still in progress
+	// restarting, or the printer moved on to another file mid-run), or
+	// running while still in progress
 	Result      string `json:"result"`
 	StoppedBy   string `json:"stopped_by"`
 	LastPercent int    `json:"last_percent"`
@@ -1039,6 +1040,7 @@ type jobEvent struct {
 	// for reconcile: what the printer is doing now
 	state     string
 	cancelled bool
+	quiet     bool // close without telling anyone
 
 	lastPercent int
 }
@@ -1084,11 +1086,17 @@ func (p *printer) trackJobLocked(previousState string) {
 		return
 	}
 
-	// A new job, or the same printer moving on to a different file
+	// A new job, or the same printer moving on to a different file. A switch
+	// mid-run means the old job ended without the site seeing how, so it is
+	// closed as interrupted, quietly: its sender was not affected by a restart.
 	if running && (p.currentJob == nil || p.currentJob.FileName != p.fileName) {
 		if p.currentJob != nil {
 			p.closeJobLocked("interrupted", now)
+			p.jobEvents[len(p.jobEvents)-1].quiet = true
 		}
+		// An error code left over from the last job (say, its cancel) must
+		// not decide how this one is recorded.
+		p.printError = 0
 		p.currentJob = &trackedJob{FileName: p.fileName}
 		p.jobEvents = append(p.jobEvents, jobEvent{
 			kind:        jobOpen,
@@ -1228,25 +1236,32 @@ func (p *printer) closeJob(event jobEvent) error {
 		return fmt.Errorf("record the end of %s: %w", job.FileName, err)
 	}
 	p.dbJob = nil
-	announcePrintEnd(p.jobs, job)
+	if !event.quiet {
+		announcePrintEnd(p.jobs, job)
+	}
 	return nil
 }
 
-// reconcileNotifyWindow is how recent an interrupted print must be for its
-// sender to be told about it after a restart.
+// reconcileNotifyWindow is how recent an unfinished print must be for the
+// site to take it as the one the printer is reporting on after a restart.
 const reconcileNotifyWindow = 48 * time.Hour
 
 // reconcileJobs settles the print log after a restart, from the first report
-// the printer sends:
+// the printer sends. Only one row can be the print the printer is reporting
+// on: the newest unfinished row, and only if it is newer than the printer's
+// newest finished row and started within reconcileNotifyWindow. That row:
 //
-//   - the same file still printing: that row carries on, start time and all
-//   - the printer finished or failed that file while the site was down: the
-//     row is closed with that result, and its sender hears about it
-//   - anything else: the row is closed as interrupted, since nobody can say
-//     how it ended. Only the newest such row, and only if it started in the
-//     last reconcileNotifyWindow, tells its sender: older rows are leftovers
-//     from restarts before this code existed, and a message about a print
-//     from weeks ago is noise.
+//   - the same file still printing: carries on, start time and all
+//   - the printer finished or failed that file while the site was down: is
+//     closed with that result, and its sender hears about it
+//   - otherwise: is closed as interrupted, and its sender is told
+//
+// Every other unfinished row is a leftover from restarts before this code
+// existed. An idle printer keeps showing the state and file of its last print
+// indefinitely, so a weeks-old row with the same name says nothing about how
+// it ended. Those are closed as interrupted, silently, with ended_at set to
+// their start: how long they ran is unknown, and a weeks-long duration in the
+// print log would be wrong.
 func (p *printer) reconcileJobs(event jobEvent) error {
 	var open []PrintJob
 	if err := p.jobs.Where("printer_id = ? AND result = ?", p.cfg.ID, "running").
@@ -1254,24 +1269,34 @@ func (p *printer) reconcileJobs(event jobEvent) error {
 		return fmt.Errorf("look up unfinished prints: %w", err)
 	}
 
+	var lastClosed PrintJob
+	hasClosed := true
+	if err := p.jobs.Where("printer_id = ? AND result <> ?", p.cfg.ID, "running").
+		Order("started_at DESC").Limit(1).Find(&lastClosed).Error; err != nil {
+		return fmt.Errorf("look up the last print: %w", err)
+	} else if lastClosed.ID == 0 {
+		hasClosed = false
+	}
+
 	running := isRunningState(event.state)
 	var adopted *PrintJob
-	settledEnd := false
 	now := time.Now()
 
 	for i := range open {
 		row := open[i]
-		sameFile := row.FileName == event.fileName
+		current := i == 0 && now.Sub(row.StartedAt) < reconcileNotifyWindow &&
+			(!hasClosed || row.StartedAt.After(lastClosed.StartedAt))
+		sameFile := current && row.FileName == event.fileName
 
-		if running && sameFile && adopted == nil {
+		if running && sameFile {
 			adopted = &open[i]
 			continue
 		}
 
 		result := "interrupted"
 		stoppedBy := ""
-		if sameFile && !settledEnd && (event.state == "FINISH" || event.state == "FAILED") {
-			settledEnd = true
+		endedAt := now
+		if sameFile && (event.state == "FINISH" || event.state == "FAILED") {
 			result = "finished"
 			if event.state == "FAILED" {
 				result = "failed"
@@ -1280,16 +1305,18 @@ func (p *printer) reconcileJobs(event jobEvent) error {
 				}
 			}
 			row.LastPercent = event.lastPercent
+		} else if !current {
+			endedAt = row.StartedAt
 		}
 		row.Result = result
 		row.StoppedBy = stoppedBy
-		row.EndedAt = &now
+		row.EndedAt = &endedAt
 		if err := p.jobs.Save(&row).Error; err != nil {
 			return fmt.Errorf("close unfinished print %s: %w", row.FileName, err)
 		}
 		log.Printf("printer %s: print log entry for %s closed as %s after a restart",
 			p.cfg.Name, row.FileName, result)
-		if result != "interrupted" || (i == 0 && now.Sub(row.StartedAt) < reconcileNotifyWindow) {
+		if current {
 			announcePrintEnd(p.jobs, row)
 		}
 	}
