@@ -109,6 +109,11 @@ chmod +x stop.sh 2>/dev/null || true
 chmod +x logs.sh 2>/dev/null || true
 chmod +x status.sh 2>/dev/null || true
 chmod +x compose-cmd.sh 2>/dev/null || true
+# .env holds the printer access codes and the database password; on a shared
+# server any other account could read them and drive the printers directly.
+if [ -f .env ]; then
+    chmod 600 .env && print_success ".env is readable only by $(id -un)"
+fi
 
 print_success "Setup completed successfully!"
 

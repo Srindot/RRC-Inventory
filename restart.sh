@@ -17,9 +17,23 @@ fi
 
 echo "🔄 Restarting RRC Inventory..."
 
+warn_env_permissions
+
+# Build before taking anything down, so a failed build (no network, a broken
+# commit) leaves the running site alone.
+if [ "$REBUILD" = true ]; then
+    echo "🔨 Rebuilding images from the current source (the site stays up)..."
+    if ! $DOCKER_COMPOSE_CMD build; then
+        echo "❌ Build failed - the site is still running the previous version"
+        exit 1
+    fi
+fi
+
+# down removes the containers, which also avoids docker-compose v1's
+# ContainerConfig error when recreating from a fresh image.
 $DOCKER_COMPOSE_CMD down
 
-if ! compose_recreate "$REBUILD"; then
+if ! compose_recreate false; then
     echo "❌ Failed to restart RRC Inventory"
     exit 1
 fi

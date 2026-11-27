@@ -84,6 +84,11 @@ fi
 if [ ! -f .env ]; then
     die "No .env file found. It holds the database credentials."
 fi
+# Backups are kept private; the live .env should be too.
+ENV_MODE=$(stat -c %a .env 2>/dev/null || echo "")
+if [ "$QUIET" = false ] && [ -n "$ENV_MODE" ] && [ "${ENV_MODE: -2}" != "00" ]; then
+    echo "⚠️  .env can be read by other accounts on this server (mode $ENV_MODE). Fix it with: chmod 600 .env" >&2
+fi
 
 # Read just the values we need. Do NOT source .env - values like PRINTERS
 # contain spaces and pipe characters, which the shell would try to execute.
