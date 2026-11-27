@@ -351,12 +351,17 @@
     function layOutDay(day, allBookings) {
         const midnight = new Date(day);
         midnight.setHours(0, 0, 0, 0);
+        const nextMidnight = new Date(midnight);
+        nextMidnight.setDate(nextMidnight.getDate() + 1);
         const span = DAY_END - DAY_START;
+        // Every booking that touches this day, so an overnight booking also
+        // shows on the morning it runs into.
         return allBookings
             .map((b) => ({ ...b, start: new Date(b.start_time), end: new Date(b.end_time) }))
-            .filter((b) => sameDay(b.start, day))
+            .filter((b) => b.start < nextMidnight && b.end > midnight)
             .map((b) => {
-                // hours since this day's midnight, so a booking past midnight stays > 24
+                // hours since this day's midnight: past midnight stays > 24,
+                // and a booking carried over from yesterday starts < 0
                 const startHour = (b.start - midnight) / 3600000;
                 const endHour = (b.end - midnight) / 3600000;
                 const from = Math.min(Math.max(startHour, DAY_START), DAY_END - 0.5);
@@ -445,7 +450,9 @@
         if (can(user, 'manage_bookings') || can(user, 'approve_mech_bookings')) return true;
         // Server: your own approved booking on this resource within 12 h of it.
         // shortcut: only checks the loaded week, so a neighbour just across the week edge is missed.
+        // Yours must also have been booked before this one started.
         return bookings.some((o) => isMine(o) && o.status === 'approved' &&
+            new Date(o.created_at).getTime() < start &&
             new Date(o.start_time).getTime() < end + HALF_DAY_MS && new Date(o.end_time).getTime() > start - HALF_DAY_MS);
     }
 

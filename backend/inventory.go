@@ -40,6 +40,10 @@ const (
 	HandoverDeclined  = "declined"
 )
 
+// handoverStaleAfter is how long a hand-over waits on the holder before
+// inventory managers are shown it too.
+const handoverStaleAfter = 3 * 24 * time.Hour
+
 // LoanHandover is someone asking to take over (part of) a loan made with an
 // account. The holder confirms it, so knowing their phone number is not
 // enough to move their gear onto your account.
@@ -576,7 +580,7 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			return
 		}
 		var previous, mine Loan
-		var direct bool
+		var direct, alreadyAsked bool
 		var qty int
 		err := db.Transaction(func(tx *gorm.DB) error {
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&previous, "id = ?", c.Param("id")).Error; err != nil {
@@ -607,13 +611,20 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 				mine, err = transferLoan(tx, &previous, me.User, qty)
 				return err
 			}
-			// Ask the holder. One open request per person per loan.
-			if err := tx.Where("loan_id = ? AND to_user_id = ? AND status = ?", previous.ID, me.ID, HandoverPending).Delete(&LoanHandover{}).Error; err != nil {
-				return err
+			// Ask the holder. One open request per person per loan; asking
+			// again replaces it without notifying the holder a second time.
+			res := tx.Where("loan_id = ? AND to_user_id = ? AND status = ?", previous.ID, me.ID, HandoverPending).Delete(&LoanHandover{})
+			if res.Error != nil {
+				return res.Error
 			}
+			alreadyAsked = res.RowsAffected > 0
 			return tx.Create(&LoanHandover{LoanID: previous.ID, ToUserID: me.ID, ToName: me.Name, Quantity: qty, Status: HandoverPending}).Error
 		})
 		if !handoverError(c, err) {
+			return
+		}
+		if !direct && alreadyAsked {
+			c.JSON(202, gin.H{"message": fmt.Sprintf("Still waiting for %s to confirm.", previous.BorrowerName), "pending": true})
 			return
 		}
 		if !direct {
@@ -628,18 +639,31 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 	})
 
 	// Hand-over requests waiting for the caller to confirm.
+	// Inventory managers also get requests the holder has left unanswered for
+	// handoverStaleAfter, or cannot answer because their account is no longer
+	// active, so a request never waits on someone who has left.
 	user.GET("/handovers/mine", func(c *gin.Context) {
 		type view struct {
 			LoanHandover
-			ItemName string `json:"item_name"`
-			Held     int    `json:"held"` // how many the caller has on that loan
+			ItemName   string `json:"item_name"`
+			Held       int    `json:"held"`        // how many the holder has on that loan
+			HolderName string `json:"holder_name"` // set when answering for someone else
 		}
+		me := currentUser(c)
 		out := []view{}
-		db.Model(&LoanHandover{}).
-			Select("loan_handovers.*, loans.item_name, loans.quantity_borrowed AS held").
+		q := db.Model(&LoanHandover{}).
+			Select("loan_handovers.*, loans.item_name, loans.quantity_borrowed AS held, "+
+				"CASE WHEN loans.user_id = ? THEN '' ELSE loans.borrower_name END AS holder_name", me.ID).
 			Joins("JOIN loans ON loans.id = loan_handovers.loan_id AND loans.deleted_at IS NULL").
-			Where("loan_handovers.status = ? AND loans.user_id = ? AND loans.status = ?", HandoverPending, currentUser(c).ID, LoanActive).
-			Order("loan_handovers.created_at").Scan(&out)
+			Where("loan_handovers.status = ? AND loans.status = ?", HandoverPending, LoanActive)
+		if me.can(PermManageInventory) {
+			q = q.Where("loans.user_id = ? OR loan_handovers.created_at < ? OR NOT EXISTS ("+
+				"SELECT 1 FROM users WHERE users.id = loans.user_id AND users.status = ? AND users.deleted_at IS NULL)",
+				me.ID, time.Now().Add(-handoverStaleAfter), UserActive)
+		} else {
+			q = q.Where("loans.user_id = ?", me.ID)
+		}
+		q.Order("loan_handovers.created_at").Scan(&out)
 		c.JSON(200, out)
 	})
 
@@ -650,14 +674,19 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 		var loan, mine Loan
 		var receiver User
 		err := db.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&request, "id = ?", c.Param("id")).Error; err != nil {
+			// Lock the loan before the request, the same order as asking
+			// for a hand-over, so the two cannot deadlock.
+			if err := tx.First(&request, "id = ?", c.Param("id")).Error; err != nil {
+				return err
+			}
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&loan, request.LoanID).Error; err != nil {
+				return err
+			}
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&request, request.ID).Error; err != nil {
 				return err
 			}
 			if request.Status != HandoverPending {
 				return loanUserError("That request was already answered")
-			}
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&loan, request.LoanID).Error; err != nil {
-				return err
 			}
 			if !ownedBy(loan.UserID, me.ID) && !me.can(PermManageInventory) {
 				return errReturnNotYours
@@ -674,6 +703,9 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			}
 			if err := tx.First(&receiver, request.ToUserID).Error; err != nil || receiver.Status != UserActive {
 				return loanUserError(request.ToName + "'s account is no longer active")
+			}
+			if !loadAuthUser(tx, receiver).can(PermBorrowItems) {
+				return loanUserError(request.ToName + " can't borrow items any more")
 			}
 			if reason := userBlock(tx, receiver.ID, now); reason != "" {
 				return loanUserError(request.ToName + " can't take on loans right now (an overdue loan or missed bookings)")

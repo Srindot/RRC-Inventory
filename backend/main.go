@@ -370,6 +370,9 @@ func bearerToken(c *gin.Context) string {
 	return ""
 }
 
+// errStaleLoan means a loan changed between reading it and acting on it.
+var errStaleLoan = errors.New("loan changed")
+
 // --- DATABASE MODELS ---
 
 type Item struct {
@@ -410,8 +413,8 @@ type Loan struct {
 	AcceptedAt           *time.Time `json:"accepted_at"`          // took responsibility for a tracked item
 	DueReminderSent      bool       `json:"-"`
 	OverdueReminderSent  bool       `json:"-"`
-	OverdueReminderAt    *time.Time `json:"-"`          // last overdue reminder; repeated weekly while overdue
-	Extensions           int        `json:"extensions"` // times the borrower answered "still using it"
+	OverdueReminderAt    *time.Time `json:"-"`                                    // last overdue reminder; repeated weekly while overdue
+	Extensions           int        `json:"extensions" gorm:"not null;default:0"` // times the borrower answered "still using it"
 	BorrowerName         string     `json:"borrower_name"`
 	BorrowerPhone        string     `json:"borrower_phone"`
 	ItemName             string     `json:"item_name"`
@@ -522,6 +525,13 @@ func main() {
 	}
 
 	log.Println("Running database migrations...")
+	// A build of this code that added loans.extensions without a default
+	// left it NULL on old rows; fill those before the column becomes NOT NULL.
+	if db.Migrator().HasColumn(&Loan{}, "extensions") {
+		if err := db.Exec("UPDATE loans SET extensions = 0 WHERE extensions IS NULL").Error; err != nil {
+			log.Fatalf("Failed to fill loan extensions: %v", err)
+		}
+	}
 	if err := db.AutoMigrate(&Item{}, &Loan{}, &Admin{}, &Booking{}, &PrinterCredential{}, &PrintJob{}, &PrintUpload{},
 		&User{}, &Group{}, &GroupPermission{}, &UserPermission{}, &Session{},
 		&Resource{}, &Notification{}, &Thread{}, &ThreadMember{}, &ThreadResource{}, &PermRollout{}); err != nil {
@@ -812,10 +822,11 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				} else {
 					// For "all" status, exclude returned items older than 2 weeks
 					twoWeeksAgo := time.Now().AddDate(0, 0, -14)
-					// Declined and withdrawn requests never left the lab.
+					// Declined and withdrawn requests never left the lab; they
+					// show, labelled, for the same two weeks as returns.
 					query = query.Where(`
 						(status NOT IN ('returned', 'denied', 'withdrawn')) OR
-						(status = 'returned' AND updated_at > ?)
+						(status IN ('returned', 'denied', 'withdrawn') AND updated_at > ?)
 					`, twoWeeksAgo)
 				}
 
@@ -860,22 +871,33 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 					return
 				}
 
-				var loan Loan
-				if err := db.First(&loan, "id = ?", loanID).Error; err != nil {
+				// Locked, so a return or hand-over committing meanwhile is
+				// not overwritten with this stale copy of the loan.
+				var badDate error
+				err := db.Transaction(func(tx *gorm.DB) error {
+					var loan Loan
+					if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&loan, "id = ?", loanID).Error; err != nil {
+						return err
+					}
+					newDate, err := extendReturnDate(loan.ExpectedReturnDate, req.ExtendDays, req.ExtendHours)
+					if err != nil {
+						badDate = err
+						return err
+					}
+					// A new date gets its own reminders.
+					return tx.Model(&loan).Updates(map[string]interface{}{
+						"expected_return_date": newDate, "due_reminder_sent": false, "overdue_reminder_sent": false,
+					}).Error
+				})
+				if badDate != nil {
+					c.JSON(400, gin.H{"error": badDate.Error()})
+					return
+				}
+				if errors.Is(err, gorm.ErrRecordNotFound) {
 					c.JSON(404, gin.H{"error": "Loan not found"})
 					return
 				}
-
-				newDate, err := extendReturnDate(loan.ExpectedReturnDate, req.ExtendDays, req.ExtendHours)
 				if err != nil {
-					c.JSON(400, gin.H{"error": err.Error()})
-					return
-				}
-
-				loan.ExpectedReturnDate = newDate
-				// A new date gets its own reminders.
-				loan.DueReminderSent, loan.OverdueReminderSent = false, false
-				if err := db.Save(&loan).Error; err != nil {
 					c.JSON(500, gin.H{"error": "Failed to extend loan"})
 					return
 				}
@@ -903,13 +925,18 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				}
 
 				now := time.Now()
-				loan.Status = "not_found"
-				loan.ReturnApprovalStatus = "not_found"
-				loan.ApprovedBy = currentUser(c).Name
-				loan.ApprovedAt = &now
-
-				if err := db.Save(&loan).Error; err != nil {
+				// Only if it is still active: a return committed since the
+				// read above wins.
+				res := db.Model(&Loan{}).Where("id = ? AND status = ?", loan.ID, "active").Updates(map[string]interface{}{
+					"status": "not_found", "return_approval_status": "not_found",
+					"approved_by": currentUser(c).Name, "approved_at": now,
+				})
+				if res.Error != nil {
 					c.JSON(500, gin.H{"error": "Failed to mark item as missing"})
+					return
+				}
+				if res.RowsAffected == 0 {
+					c.JSON(409, gin.H{"error": "That loan just changed - reload and try again"})
 					return
 				}
 
@@ -937,8 +964,21 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				// borrower with an overdue loan for an item they no longer
 				// have, and pause their borrowing.
 				me := currentUser(c)
-				loan.Purpose = strings.TrimSpace(loan.Purpose + " · found by " + me.Name)
-				if err := markReturned(db, &loan); err != nil {
+				err := db.Transaction(func(tx *gorm.DB) error {
+					if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&loan, loan.ID).Error; err != nil {
+						return err
+					}
+					if loan.Status != "not_found" {
+						return errStaleLoan
+					}
+					loan.Purpose = strings.TrimSpace(loan.Purpose + " · found by " + me.Name)
+					return markReturned(tx, &loan)
+				})
+				if errors.Is(err, errStaleLoan) {
+					c.JSON(409, gin.H{"error": "That loan just changed - reload and try again"})
+					return
+				}
+				if err != nil {
 					c.JSON(500, gin.H{"error": "Failed to mark item as found"})
 					return
 				}

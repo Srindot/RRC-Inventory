@@ -95,6 +95,7 @@ type PublicBooking struct {
 	Status     string    `json:"status"`
 	NoShow     bool      `json:"no_show"`
 	Lapsed     bool      `json:"lapsed,omitempty"` // a request nobody approved before it started
+	CreatedAt  time.Time `json:"created_at"`       // the no-show rule compares booking times to it
 }
 
 func toPublicBookings(bookings []Booking) []PublicBooking {
@@ -114,6 +115,7 @@ func toPublicBookings(bookings []Booking) []PublicBooking {
 			Status:     b.Status,
 			NoShow:     b.NoShow,
 			Lapsed:     lapsed(b, now),
+			CreatedAt:  b.CreatedAt,
 		})
 	}
 	return out

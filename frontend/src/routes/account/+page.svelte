@@ -237,16 +237,29 @@
                             <div class="d-flex align-items-center gap-2 text-primary small fw-bold text-uppercase mb-2">
                                 <IconExchange size={16} class="icon" /> Hand-over
                             </div>
-                            <h3 class="card-title mb-1">
-                                {h.to_name} says you gave them {h.quantity === 1 ? 'the' : `${h.quantity} ×`} {h.item_name}
-                            </h3>
-                            <p class="text-secondary">
-                                Confirm and {h.quantity < h.held ? `${h.quantity} of your ${h.held} move` : 'it moves'} to their account{h.quantity < h.held ? '; you keep the rest' : ''}.
-                            </p>
-                            <div class="btn-list">
-                                <button class="btn btn-primary" type="button" on:click={() => post(`/api/handovers/${h.id}/confirm`)}>Yes, I gave it to them</button>
-                                <button class="btn btn-outline-secondary" type="button" on:click={() => post(`/api/handovers/${h.id}/decline`)}>No, I still have it</button>
-                            </div>
+                            {#if h.holder_name}
+                                <h3 class="card-title mb-1">
+                                    {h.to_name} says {h.holder_name} gave them {h.quantity === 1 ? 'the' : `${h.quantity} ×`} {h.item_name}
+                                </h3>
+                                <p class="text-secondary">
+                                    {h.holder_name} hasn't answered, or no longer has an active account. As an inventory manager you can confirm it once you've checked with them.
+                                </p>
+                                <div class="btn-list">
+                                    <button class="btn btn-primary" type="button" on:click={() => post(`/api/handovers/${h.id}/confirm`)}>Confirm hand-over</button>
+                                    <button class="btn btn-outline-secondary" type="button" on:click={() => post(`/api/handovers/${h.id}/decline`)}>Decline</button>
+                                </div>
+                            {:else}
+                                <h3 class="card-title mb-1">
+                                    {h.to_name} says you gave them {h.quantity === 1 ? 'the' : `${h.quantity} ×`} {h.item_name}
+                                </h3>
+                                <p class="text-secondary">
+                                    Confirm and {h.quantity < h.held ? `${h.quantity} of your ${h.held} move` : 'it moves'} to their account{h.quantity < h.held ? '; you keep the rest' : ''}.
+                                </p>
+                                <div class="btn-list">
+                                    <button class="btn btn-primary" type="button" on:click={() => post(`/api/handovers/${h.id}/confirm`)}>Yes, I gave it to them</button>
+                                    <button class="btn btn-outline-secondary" type="button" on:click={() => post(`/api/handovers/${h.id}/decline`)}>No, I still have it</button>
+                                </div>
+                            {/if}
                         </div>
                     </div>
                 </div>
