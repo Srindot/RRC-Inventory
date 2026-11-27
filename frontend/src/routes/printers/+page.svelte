@@ -188,7 +188,7 @@
     async function loadPrinters() {
         if (document.hidden) return;
         try {
-            const response = await fetch('/api/printers');
+            const response = await api('/api/printers');
             if (response.ok) {
                 const next = await response.json();
                 watchForFinish(next);
