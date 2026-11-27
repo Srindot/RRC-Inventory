@@ -255,15 +255,7 @@ func (l *loginLimiter) blocked(ip string, now time.Time) bool {
 func (l *loginLimiter) fail(ip string, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	// Opportunistically drop windows that have expired.
-	if now.Sub(l.lastSweep) > loginWindow {
-		for k, a := range l.attempts {
-			if now.Sub(a.first) > loginWindow {
-				delete(l.attempts, k)
-			}
-		}
-		l.lastSweep = now
-	}
+	l.sweep(now)
 	a, ok := l.attempts[ip]
 	if !ok || now.Sub(a.first) > loginWindow {
 		l.attempts[ip] = &loginAttempts{failures: 1, first: now}
@@ -282,6 +274,7 @@ func (l *loginLimiter) reserve(ip string, now time.Time) bool {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.sweep(now)
 	a, ok := l.attempts[ip]
 	if !ok || now.Sub(a.first) > loginWindow {
 		l.attempts[ip] = &loginAttempts{failures: 1, first: now}
@@ -292,6 +285,32 @@ func (l *loginLimiter) reserve(ip string, now time.Time) bool {
 	}
 	a.failures++
 	return true
+}
+
+// sweep drops windows that have expired, at most once per window. The
+// caller holds l.mu.
+func (l *loginLimiter) sweep(now time.Time) {
+	if now.Sub(l.lastSweep) <= loginWindow {
+		return
+	}
+	for k, a := range l.attempts {
+		if now.Sub(a.first) > loginWindow {
+			delete(l.attempts, k)
+		}
+	}
+	l.lastSweep = now
+}
+
+// refund gives back one attempt reserved for key, for an attempt that turned
+// out not to be a guess (the password was right). Unlike succeed it does not
+// wipe the count, so logging in to your own account between wrong guesses at
+// someone else's buys back only that one attempt.
+func (l *loginLimiter) refund(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if a, ok := l.attempts[key]; ok && a.failures > 0 {
+		a.failures--
+	}
 }
 
 // succeed clears the failure count for ip.
@@ -324,7 +343,17 @@ func legacySHA256(plain string) string {
 // verifyPassword checks a plaintext password against a stored hash.
 // The second return value is true when the stored hash is a legacy SHA-256
 // hash and should be re-hashed with bcrypt.
+// wrappedLegacyPrefix marks an old unsalted SHA-256 hash that has been put
+// through bcrypt at rest, so the unsalted value is no longer stored. It is
+// replaced with a plain bcrypt hash on the next login.
+const wrappedLegacyPrefix = "sha256+bcrypt:"
+
 func verifyPassword(stored, plain string) (ok bool, needsUpgrade bool) {
+	if strings.HasPrefix(stored, wrappedLegacyPrefix) {
+		inner := []byte(strings.TrimPrefix(stored, wrappedLegacyPrefix))
+		match := bcrypt.CompareHashAndPassword(inner, []byte(legacySHA256(plain))) == nil
+		return match, match
+	}
 	if strings.HasPrefix(stored, "$2") {
 		return bcrypt.CompareHashAndPassword([]byte(stored), []byte(plain)) == nil, false
 	}

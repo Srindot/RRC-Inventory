@@ -49,8 +49,8 @@ func TestReserveIsAtomicUnderConcurrency(t *testing.T) {
 	}
 }
 
-// Only succeed clears the count: the login handler calls it after a
-// successful login to an active account, never for pending or disabled ones.
+// Only succeed clears the count: the login handler calls it on the target
+// account's key once the password is right.
 func TestReserveClearedOnlyBySucceed(t *testing.T) {
 	l := newLoginLimiter()
 	now := time.Now()
@@ -63,5 +63,23 @@ func TestReserveClearedOnlyBySucceed(t *testing.T) {
 	l.succeed("10.0.0.1")
 	if !l.reserve("10.0.0.1", now) {
 		t.Fatal("still blocked after a successful login")
+	}
+}
+
+// A correct password gives back only its own attempt, so logging in to your
+// own account between wrong guesses does not reset the IP's count.
+func TestRefundDoesNotResetTheCount(t *testing.T) {
+	l := newLoginLimiter()
+	now := time.Now()
+	for i := 0; i < loginMaxFailures-1; i++ {
+		l.reserve("10.0.0.1", now) // wrong guesses
+	}
+	l.reserve("10.0.0.1", now) // own login, password right
+	l.refund("10.0.0.1")
+	if !l.reserve("10.0.0.1", now) {
+		t.Fatal("one more attempt should be allowed after the refund")
+	}
+	if l.reserve("10.0.0.1", now) {
+		t.Fatal("a refund must not reset the whole count")
 	}
 }
