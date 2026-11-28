@@ -3,7 +3,7 @@ package main
 // Accounts for everyone who uses the lab - students, interns, profs and the
 // server admins. Each user is in one group whose permissions are the
 // defaults; per-user overrides grant or revoke on top. New accounts wait for
-// a server admin to approve them.
+// a lab admin or server admin to approve them.
 
 import (
 	"crypto/rand"
@@ -16,12 +16,15 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 )
 
 // --- PERMISSIONS ---
@@ -39,11 +42,12 @@ const (
 	PermManagePrinters      = "manage_printers"
 	PermManageBookings      = "manage_bookings"
 	PermManageUsers         = "manage_users"
+	PermApproveSignups      = "approve_signups" // approve or reject pending sign-ups, nothing else
 )
 
 var allPerms = []string{
 	PermBorrowItems, PermBookMocap, PermBookMech, PermApproveMechBookings, PermApproveLoans, PermAutoApprove, PermCreateThreads, PermUploadPrints,
-	PermManageInventory, PermManagePrinters, PermManageBookings, PermManageUsers,
+	PermManageInventory, PermManagePrinters, PermManageBookings, PermManageUsers, PermApproveSignups,
 }
 
 func validPerm(p string) bool {
@@ -96,6 +100,47 @@ type GroupPermission struct {
 	Perm    string `gorm:"uniqueIndex:idx_group_perm"`
 }
 
+// PermRollout records that a permission added after the first start has been
+// handed to the existing groups that should have it, so it happens once and
+// the admin UI owns the groups from then on.
+type PermRollout struct {
+	Perm string `gorm:"primaryKey"`
+}
+
+// permRollouts gives a new permission to every group that already holds any
+// of the listed permissions.
+var permRollouts = []struct {
+	Perm string
+	To   []string
+}{
+	// Lab Admins (and Server Admins) approve sign-ups.
+	{PermApproveSignups, []string{PermManageUsers, PermApproveLoans}},
+}
+
+func rollOutPerms(db *gorm.DB) error {
+	for _, r := range permRollouts {
+		err := db.Transaction(func(tx *gorm.DB) error {
+			res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&PermRollout{Perm: r.Perm})
+			if res.Error != nil || res.RowsAffected == 0 {
+				return res.Error // already rolled out
+			}
+			var groupIDs []uint
+			tx.Model(&GroupPermission{}).Where("perm IN ?", r.To).Distinct().Pluck("group_id", &groupIDs)
+			for _, id := range groupIDs {
+				if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&GroupPermission{GroupID: id, Perm: r.Perm}).Error; err != nil {
+					return err
+				}
+			}
+			log.Printf("Gave %s to %d existing groups", r.Perm, len(groupIDs))
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("roll out %s: %w", r.Perm, err)
+		}
+	}
+	return nil
+}
+
 type UserPermission struct {
 	ID     uint   `json:"-"`
 	UserID uint   `json:"-" gorm:"uniqueIndex:idx_user_perm"`
@@ -122,12 +167,13 @@ const labAdminGroup = "Lab Admin"
 var studentPerms = []string{PermBorrowItems, PermBookMocap, PermBookMech, PermUploadPrints}
 
 var labAdminPerms = append(slices.Clone(studentPerms), PermAutoApprove, PermCreateThreads,
-	PermApproveMechBookings, PermApproveLoans, PermManageInventory, PermManagePrinters, PermManageBookings)
+	PermApproveMechBookings, PermApproveLoans, PermManageInventory, PermManagePrinters, PermManageBookings,
+	PermApproveSignups)
 
 // staffPerms are what nobody may give themselves by picking a group at
 // sign-up; a server admin moves people into groups that hold them.
 var staffPerms = []string{PermApproveMechBookings, PermApproveLoans, PermManageInventory,
-	PermManagePrinters, PermManageBookings, PermManageUsers}
+	PermManagePrinters, PermManageBookings, PermManageUsers, PermApproveSignups}
 
 // defaultGroups are created on first start; after that the admin UI owns them.
 var defaultGroups = []struct {
@@ -157,6 +203,10 @@ func setupAccounts(db *gorm.DB) error {
 		}
 	}
 
+	if err := rollOutPerms(db); err != nil {
+		return err
+	}
+
 	var admins Group
 	if err := db.Where("name = ?", serverAdminGroup).First(&admins).Error; err != nil {
 		return errors.New("the Server Admin group is missing")
@@ -166,6 +216,9 @@ func setupAccounts(db *gorm.DB) error {
 	var legacy []Admin
 	db.Find(&legacy)
 	for _, a := range legacy {
+		if a.Password == "" {
+			continue // already carried over and cleared
+		}
 		login := normalizeEmail(a.Username)
 		var n int64
 		db.Unscoped().Model(&User{}).Where("email = ?", login).Count(&n)
@@ -185,6 +238,14 @@ func setupAccounts(db *gorm.DB) error {
 			return err
 		}
 		log.Printf("Moved admin %q to an account (super admin: %v)", a.Username, a.IsSuperAdmin)
+	}
+
+	// The old table kept unsalted SHA-256 hashes, and it goes into every
+	// backup. Once an admin's account exists it holds its own copy of the
+	// login, so the old hash is dropped. The row stays, so carrying admins
+	// over remains a no-op on every later start.
+	if err := clearLegacyAdminPasswords(db); err != nil {
+		return err
 	}
 
 	var users int64
@@ -217,6 +278,50 @@ func setupAccounts(db *gorm.DB) error {
 	if generated {
 		log.Printf("ADMIN_PASSWORD was not set. Generated one-time password: %s", password)
 		log.Println("Log in and change it immediately.")
+	}
+	return nil
+}
+
+// clearLegacyAdminPasswords blanks the password of every old admin whose
+// login already has an account. An admin with no account yet keeps theirs,
+// so a failed carry-over is retried next start instead of locking them out.
+func clearLegacyAdminPasswords(db *gorm.DB) error {
+	// Deleted admins are never carried over, so their hashes go too.
+	res := db.Unscoped().Model(&Admin{}).
+		Where("password <> ''").
+		Where("deleted_at IS NOT NULL OR LOWER(TRIM(username)) IN (?)", db.Unscoped().Model(&User{}).Select("email")).
+		Update("password", "")
+	if res.Error != nil {
+		return fmt.Errorf("clear old admin passwords: %w", res.Error)
+	}
+	if res.RowsAffected > 0 {
+		log.Printf("Cleared %d old admin password hashes (their accounts keep their logins)", res.RowsAffected)
+	}
+	return wrapLegacyUserHashes(db)
+}
+
+// wrapLegacyUserHashes puts any unsalted SHA-256 hash still on an account
+// (an admin carried over who has not logged in since) through bcrypt, so
+// backups stop holding unsalted hashes without locking anyone out.
+func wrapLegacyUserHashes(db *gorm.DB) error {
+	var users []User
+	if err := db.Unscoped().
+		Where("password <> '' AND password NOT LIKE ? AND password NOT LIKE ?", "$2%", wrappedLegacyPrefix+"%").
+		Find(&users).Error; err != nil {
+		return fmt.Errorf("find unsalted password hashes: %w", err)
+	}
+	for _, u := range users {
+		wrapped, err := bcrypt.GenerateFromPassword([]byte(u.Password), bcrypt.DefaultCost)
+		if err != nil {
+			return err
+		}
+		if err := db.Unscoped().Model(&User{}).Where("id = ? AND password = ?", u.ID, u.Password).
+			Update("password", wrappedLegacyPrefix+string(wrapped)).Error; err != nil {
+			return fmt.Errorf("wrap password hash for account %d: %w", u.ID, err)
+		}
+	}
+	if len(users) > 0 {
+		log.Printf("Wrapped %d unsalted password hashes in bcrypt (logins unchanged)", len(users))
 	}
 	return nil
 }
@@ -439,6 +544,10 @@ func selfServiceGroups(db *gorm.DB) []Group {
 // as failed logins.
 var registerLimits = newLoginLimiter()
 
+// accountLimits caps login attempts per target email, whatever IP they come
+// from, so a guesser cannot spread attempts or reset their own IP's count.
+var accountLimits = newLoginLimiter()
+
 func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionStore, limits *loginLimiter, requireLogin gin.HandlerFunc) {
 	auth := api.Group("/auth", limitBody(defaultBodyLimit))
 
@@ -456,11 +565,10 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 		// and a notification per server admin, so an unlimited form is an easy
 		// way to flood the approval queue.
 		ip, now := c.ClientIP(), time.Now()
-		if registerLimits.blocked(ip, now) {
+		if !registerLimits.reserve(ip, now) {
 			c.JSON(429, gin.H{"error": "Too many sign-ups from this network. Try again in a few minutes."})
 			return
 		}
-		registerLimits.fail(ip, now)
 
 		var req registerRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
@@ -493,8 +601,8 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 		}
 		var group Group
 		db.First(&group, req.GroupID)
-		notify(db, usersWithPerm(db, PermManageUsers), fmt.Sprintf("%s signed up as %s - approve or reject", req.Name, group.Name), "/admin?tab=users")
-		c.JSON(201, gin.H{"message": "Account created. A server admin will approve it soon."})
+		notify(db, usersWithPerm(db, PermApproveSignups), fmt.Sprintf("%s signed up as %s - approve or reject", req.Name, group.Name), "/admin?tab=signups")
+		c.JSON(201, gin.H{"message": "Account created. A lab admin will approve it soon."})
 	})
 
 	auth.POST("/login", func(c *gin.Context) {
@@ -502,8 +610,15 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 			Email    string `json:"email"`
 			Password string `json:"password" binding:"required"`
 		}
+		// Every attempt is counted before the password check, both against
+		// the client IP and against the account being logged in to, so
+		// parallel requests cannot slip under the limit. A correct password
+		// gives back only its own IP attempt and clears only that account's
+		// count: logging in to your own account between guesses at someone
+		// else's does not reset anything.
 		ip := c.ClientIP()
-		if limits.blocked(ip, time.Now()) {
+		now := time.Now()
+		if !limits.reserve(ip, now) {
 			c.JSON(429, gin.H{"error": "Too many failed login attempts. Try again in a few minutes."})
 			return
 		}
@@ -511,25 +626,30 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 			c.JSON(400, gin.H{"error": "Invalid login data"})
 			return
 		}
+		email := normalizeEmail(req.Email)
+		if !accountLimits.reserve(email, now) {
+			c.JSON(429, gin.H{"error": "Too many failed login attempts for this account. Try again in a few minutes."})
+			return
+		}
 		var u User
-		if err := db.Where("email = ?", normalizeEmail(req.Email)).First(&u).Error; err != nil {
+		if err := db.Where("email = ?", email).First(&u).Error; err != nil {
 			// Spend the same time as a real check, so response time does not
 			// reveal which accounts exist.
 			bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(req.Password))
-			limits.fail(ip, time.Now())
 			c.JSON(401, gin.H{"error": "Wrong email or password"})
 			return
 		}
 		ok, needsUpgrade := verifyPassword(u.Password, req.Password)
 		if !ok {
-			limits.fail(ip, time.Now())
 			c.JSON(401, gin.H{"error": "Wrong email or password"})
 			return
 		}
-		limits.succeed(ip)
+		// The password was right, so this was not a guess.
+		limits.refund(ip)
+		accountLimits.succeed(email)
 		switch u.Status {
 		case UserPending:
-			c.JSON(403, gin.H{"error": "Your account is waiting for a server admin to approve it"})
+			c.JSON(403, gin.H{"error": "Your account is waiting for a lab admin to approve it"})
 			return
 		case UserDisabled:
 			c.JSON(403, gin.H{"error": "Your account has been disabled"})
@@ -585,6 +705,91 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 		// Anyone else signed in with the old password is logged out; this session stays.
 		sessions.revokeUser(u.ID, bearerToken(c))
 		c.JSON(200, gin.H{"message": "Password changed successfully"})
+	})
+
+	// --- SIGN-UPS (lab admins and server admins) ---
+	// Approving a sign-up is narrower than managing users: only pending
+	// accounts, and only into a group anyone could have picked at sign-up.
+	// Moving people into staff groups stays with manage_users.
+	signups := api.Group("/signups", limitBody(defaultBodyLimit), requireLogin, requirePerm(PermApproveSignups))
+
+	signups.GET("", func(c *gin.Context) {
+		var pending []User
+		if err := db.Where("status = ?", UserPending).Order("created_at").Find(&pending).Error; err != nil {
+			c.JSON(500, gin.H{"error": "Failed to load sign-ups"})
+			return
+		}
+		users := make([]gin.H, 0, len(pending))
+		for _, u := range pending {
+			users = append(users, gin.H{"id": u.ID, "name": u.Name, "email": u.Email, "phone": u.Phone,
+				"group_id": u.GroupID, "created_at": u.CreatedAt})
+		}
+		groups := selfServiceGroups(db)
+		out := make([]gin.H, 0, len(groups))
+		for _, g := range groups {
+			out = append(out, gin.H{"id": g.ID, "name": g.Name})
+		}
+		c.JSON(200, gin.H{"users": users, "groups": out})
+	})
+
+	signups.POST("/:id", func(c *gin.Context) {
+		var req struct {
+			Approve *bool `json:"approve" binding:"required"`
+			GroupID *uint `json:"group_id"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(400, gin.H{"error": "Invalid data"})
+			return
+		}
+		id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+		if err != nil {
+			c.JSON(400, gin.H{"error": "Invalid sign-up id"})
+			return
+		}
+		updates := map[string]interface{}{"status": UserDisabled}
+		where := db.Model(&User{}).Where("id = ? AND status = ?", id, UserPending)
+		if *req.Approve {
+			updates["status"] = UserActive
+			// The account always ends up in a group anyone could have picked
+			// at sign-up: the one chosen here, or the one it already has.
+			groupIDs := []uint{}
+			for _, g := range selfServiceGroups(db) {
+				groupIDs = append(groupIDs, g.ID)
+			}
+			if req.GroupID != nil {
+				if !slices.Contains(groupIDs, *req.GroupID) {
+					c.JSON(400, gin.H{"error": "Sign-ups can only go into Student, Intern or Prof - a server admin moves people into staff groups"})
+					return
+				}
+				updates["group_id"] = *req.GroupID
+			} else {
+				where = where.Where("group_id IN ?", groupIDs)
+			}
+			// Per-user grants were never part of a sign-up; a server admin
+			// adds them after approval if needed.
+			var granted int64
+			db.Model(&UserPermission{}).Where("user_id = ? AND allow = ?", id, true).Count(&granted)
+			if granted > 0 {
+				c.JSON(409, gin.H{"error": "This account has extra permissions set - a server admin needs to approve it"})
+				return
+			}
+		}
+		// Only a still-pending account changes, so two admins acting at once
+		// cannot approve a sign-up the other just rejected.
+		res := where.Updates(updates)
+		if res.Error != nil {
+			c.JSON(500, gin.H{"error": "Failed to update sign-up"})
+			return
+		}
+		if res.RowsAffected == 0 {
+			c.JSON(409, gin.H{"error": "This sign-up was already handled, no longer exists, or is in a staff group - pick Student, Intern or Prof"})
+			return
+		}
+		if *req.Approve {
+			c.JSON(200, gin.H{"message": "Sign-up approved"})
+		} else {
+			c.JSON(200, gin.H{"message": "Sign-up rejected"})
+		}
 	})
 
 	// --- USER MANAGEMENT (server admins) ---
@@ -802,4 +1007,75 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 		}
 		c.JSON(200, gin.H{"message": "Group permissions saved"})
 	})
+}
+
+// --- MAINTENANCE COMMANDS ---
+
+// runCommand runs a maintenance command given on the command line and
+// returns the process exit code.
+func runCommand(db *gorm.DB, args []string) int {
+	db = db.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)})
+	switch args[0] {
+	case "reset-admin":
+		if len(args) != 2 {
+			fmt.Fprintln(os.Stderr, "usage: main reset-admin <email or username>")
+			return 2
+		}
+		password, err := resetAdmin(db, args[1])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "reset-admin:", err)
+			return 1
+		}
+		fmt.Printf("%s is now an active Server Admin. Temporary password: %s\n", normalizeEmail(args[1]), password)
+		fmt.Println("Log in with it and change it on the Account page straight away.")
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q (known: reset-admin)\n", args[0])
+		return 2
+	}
+}
+
+// resetAdmin is the way back in when every Server Admin is locked out: it
+// gives the account a new random password, makes it an active Server Admin,
+// removes any per-person revokes, and logs it out everywhere.
+func resetAdmin(db *gorm.DB, login string) (string, error) {
+	login = normalizeEmail(login)
+	var u User
+	if err := db.Where("email = ?", login).First(&u).Error; err != nil {
+		return "", fmt.Errorf("no account with the email or username %q", login)
+	}
+	var admins Group
+	if err := db.Where("name = ?", serverAdminGroup).First(&admins).Error; err != nil {
+		return "", errors.New("the Server Admin group is missing")
+	}
+	buf := make([]byte, 12)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	password := base64.RawURLEncoding.EncodeToString(buf)
+	hash, err := hashPassword(password)
+	if err != nil {
+		return "", err
+	}
+	err = db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&u).Updates(map[string]interface{}{
+			"password": hash, "status": UserActive, "group_id": admins.ID,
+		}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ? AND allow = ?", u.ID, false).Delete(&UserPermission{}).Error; err != nil {
+			return err
+		}
+		// The lockout may have come from someone stripping the group itself.
+		for _, p := range allPerms {
+			if err := tx.Where(GroupPermission{GroupID: admins.ID, Perm: p}).FirstOrCreate(&GroupPermission{}).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Where("user_id = ?", u.ID).Delete(&Session{}).Error
+	})
+	if err != nil {
+		return "", err
+	}
+	return password, nil
 }

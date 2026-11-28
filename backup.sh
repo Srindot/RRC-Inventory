@@ -1,7 +1,12 @@
 #!/bin/bash
-# Create a single portable archive containing the database and every item photo.
-# The archive is self-contained - copy it anywhere and restore.sh will rebuild
-# the system from it.
+# Create a single portable archive containing the database, every item photo,
+# a copy of .env and Caddy's local certificate authority. The archive is
+# self-contained - copy it anywhere and restore.sh will rebuild the system from
+# it, printers and HTTPS included.
+#
+# It therefore holds secrets (database password, printer access codes, the CA's
+# private key) as well as everyone's names and phone numbers. Archives are
+# owner-only; keep the copies you take off the machine somewhere private.
 #
 #   ./backup.sh                 interactive, keeps every archive
 #   ./backup.sh --cron          for cron: no output unless something fails,
@@ -16,7 +21,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# Archives hold every borrower's name and phone number - owner-only.
+# Archives hold secrets and every borrower's name and phone number - owner-only.
 umask 077
 
 QUIET=false
@@ -79,6 +84,11 @@ fi
 if [ ! -f .env ]; then
     die "No .env file found. It holds the database credentials."
 fi
+# Backups are kept private; the live .env should be too.
+ENV_MODE=$(stat -c %a .env 2>/dev/null || echo "")
+if [ "$QUIET" = false ] && [ -n "$ENV_MODE" ] && [ "${ENV_MODE: -2}" != "00" ]; then
+    echo "⚠️  .env can be read by other accounts on this server (mode $ENV_MODE). Fix it with: chmod 600 .env" >&2
+fi
 
 # Read just the values we need. Do NOT source .env - values like PRINTERS
 # contain spaces and pipe characters, which the shell would try to execute.
@@ -97,6 +107,7 @@ POSTGRES_DB="${POSTGRES_DB:-mydatabase}"
 # "ps -q <service>" works on both compose v1 and v2, unlike "ps --status"
 DB_CONTAINER="$($COMPOSE_CMD ps -q db 2>/dev/null | head -1)"
 BACKEND_CONTAINER="$($COMPOSE_CMD ps -q backend 2>/dev/null | head -1)"
+CADDY_CONTAINER="$($COMPOSE_CMD ps -q caddy 2>/dev/null | head -1)"
 
 if [ -z "$DB_CONTAINER" ]; then
     die "The database container is not running. Start the system first (./start.sh)."
@@ -141,8 +152,32 @@ fi
 
 PHOTO_COUNT="$(find "$STAGING/uploads" -type f | wc -l | tr -d ' ')"
 
+# .env: printer hosts, serials and access codes, the database password and the
+# site address. Without it a rebuilt machine has to rediscover the printers.
+say "🔑 Backing up .env..."
+cp .env "$STAGING/env"
+
+# Caddy's local CA, which signs the HTTPS certificate. Every device that has
+# trusted it would have to trust a new one if it were lost. Not fatal when it
+# cannot be copied (Caddy stopped, HTTPS never used): the data matters more.
+CA_SAVED=no
+if [ -n "$CADDY_CONTAINER" ]; then
+    say "🔐 Backing up the HTTPS certificate authority..."
+    mkdir -p "$STAGING/caddy-pki"
+    if $DOCKER_CMD cp "$CADDY_CONTAINER:/data/caddy/pki/." "$STAGING/caddy-pki/" 2>/dev/null; then
+        CA_SAVED=yes
+    else
+        rm -rf "$STAGING/caddy-pki"
+        echo "⚠️  Could not copy Caddy's certificate authority; the archive has everything else." >&2
+    fi
+else
+    echo "⚠️  Caddy is not running, so its certificate authority was not backed up." >&2
+fi
+
 echo "$STAMP" > "$STAGING/BACKUP_INFO"
 echo "photos: $PHOTO_COUNT" >> "$STAGING/BACKUP_INFO"
+echo "env: yes" >> "$STAGING/BACKUP_INFO"
+echo "https_ca: $CA_SAVED" >> "$STAGING/BACKUP_INFO"
 
 # Write to a temporary name first, so a full disk never leaves a truncated
 # archive that looks like a good backup (or pushes a good one out of --keep).
@@ -176,9 +211,11 @@ echo "✅ Backup complete"
 echo "   File:   $ARCHIVE"
 echo "   Size:   $(du -h "$ARCHIVE" | cut -f1)"
 echo "   Photos: $PHOTO_COUNT"
+echo "   Also:   .env, HTTPS certificate authority: $CA_SAVED"
 if [ -n "$KEEP" ]; then
     echo "   Pruned: $PRUNED older archive(s), keeping the newest $KEEP"
 fi
 echo ""
-echo "   Copy this single file anywhere to move or archive the system."
+echo "   It holds secrets (.env, the HTTPS CA key) - copy it somewhere private,"
+echo "   and OFF this machine: a backup on the same disk dies with the disk."
 echo "   Restore it with: ./restore.sh $ARCHIVE"

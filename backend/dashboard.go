@@ -114,10 +114,12 @@ func needsYou(db *gorm.DB, me authUser, now time.Time) []actionItem {
 		db.Model(&Item{}).Where("tracked = ? AND (last_verified_at IS NULL OR last_verified_at < ?)", true, stale).Count(&n)
 		add(n, fmt.Sprintf("%s not confirmed in a month", plural(n, "tracked item")), "/admin?tab=items")
 	}
-	if me.can(PermManageUsers) {
+	if me.can(PermApproveSignups) {
 		var n int64
 		db.Model(&User{}).Where("status = ?", UserPending).Count(&n)
-		add(n, fmt.Sprintf("%s waiting for approval", plural(n, "sign-up")), "/admin?tab=users")
+		add(n, fmt.Sprintf("%s waiting for approval", plural(n, "sign-up")), "/admin?tab=signups")
+	}
+	if me.can(PermManageUsers) {
 		if admins := len(usersWithPerm(db, PermManageUsers)); admins < 2 {
 			items = append(items, actionItem{"Only one server admin - make a second so the lab is never locked out", "/admin?tab=users"})
 		}
@@ -138,7 +140,7 @@ func registerDashboardRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin
 		for _, v := range threadViews(db, me, threads) {
 			d := threadDashboard{threadView: v, Upcoming: []PublicBooking{}, Gear: []PublicLoan{}}
 			var upcoming []Booking
-			db.Where("thread_id = ? AND status IN ? AND end_time > ?", v.ID, []string{BookingPending, BookingApproved}, now).
+			db.Where("thread_id = ? AND end_time > ?", v.ID, now).Where(liveBookingSQL, now).
 				Order("start_time").Limit(10).Find(&upcoming)
 			d.Upcoming = toPublicBookings(upcoming)
 			memberIDs := make([]uint, 0, len(v.Members))

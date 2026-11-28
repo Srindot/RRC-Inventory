@@ -15,6 +15,7 @@
     import IconHistory from '@tabler/icons-svelte-runes/icons/history';
     import IconPackage from '@tabler/icons-svelte-runes/icons/package';
     import IconUsers from '@tabler/icons-svelte-runes/icons/users';
+    import IconUserPlus from '@tabler/icons-svelte-runes/icons/user-plus';
     import IconKey from '@tabler/icons-svelte-runes/icons/key';
     import IconLock from '@tabler/icons-svelte-runes/icons/lock';
     import IconLogout from '@tabler/icons-svelte-runes/icons/logout';
@@ -191,17 +192,23 @@
         manage_inventory: 'Manage inventory and loans',
         manage_printers: 'Control printers',
         manage_bookings: 'Manage all bookings',
-        manage_users: 'Manage users (server admin)'
+        manage_users: 'Manage users (server admin)',
+        approve_signups: 'Approve sign-ups'
     };
     const permLabel = (p) => PERM_LABELS[p] || p;
     $: draftPerms = [...allPermissions, ...Object.keys(overrideDraft).filter((p) => !allPermissions.includes(p))];
-    $: pendingUsers = users.filter((u) => u.status === 'pending');
+    // Sign-ups waiting for approval (lab admins and server admins). Kept
+    // apart from the users list: approving needs only approve_signups.
+    let signups = [];
+    let signupGroups = []; // groups a sign-up may be put in: Student, Intern, Prof
+    let signupGroupChoice = {}; // user id -> group id picked before approving
     let userSearch = '';
     let userFilter = 'all'; // all, active, disabled, extra
     $: activeUserCount = users.filter((u) => u.status === 'active').length;
     $: disabledUserCount = users.filter((u) => u.status === 'disabled').length;
     $: shownUsers = users.filter((u) => {
-        if (u.status === 'pending') return false;
+        // Pending sign-ups live in their own tab for people who can approve them
+        if (u.status === 'pending' && can(adminInfo, 'approve_signups')) return false;
         if (userFilter === 'active' && u.status !== 'active') return false;
         if (userFilter === 'disabled' && u.status !== 'disabled') return false;
         if (userFilter === 'extra' && !(u.overrides && u.overrides.length)) return false;
@@ -235,7 +242,7 @@
         authToken = getToken();
         isLoggedIn = true;
         if (can(adminInfo, 'manage_inventory')) { loadLostMissingItems(); loadCatalogue(); }
-        if (can(adminInfo, 'manage_users')) loadUsers(); // pending sign-ups badge and card
+        if (can(adminInfo, 'approve_signups')) loadSignups(); // pending sign-ups badge and card
         if (can(adminInfo, 'approve_loans') || can(adminInfo, 'approve_mech_bookings')) loadApprovals(); // approvals badge
         const tab = new URLSearchParams(location.search).get('tab');
         openTab(tab || 'overview');
@@ -245,7 +252,10 @@
     // same permission as its nav button; anything else opens the overview.
     function openTab(tab) {
         const inv = can(adminInfo, 'manage_inventory');
-        if (tab === 'users' && can(adminInfo, 'manage_users')) showUsers();
+        if (tab === 'signups' && can(adminInfo, 'approve_signups')) showSignups();
+        else if (tab === 'users' && can(adminInfo, 'manage_users')) showUsers();
+        // Older sign-up notifications link to the users tab
+        else if (tab === 'users' && can(adminInfo, 'approve_signups')) showSignups();
         else if (tab === 'items' && inv) showItems();
         else if (tab === 'missing' && inv) showLostMissingItems();
         else if (tab === 'history' && inv) showItemHistory();
@@ -280,7 +290,8 @@
                         { key: 'items', label: 'Items', icon: IconPackage, open: showItems }
                     ]
                   : []),
-              ...(can(adminInfo, 'manage_users') ? [{ key: 'users', label: 'Users & groups', icon: IconUsers, count: pendingUsers.length, open: showUsers }] : []),
+              ...(can(adminInfo, 'approve_signups') ? [{ key: 'signups', label: 'Sign-ups', icon: IconUserPlus, count: signups.length, open: showSignups }] : []),
+              ...(can(adminInfo, 'manage_users') ? [{ key: 'users', label: 'Users & groups', icon: IconUsers, open: showUsers }] : []),
               { key: 'change-password', label: 'Change password', icon: IconKey, open: showChangePasswordView }
           ];
     $: currentTabKey = currentView === 'lab-view' ? `lab:${selectedLab}` : currentView;
@@ -294,7 +305,7 @@
         replaceState(tab === 'overview' ? location.pathname : `?tab=${encodeURIComponent(tab)}`, {});
     }
 
-    const ADMIN_PERMS = ['manage_inventory', 'manage_printers', 'manage_bookings', 'manage_users', 'approve_mech_bookings', 'approve_loans'];
+    const ADMIN_PERMS = ['manage_inventory', 'manage_printers', 'manage_bookings', 'manage_users', 'approve_mech_bookings', 'approve_loans', 'approve_signups'];
     $: hasAdminArea = ADMIN_PERMS.some((p) => can(adminInfo, p));
 
     // Authenticated fetch. Sends the user back to log in on 401.
@@ -448,7 +459,11 @@
         }
     }
 
-    // Mark item as found (restore from missing status)
+    // Words for loan statuses that never left the lab, or are on their way
+    const LOAN_STATUS = { pending: 'Requested', denied: 'Declined', withdrawn: 'Withdrawn', not_found: 'Missing', returned: 'Returned', active: 'Borrowed' };
+    const loanStatusLabel = (s) => LOAN_STATUS[s] || (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
+
+    // Mark a missing item as found: it's back in the lab, so the loan closes
     async function markAsFound(loanId) {
         loading = true;
         try {
@@ -457,7 +472,7 @@
             });
 
             if (response && response.ok) {
-                showMessage('Item marked as found and restored to borrowed', 'success');
+                showMessage("Marked as found - it's back in the lab and the loan is closed", 'success');
                 refreshCurrentView();
             } else if (response) {
                 const error = await readJSON(response);
@@ -665,8 +680,15 @@
             }
         });
         loadPrintJobs();
+        loadPrinterActions();
         stopPrinterPolling();
-        printerTimer = setInterval(() => { loadPrinters(); loadPrintJobs(); }, 5000);
+        // Nothing is fetched while the tab is hidden
+        printerTimer = setInterval(() => {
+            if (document.hidden) return;
+            loadPrinters();
+            loadPrintJobs();
+            loadPrinterActions();
+        }, 5000);
         cameraTimer = setInterval(() => camera.refresh(printers), 2000);
     }
 
@@ -689,6 +711,7 @@
     });
 
     let printJobs = [];
+    let printerActions = [];
     let busyPrinter = '';
 
     // Sending sliced files to a printer, so nobody has to switch wifi
@@ -713,6 +736,8 @@
     let startLevel = true;
     let startFlow = false;
     let startTimelapse = false;
+    // The sender's word that the plate is empty; a P1S cannot tell
+    let startPlateClear = false;
 
     const BED_TYPES = [
         { value: 'textured_plate', label: 'Textured PEI' },
@@ -740,6 +765,7 @@
         startLevel = true;
         startFlow = false;
         startTimelapse = false;
+        startPlateClear = false;
 
         // Default to the first loaded AMS slot, or the external spool when
         // there is no AMS fitted
@@ -777,6 +803,10 @@
             showMessage('Choose a file to print', 'error');
             return;
         }
+        if (!startPlateClear) {
+            showMessage('Confirm the plate is clear first - check the camera picture', 'error');
+            return;
+        }
 
         const bed = BED_TYPES.find((b) => b.value === startBed)?.label || startBed;
         const useAMS = startSpool !== 'external';
@@ -810,7 +840,8 @@
                     ams_slot: slot,
                     bed_levelling: startLevel,
                     flow_cali: startFlow,
-                    timelapse: startTimelapse
+                    timelapse: startTimelapse,
+                    plate_clear: startPlateClear
                 })
             });
             if (!response) return;
@@ -1011,6 +1042,33 @@
     $: jobPrinters = [...new Set(printJobs.map((j) => j.printer_name).filter(Boolean))].sort();
     $: shownJobs = jobPrinter ? printJobs.filter((j) => j.printer_name === jobPrinter) : printJobs;
 
+    async function loadPrinterActions() {
+        const response = await apiFetch('/api/admin/printer-actions?limit=50');
+        if (response && response.ok) {
+            printerActions = await response.json();
+        }
+    }
+
+    const ACTION_LABELS = {
+        start: 'Started a print',
+        stop: 'Stopped',
+        pause: 'Paused',
+        resume: 'Resumed',
+        light: 'Light',
+        upload: 'Sent a file',
+        'delete-file': 'Deleted a file',
+        'clear-files': 'Cleared all files',
+        'access-code': 'Changed the access code'
+    };
+    const ACTION_VERBS = { stop: 'Stopped', pause: 'Paused', resume: 'Resumed', start: 'Started' };
+    function lastActionText(printer) {
+        const verb = ACTION_VERBS[printer.last_action] || 'Last changed';
+        const at = printer.last_action_at
+            ? ` at ${new Date(printer.last_action_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+            : '';
+        return `${verb} by ${printer.last_action_by}${at}`;
+    }
+
     async function loadPrintJobs() {
         const response = await apiFetch('/api/admin/print-jobs');
         if (response && response.ok) {
@@ -1118,7 +1176,7 @@
 
     // Tabler badge colour for a printer state and a print log result
     const STATE_BADGE = { running: 'blue', failed: 'red', paused: 'yellow', finished: 'green', idle: 'secondary', offline: 'secondary' };
-    const RESULT_BADGE = { finished: 'green', failed: 'red', stopped: 'orange', running: 'blue' };
+    const RESULT_BADGE = { finished: 'green', failed: 'red', stopped: 'orange', running: 'blue', interrupted: 'yellow' };
 
     function formatRemaining(minutes) {
         if (!minutes || minutes <= 0) return '';
@@ -1252,6 +1310,36 @@
     function goToDashboard() {
         currentView = 'dashboard';
         stopPrinterPolling();
+    }
+
+    // Sign-ups
+    async function showSignups() {
+        currentView = 'signups';
+        await loadSignups();
+    }
+
+    async function loadSignups() {
+        const r = await apiFetch('/api/signups');
+        if (!r?.ok) {
+            if (r) showMessage('Failed to load sign-ups', 'error');
+            return;
+        }
+        const body = await r.json();
+        signups = body.users;
+        signupGroups = body.groups;
+    }
+
+    $: signupGroupName = (id) => signupGroups.find((g) => g.id === id)?.name ?? '—';
+
+    async function decideSignup(user, approve) {
+        if (!approve && !confirm(`Reject ${user.name}'s sign-up?`)) return;
+        const data = { approve };
+        const group = signupGroupChoice[user.id];
+        if (approve && group && group !== user.group_id) data.group_id = group;
+        const done = approve ? `${user.name} approved` : `${user.name} rejected`;
+        await sendJSON(`/api/signups/${user.id}`, 'POST', data, done);
+        loadSignups(); // also refreshes after a 409, when someone else got there first
+        if (can(adminInfo, 'manage_users') && currentView === 'users') loadUsers();
     }
 
     // Users & groups
@@ -1571,14 +1659,14 @@
             <!-- Dashboard -->
             {#if currentView === 'dashboard'}
                 <div class="row row-cards g-3">
-                    {#if can(adminInfo, 'manage_users')}
+                    {#if can(adminInfo, 'approve_signups')}
                         <div class="col-12 col-sm-6 col-xl-4">
                             <div class="card card-sm h-100">
-                                {#if pendingUsers.length > 0}<div class="card-status-top bg-warning"></div>{/if}
+                                {#if signups.length > 0}<div class="card-status-top bg-warning"></div>{/if}
                                 <div class="card-body d-flex flex-column">
                                     <div class="subheader">Pending sign-ups</div>
-                                    <div class="h1 my-2 tabular">{pendingUsers.length}</div>
-                                    <div class="mt-auto"><button type="button" class="btn btn-outline-primary btn-sm" on:click={showUsers}>Review</button></div>
+                                    <div class="h1 my-2 tabular">{signups.length}</div>
+                                    <div class="mt-auto"><button type="button" class="btn btn-outline-primary btn-sm" on:click={showSignups}>Review</button></div>
                                 </div>
                             </div>
                         </div>
@@ -1871,6 +1959,7 @@
                                                 <div class="d-flex align-items-center gap-1 mb-2 min-w-0" title={printer.file_name}>
                                                     <IconFile size={16} class="icon text-secondary flex-shrink-0" />
                                                     <span class="text-truncate">{printer.file_name}</span>
+                                                    {#if printer.sent_by}<span class="text-nowrap text-secondary small">· sent by {printer.sent_by}</span>{/if}
                                                 </div>
                                             {/if}
 
@@ -2117,17 +2206,22 @@
                                                     </div>
 
                                                     <div class="alert alert-warning py-2 my-3" role="alert">
-                                                        Check the camera above: the plate must be clear and the plate type must match what you chose.
+                                                        <label class="form-check mb-0">
+                                                            <input class="form-check-input" type="checkbox" bind:checked={startPlateClear} />
+                                                            <span class="form-check-label">
+                                                                I have checked the camera above (or the printer): the plate is clear and matches what I chose.
+                                                            </span>
+                                                        </label>
                                                     </div>
 
-                                                    <button type="button" class="btn btn-primary w-100" on:click={() => startPrint(printer)} disabled={starting === printer.id || !startFile}>
+                                                    <button type="button" class="btn btn-primary w-100" on:click={() => startPrint(printer)} disabled={starting === printer.id || !startFile || !startPlateClear}>
                                                         <IconPlay size={18} class="icon" />{starting === printer.id ? 'Starting...' : 'Start print'}
                                                     </button>
                                                 </div>
                                             {/if}
 
                                             {#if printer.last_action_by}
-                                                <p class="small text-secondary mt-3 mb-0">Last stopped by {printer.last_action_by}</p>
+                                                <p class="small text-secondary mt-3 mb-0">{lastActionText(printer)}</p>
                                             {/if}
                                         {/if}
                                     </div>
@@ -2141,7 +2235,7 @@
                     <div class="card-header flex-wrap gap-2">
                         <div class="me-auto">
                             <h3 class="card-title">Print log</h3>
-                            <p class="card-subtitle">Recorded automatically from the printers; nobody fills in a form. Whose print it is comes from the file name.</p>
+                            <p class="card-subtitle">Recorded automatically from the printers. "Sent by" is known for files sent through this site; for others, go by the file name.</p>
                         </div>
                         <div class="d-flex gap-2">
                             <select class="form-select form-select-sm w-auto" bind:value={jobPrinter} aria-label="Show prints from">
@@ -2166,6 +2260,7 @@
                                         <th>When</th>
                                         <th>Printer</th>
                                         <th>File</th>
+                                        <th>Sent by</th>
                                         <th>Duration</th>
                                         <th>Result</th>
                                     </tr>
@@ -2179,6 +2274,7 @@
                                             </td>
                                             <td class="text-nowrap">{job.printer_name}</td>
                                             <td class="file-cell"><div class="text-truncate" title={job.file_name}>{job.file_name || '(unnamed)'}</div></td>
+                                            <td class="text-nowrap">{job.sent_by || '—'}</td>
                                             <td class="text-nowrap tabular">{jobDuration(job)}</td>
                                             <td><span class="badge bg-{RESULT_BADGE[job.result] || 'secondary'}-lt">{jobResult(job)}</span></td>
                                         </tr>
@@ -2193,6 +2289,50 @@
                                 </button>
                             </div>
                         {/if}
+                    {/if}
+                </div>
+
+                <div class="card mt-3">
+                    <div class="card-header">
+                        <div>
+                            <h3 class="card-title">Printer actions</h3>
+                            <p class="card-subtitle">Who started, stopped, sent or deleted what from this site. The latest 50.</p>
+                        </div>
+                    </div>
+                    {#if printerActions.length === 0}
+                        <div class="empty">
+                            <p class="empty-title">Nothing recorded yet.</p>
+                        </div>
+                    {:else}
+                        <div class="table-responsive">
+                            <table class="table table-vcenter card-table">
+                                <thead>
+                                    <tr>
+                                        <th>When</th>
+                                        <th>Printer</th>
+                                        <th>Who</th>
+                                        <th>What</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {#each printerActions as action (action.id)}
+                                        <tr>
+                                            <td class="text-nowrap tabular">
+                                                {new Date(action.created_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}
+                                                {new Date(action.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                            </td>
+                                            <td class="text-nowrap">{action.printer_name}</td>
+                                            <td class="text-nowrap">{action.user_name}</td>
+                                            <td class="file-cell">
+                                                <div class="text-truncate" title={action.detail}>
+                                                    {ACTION_LABELS[action.action] || action.action}{action.detail ? `: ${action.detail}` : ''}
+                                                </div>
+                                            </td>
+                                        </tr>
+                                    {/each}
+                                </tbody>
+                            </table>
+                        </div>
                     {/if}
                 </div>
             {/if}
@@ -2564,7 +2704,7 @@
                                                     {#if item.status === 'returned'}<span class="badge bg-green-lt">Returned</span>
                                                     {:else if item.status === 'not_found'}<span class="badge bg-red-lt">Missing</span>
                                                     {:else if item.status === 'active'}<span class="badge bg-blue-lt">Borrowed</span>
-                                                    {:else}<span class="badge bg-secondary-lt">{item.status.charAt(0).toUpperCase() + item.status.slice(1)}</span>{/if}
+                                                    {:else}<span class="badge bg-secondary-lt">{loanStatusLabel(item.status)}</span>{/if}
                                                     {#if item.status === 'active' && late}
                                                         <span class="badge bg-red">Overdue</span>
                                                     {:else if item.status === 'returned' && late}
@@ -2574,7 +2714,7 @@
                                             </td>
                                             <td class="text-nowrap">
                                                 <div class="small text-secondary">
-                                                    {#if item.status === 'returned'}Returned{:else if item.status === 'not_found'}Marked missing{:else}Borrowed{/if}
+                                                    {#if item.status === 'returned'}Returned{:else if item.status === 'not_found'}Marked missing{:else if item.status === 'active'}Borrowed{:else}{loanStatusLabel(item.status)}{/if}
                                                 </div>
                                                 {#if item.status === 'returned' && item.returned_at}{formatDate(item.returned_at)}
                                                 {:else if item.status === 'not_found' && item.approved_at}{formatDate(item.approved_at)}
@@ -2656,8 +2796,12 @@
                                                     <span class="badge bg-red-lt">Missing</span>
                                                 {:else if loan.status === 'returned'}
                                                     <span class="badge bg-green-lt">Returned</span>
-                                                {:else}
+                                                {:else if loan.status === 'pending'}
+                                                    <span class="badge bg-yellow-lt">Requested</span>
+                                                {:else if loan.status === 'active'}
                                                     <span class="badge bg-blue-lt">Borrowed</span>
+                                                {:else}
+                                                    <span class="badge bg-secondary-lt">{loanStatusLabel(loan.status)}</span>
                                                 {/if}
                                                 {#if overdue}<span class="badge bg-red">Overdue</span>{/if}
                                             </div>
@@ -2912,24 +3056,27 @@
                 </div>
             {/if}
 
-            <!-- Users & groups (server admins) -->
-            {#if currentView === 'users' && can(adminInfo, 'manage_users')}
-                <!-- Sign-ups waiting -->
+            <!-- Sign-ups waiting (lab admins and server admins) -->
+            {#if currentView === 'signups' && can(adminInfo, 'approve_signups')}
                 <div class="card mb-3">
-                    {#if pendingUsers.length > 0}<div class="card-status-top bg-warning"></div>{/if}
+                    {#if signups.length > 0}<div class="card-status-top bg-warning"></div>{/if}
                     <div class="card-header">
                         <h3 class="card-title me-auto">
                             <IconHourglass size={18} class="icon text-secondary" />
                             Waiting for approval
-                            {#if pendingUsers.length}<span class="badge bg-red-lt ms-1">{pendingUsers.length}</span>{/if}
+                            {#if signups.length}<span class="badge bg-red-lt ms-1">{signups.length}</span>{/if}
                         </h3>
-                        <button type="button" class="btn btn-outline-secondary btn-sm" on:click={loadUsers}>
+                        <button type="button" class="btn btn-outline-secondary btn-sm" on:click={loadSignups}>
                             <IconRefresh size={16} class="icon" />Refresh
                         </button>
                     </div>
-                    {#if pendingUsers.length === 0}
+                    {#if signups.length === 0}
                         <div class="card-body text-secondary">Nobody is waiting. New sign-ups appear here.</div>
                     {:else}
+                        <div class="card-body pb-0 text-secondary small">
+                            Check the person is in the lab and that the group they picked is right, then approve.
+                            Moving someone into Lab Admin or Server Admin is done by a server admin under Users &amp; groups.
+                        </div>
                         <div class="table-responsive">
                             <table class="table table-vcenter card-table">
                                 <thead>
@@ -2942,7 +3089,7 @@
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {#each pendingUsers as user (user.id)}
+                                    {#each signups as user (user.id)}
                                         <tr>
                                             <td>
                                                 <div class="fw-medium">{user.name}</div>
@@ -2951,16 +3098,22 @@
                                             <td class="text-nowrap tabular">{user.phone}</td>
                                             <td class="text-nowrap">{new Date(user.created_at).toLocaleDateString()}</td>
                                             <td>
-                                                <select class="form-select form-select-sm group-select" value={user.group_id} on:change={(e) => changeGroup(e, user)} aria-label="Group for {user.name}">
-                                                    {#each groups as g}<option value={g.id}>{g.name}</option>{/each}
+                                                <select
+                                                    class="form-select form-select-sm group-select"
+                                                    value={signupGroupChoice[user.id] ?? user.group_id}
+                                                    on:change={(e) => (signupGroupChoice = { ...signupGroupChoice, [user.id]: Number(e.target.value) })}
+                                                    aria-label="Group for {user.name}"
+                                                >
+                                                    {#if !signupGroups.some((g) => g.id === user.group_id)}<option value={user.group_id} disabled>{signupGroupName(user.group_id)}</option>{/if}
+                                                    {#each signupGroups as g}<option value={g.id}>{g.name}</option>{/each}
                                                 </select>
                                             </td>
                                             <td>
                                                 <div class="btn-list flex-nowrap">
-                                                    <button type="button" class="btn btn-success btn-sm" on:click={() => updateUser(user, { status: 'active' }, `${user.name} approved`)}>
+                                                    <button type="button" class="btn btn-success btn-sm" on:click={() => decideSignup(user, true)}>
                                                         <IconCheck size={16} class="icon" />Approve
                                                     </button>
-                                                    <button type="button" class="btn btn-outline-danger btn-sm" on:click={() => confirm(`Reject ${user.name}'s sign-up?`) && updateUser(user, { status: 'disabled' }, `${user.name} rejected`)}>
+                                                    <button type="button" class="btn btn-outline-danger btn-sm" on:click={() => decideSignup(user, false)}>
                                                         <IconX size={16} class="icon" />Reject
                                                     </button>
                                                 </div>
@@ -2972,7 +3125,10 @@
                         </div>
                     {/if}
                 </div>
+            {/if}
 
+            <!-- Users & groups (server admins) -->
+            {#if currentView === 'users' && can(adminInfo, 'manage_users')}
                 <!-- Everyone -->
                 <div class="card mb-3">
                     <div class="card-header">

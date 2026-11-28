@@ -25,6 +25,7 @@
     import IconCheck from '@tabler/icons-svelte-runes/icons/check';
     import IconCircleCheck from '@tabler/icons-svelte-runes/icons/circle-check';
     import IconExchange from '@tabler/icons-svelte-runes/icons/arrows-exchange';
+    import { handoverRequest } from '$lib/handover.js';
     import IconSearch from '@tabler/icons-svelte-runes/icons/search';
     import IconX from '@tabler/icons-svelte-runes/icons/x';
     import IconInbox from '@tabler/icons-svelte-runes/icons/inbox';
@@ -560,18 +561,12 @@
             location.href = loginUrl();
             return;
         }
-        let phone = '';
-        if (can(user, 'manage_inventory')) {
-            if (!confirm(`Move ${loan.item_name} from ${loan.borrower_name} to your account?`)) return;
-        } else {
-            // The holder's phone is the proof they handed it over, as for a return.
-            phone = prompt(`Take ${loan.item_name} over from ${loan.borrower_name}?\n\nIt moves to your account and you're responsible for it. Enter ${loan.borrower_name}'s phone number to confirm they gave it to you:`);
-            if (phone === null) return;
-        }
+        const body = handoverRequest(user, loan);
+        if (!body) return;
         const response = await api(`/api/loans/${loan.ID}/handover`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ accept: true, phone })
+            body: JSON.stringify(body)
         }).catch(() => null);
         if (!response) {
             showMessage('Network error. Please try again.', 'error');

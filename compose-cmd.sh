@@ -54,3 +54,15 @@ compose_recreate() {
 
     $DOCKER_COMPOSE_CMD up -d
 }
+
+# warn_env_permissions points out a .env other accounts on the server can
+# read: it holds the printer access codes and the database password.
+warn_env_permissions() {
+    [ -f .env ] || return 0
+    local mode
+    mode=$(stat -c %a .env 2>/dev/null) || return 0
+    if [ "${mode: -2}" != "00" ]; then
+        echo "⚠️  .env can be read by other accounts on this server (mode $mode)."
+        echo "   It holds the printer access codes. Fix it with: chmod 600 .env"
+    fi
+}

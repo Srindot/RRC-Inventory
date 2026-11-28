@@ -55,7 +55,10 @@ export function sendPrintFile(printer, file, onProgress = () => {}, { overwrite 
         };
 
         const xhr = new XMLHttpRequest();
-        xhr.open('POST', `/api/printers/${printer.id}/files`);
+        // The name goes ahead of the file, so a taken or bad name is refused
+        // before the whole file has been uploaded
+        const query = `name=${encodeURIComponent(file.name)}${overwrite ? '&overwrite=true' : ''}`;
+        xhr.open('POST', `/api/printers/${printer.id}/files?${query}`);
         const token = getToken();
         if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
         xhr.upload.onprogress = (e) => {

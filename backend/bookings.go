@@ -52,6 +52,18 @@ const (
 	BookingRejected = "rejected"
 )
 
+// liveBookingSQL picks the bookings that hold or claim time: approved ones,
+// and requests that can still be approved. A request nobody approved before
+// it started has lapsed - it no longer counts toward limits or allowances,
+// is not shown on calendars, and its owner can remove it. Use it with the
+// current time: Where(liveBookingSQL, now).
+const liveBookingSQL = "(status = 'approved' OR (status = 'pending' AND start_time > ?))"
+
+// lapsed reports whether b is a request nobody approved before it started.
+func lapsed(b Booking, now time.Time) bool {
+	return b.Status == BookingPending && !b.StartTime.After(now)
+}
+
 // errBookingClash marks a booking refused because the slot is taken.
 var errBookingClash = errors.New("that slot overlaps an existing booking")
 
@@ -82,10 +94,13 @@ type PublicBooking struct {
 	EndTime    time.Time `json:"end_time"`
 	Status     string    `json:"status"`
 	NoShow     bool      `json:"no_show"`
+	Lapsed     bool      `json:"lapsed,omitempty"` // a request nobody approved before it started
+	CreatedAt  time.Time `json:"created_at"`       // the no-show rule compares booking times to it
 }
 
 func toPublicBookings(bookings []Booking) []PublicBooking {
 	out := make([]PublicBooking, 0, len(bookings))
+	now := time.Now()
 	for _, b := range bookings {
 		out = append(out, PublicBooking{
 			ID:         b.ID,
@@ -99,6 +114,8 @@ func toPublicBookings(bookings []Booking) []PublicBooking {
 			EndTime:    b.EndTime,
 			Status:     b.Status,
 			NoShow:     b.NoShow,
+			Lapsed:     lapsed(b, now),
+			CreatedAt:  b.CreatedAt,
 		})
 	}
 	return out
@@ -160,6 +177,99 @@ func notify(db *gorm.DB, userIDs []uint, text, link string) {
 			log.Printf("notify %d: %v", id, err)
 		}
 	}
+}
+
+// notificationKeep is how long a read notification is kept.
+const notificationKeep = 90 * 24 * time.Hour
+
+// pruneNotifications deletes read notifications older than notificationKeep,
+// so the table does not grow forever. Unread ones are kept.
+func pruneNotifications(db *gorm.DB, now time.Time) {
+	res := db.Where("read_at IS NOT NULL AND created_at < ?", now.Add(-notificationKeep)).Delete(&Notification{})
+	if res.Error != nil {
+		log.Printf("pruning notifications: %v", res.Error)
+	} else if res.RowsAffected > 0 {
+		log.Printf("Pruned %d old notifications", res.RowsAffected)
+	}
+}
+
+// declineOverlapping turns down the pending requests that overlap winner,
+// which now holds the slot, and returns them so their owners can be told.
+func declineOverlapping(tx *gorm.DB, winner Booking, by string, now time.Time) ([]Booking, error) {
+	var losers []Booking
+	if err := tx.Where("resource_id = ? AND status = ? AND id <> ? AND start_time < ? AND end_time > ?",
+		winner.ResourceID, BookingPending, winner.ID, winner.EndTime, winner.StartTime).Find(&losers).Error; err != nil {
+		return nil, err
+	}
+	for i := range losers {
+		if err := tx.Model(&losers[i]).Updates(map[string]interface{}{
+			"status": BookingRejected, "reviewed_by": by, "reviewed_at": now, "declined_for": winner.ID,
+		}).Error; err != nil {
+			return nil, err
+		}
+	}
+	return losers, nil
+}
+
+// notifyDeclined tells the owners of requests that lost their slot.
+func notifyDeclined(db *gorm.DB, res Resource, losers []Booking) {
+	for _, l := range losers {
+		if l.UserID != nil {
+			notify(db, []uint{*l.UserID}, fmt.Sprintf("Your request for %s on %s was declined: the slot went to another booking",
+				res.Name, l.StartTime.Local().Format("Mon 2 Jan 15:04")), labPage(res))
+		}
+	}
+}
+
+// announceSlotFree tells the people whose requests were declined in favour of
+// b, which has just been cancelled, that the slot is free again. Their
+// requests stay declined - the slot may have been rebooked - so they book again.
+func announceSlotFree(db *gorm.DB, b Booking) {
+	if b.Status != BookingApproved {
+		return
+	}
+	var declined []Booking
+	db.Where("declined_for = ? AND start_time > ?", b.ID, time.Now()).Find(&declined)
+	if len(declined) == 0 {
+		return
+	}
+	var res Resource
+	db.Unscoped().First(&res, b.ResourceID)
+	for _, d := range declined {
+		if d.UserID != nil {
+			notify(db, []uint{*d.UserID}, fmt.Sprintf("The %s slot on %s you asked for is free again - book it if you still need it",
+				res.Name, d.StartTime.Local().Format("Mon 2 Jan 15:04")), labPage(res))
+		}
+	}
+}
+
+// approveBlock returns why a pending booking can no longer be approved, or "".
+// The request was checked when it was made, but things change while it
+// waits: the person may be paused, or their thread may have lost access.
+func approveBlock(db *gorm.DB, b Booking, now time.Time) string {
+	if b.UserID != nil && userBlock(db, *b.UserID, now) != "" {
+		return fmt.Sprintf("%s's booking is paused right now (an overdue loan or missed bookings), so this can't be approved - decline it instead", b.BookedBy)
+	}
+	if b.ThreadID == nil {
+		return ""
+	}
+	var thread Thread
+	if db.First(&thread, *b.ThreadID).Error != nil || !thread.Active {
+		return fmt.Sprintf("The research thread %s is no longer active - decline this instead", b.ThreadName)
+	}
+	var res Resource
+	db.Unscoped().First(&res, b.ResourceID)
+	if res.RequiresThread {
+		var n int64
+		db.Model(&ThreadResource{}).Where("thread_id = ? AND resource_id = ? AND status = ?", thread.ID, res.ID, AccessApproved).Count(&n)
+		if n == 0 {
+			return fmt.Sprintf("%s no longer has access to %s - decline this instead", thread.Name, res.Name)
+		}
+	}
+	if b.UserID != nil && !isThreadMember(db, thread.ID, *b.UserID) {
+		return fmt.Sprintf("%s is no longer a member of %s - decline this instead", b.BookedBy, thread.Name)
+	}
+	return ""
 }
 
 // usersWithPerm lists active users who effectively hold perm.
@@ -252,13 +362,12 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 		c.JSON(200, out)
 	})
 
-	// Bookings in a time range. Rejected ones are left out; pending ones are
-	// shown so people can see a slot has been asked for.
+	// Bookings in a time range. Rejected and lapsed requests are left out;
+	// pending ones are shown so people can see a slot has been asked for.
 	api.GET("/bookings", func(c *gin.Context) {
 		from, to := parseRange(c)
 		var bookings []Booking
-		if err := bookingQuery(db, c).Where("status IN ? AND start_time < ? AND end_time > ?",
-			[]string{BookingPending, BookingApproved}, to, from).
+		if err := bookingQuery(db, c).Where("start_time < ? AND end_time > ?", to, from).Where(liveBookingSQL, time.Now()).
 			Order("start_time ASC").Find(&bookings).Error; err != nil {
 			c.JSON(500, gin.H{"error": "Failed to retrieve bookings"})
 			return
@@ -374,14 +483,15 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 			booking.BookedBy = strings.TrimSpace(req.OnBehalfName) + " (via " + me.Name + ")"
 			booking.Phone = strings.TrimSpace(req.OnBehalfPhone)
 		}
+		var losers []Booking
 		err := db.Transaction(func(tx *gorm.DB) error {
 			if err := tx.Exec("SELECT pg_advisory_xact_lock(?::int, ?::int)", bookingLockKey, res.ID).Error; err != nil {
 				return err
 			}
 			if res.MaxFutureBookings > 0 && !onBehalf {
 				var upcoming int64
-				tx.Model(&Booking{}).Where("resource_id = ? AND user_id = ? AND status IN ? AND end_time > ?",
-					res.ID, me.ID, []string{BookingPending, BookingApproved}, now).Count(&upcoming)
+				tx.Model(&Booking{}).Where("resource_id = ? AND user_id = ? AND end_time > ?", res.ID, me.ID, now).
+					Where(liveBookingSQL, now).Count(&upcoming)
 				if upcoming >= int64(res.MaxFutureBookings) {
 					return fmt.Errorf("%w: you already have %d upcoming bookings on %s, the most allowed", errBookingClash, upcoming, res.Name)
 				}
@@ -407,7 +517,17 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
-			return tx.Create(&booking).Error
+			if err := tx.Create(&booking).Error; err != nil {
+				return err
+			}
+			// An approved booking (auto-approved, or made by a manager) takes
+			// the slot from overlapping requests, as an approval would.
+			if booking.Status == BookingApproved {
+				var err error
+				losers, err = declineOverlapping(tx, booking, me.Name, now)
+				return err
+			}
+			return nil
 		})
 		if err != nil {
 			if errors.Is(err, errBookingClash) {
@@ -418,6 +538,7 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 			c.JSON(500, gin.H{"error": "Failed to book"})
 			return
 		}
+		notifyDeclined(db, res, losers)
 		msg := res.Name + " booked!"
 		if status == BookingPending {
 			msg = "Requested - it's yours once an approver accepts it."
@@ -440,14 +561,20 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 				c.JSON(403, gin.H{"error": "Only the person who booked can cancel this"})
 				return
 			}
-			// Otherwise cancelling a missed booking would erase the no-show.
-			if b.NoShow || !b.StartTime.After(time.Now()) {
+			// Otherwise cancelling a missed booking would erase the no-show. A
+			// request that lapsed unapproved can always be removed.
+			if b.NoShow || (b.Status == BookingApproved && !b.StartTime.After(time.Now())) {
 				c.JSON(409, gin.H{"error": "A booking that has started can't be cancelled - ask a booking manager"})
 				return
 			}
 		}
 		if err := db.Delete(&b).Error; err != nil {
 			c.JSON(500, gin.H{"error": "Failed to cancel booking"})
+			return
+		}
+		announceSlotFree(db, b)
+		if lapsed(b, time.Now()) {
+			c.JSON(200, gin.H{"message": "Removed"})
 			return
 		}
 		c.JSON(200, gin.H{"message": "Booking cancelled"})
@@ -474,11 +601,13 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 		}
 		// Only people who'd know: lab admins, booking managers, or someone with
 		// their own booking on it that day. Stops a stranger from pausing
-		// someone with two false reports.
+		// someone with two false reports. That booking must have been made
+		// before the reported one started, so nobody can book a throwaway
+		// slot just to qualify as a reporter.
 		if !me.can(PermManageBookings) && !me.can(PermApproveMechBookings) {
 			var mine int64
-			db.Model(&Booking{}).Where("resource_id = ? AND user_id = ? AND status = ? AND start_time < ? AND end_time > ?",
-				b.ResourceID, me.ID, BookingApproved, b.EndTime.Add(12*time.Hour), b.StartTime.Add(-12*time.Hour)).Count(&mine)
+			db.Model(&Booking{}).Where("resource_id = ? AND user_id = ? AND status = ? AND start_time < ? AND end_time > ? AND created_at < ?",
+				b.ResourceID, me.ID, BookingApproved, b.EndTime.Add(12*time.Hour), b.StartTime.Add(-12*time.Hour), b.StartTime).Count(&mine)
 			if mine == 0 {
 				c.JSON(403, gin.H{"error": "Only someone with their own booking on it that day, or a lab admin, can report a no-show"})
 				return
@@ -522,6 +651,10 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 			c.JSON(403, gin.H{"error": "Someone else has to approve your own request"})
 			return
 		}
+		if reason := approveBlock(db, b, time.Now()); reason != "" {
+			c.JSON(409, gin.H{"error": reason})
+			return
+		}
 		var losers []Booking
 		err := db.Transaction(func(tx *gorm.DB) error {
 			if err := tx.Exec("SELECT pg_advisory_xact_lock(?::int, ?::int)", bookingLockKey, b.ResourceID).Error; err != nil {
@@ -547,14 +680,9 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 				return fmt.Errorf("%w: that request was already handled", errBookingClash)
 			}
 			// Requests for the same slot lose to this one.
-			tx.Where("resource_id = ? AND status = ? AND id <> ? AND start_time < ? AND end_time > ?",
-				b.ResourceID, BookingPending, b.ID, b.EndTime, b.StartTime).Find(&losers)
-			for _, l := range losers {
-				if err := tx.Model(&l).Updates(map[string]interface{}{"status": BookingRejected, "reviewed_by": me.Name, "reviewed_at": now}).Error; err != nil {
-					return err
-				}
-			}
-			return nil
+			var err2 error
+			losers, err2 = declineOverlapping(tx, b, me.Name, now)
+			return err2
 		})
 		if err != nil {
 			if errors.Is(err, errBookingClash) {
@@ -570,11 +698,7 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 		if b.UserID != nil {
 			notify(db, []uint{*b.UserID}, fmt.Sprintf("Your booking of %s on %s was approved", res.Name, when), labPage(res))
 		}
-		for _, l := range losers {
-			if l.UserID != nil {
-				notify(db, []uint{*l.UserID}, fmt.Sprintf("Your request for %s on %s was declined: the slot went to another booking", res.Name, l.StartTime.Local().Format("Mon 2 Jan 15:04")), labPage(res))
-			}
-		}
+		notifyDeclined(db, res, losers)
 		c.JSON(200, gin.H{"message": "Approved", "rejected_overlapping": len(losers)})
 	})
 
@@ -612,8 +736,19 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 		c.JSON(200, notes)
 	})
 
+	// Marks read only the notifications the client says it showed, so ones
+	// that arrived since (or beyond the 30 listed) stay unread.
 	user.POST("/notifications/read", func(c *gin.Context) {
-		db.Model(&Notification{}).Where("user_id = ? AND read_at IS NULL", currentUser(c).ID).Update("read_at", time.Now())
+		var req struct {
+			IDs []uint `json:"ids"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil || len(req.IDs) > 100 {
+			c.JSON(400, gin.H{"error": "Send the ids of the notifications that were shown"})
+			return
+		}
+		if len(req.IDs) > 0 {
+			db.Model(&Notification{}).Where("user_id = ? AND read_at IS NULL AND id IN ?", currentUser(c).ID, req.IDs).Update("read_at", time.Now())
+		}
 		c.JSON(200, gin.H{"message": "ok"})
 	})
 

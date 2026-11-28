@@ -19,7 +19,8 @@ adding new styles.
   wraps and the home tiles stack into one column. Pages never add their own
   navigation, logo, back links or account links.
 - New areas of the site get a tile on the home page (`routes/+page.svelte`,
-  `.option-btn` with an emoji and a `--tile-accent` Rosé Pine colour).
+  a Tabler icon from `@tabler/icons-svelte-runes` in a tinted `.avatar`, never
+  an emoji).
 - A page is `<div class="page">` with a `<header class="page-head">` holding an
   `<h1>` and at most one muted line under it, then content.
 - Content is a `.grid` of `.card`s. A card starts with a small `.label`, then a

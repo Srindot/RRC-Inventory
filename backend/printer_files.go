@@ -240,6 +240,7 @@ func (p *printer) ftpDialFunc() func(network, address string) (net.Conn, error) 
 		idle = ftpIdleTimeout
 	}
 	plaintext := p.ftpPlaintext
+	serial := p.cfg.Serial
 
 	return func(network, address string) (net.Conn, error) {
 		dialer := &net.Dialer{Timeout: ftpDialTimeout}
@@ -249,9 +250,7 @@ func (p *printer) ftpDialFunc() func(network, address string) (net.Conn, error) 
 		}
 		conn := net.Conn(&idleConn{Conn: raw, idle: idle})
 		if !plaintext {
-			conn = tls.Client(conn, &tls.Config{
-				InsecureSkipVerify: true, // #nosec G402 - self-signed printer cert
-			})
+			conn = tls.Client(conn, printerTLSConfig(serial))
 		}
 		return conn, nil
 	}
@@ -320,9 +319,7 @@ func (p *printer) connectFTP() (*ftpSession, error) {
 	// the encrypting; this option is still needed so the library asks for an
 	// encrypted data channel (PBSZ/PROT).
 	if !p.ftpPlaintext {
-		options = append(options, ftp.DialWithTLS(&tls.Config{
-			InsecureSkipVerify: true, // #nosec G402 - self-signed printer cert
-		}))
+		options = append(options, ftp.DialWithTLS(printerTLSConfig(p.cfg.Serial)))
 	}
 
 	conn, err := ftp.Dial(p.ftpAddress(), options...)
@@ -445,6 +442,12 @@ func (p *printer) ReplaceFile(name string, contents io.Reader, expected int64) e
 }
 
 func (p *printer) sendFile(name string, contents io.Reader, expected int64, overwrite bool) error {
+	// One upload per printer at a time: the name check and the transfer
+	// must not interleave with another upload of the same name, or the second
+	// would overwrite the first after both saw the name free.
+	p.uploadMu.Lock()
+	defer p.uploadMu.Unlock()
+
 	// Whatever happens, the listing may have changed
 	defer p.invalidateFiles()
 
@@ -818,6 +821,35 @@ func (m *PrinterManager) SendFile(id, name string, contents io.Reader, expected 
 
 	if err := p.sendFile(safe, contents, expected, overwrite); err != nil {
 		return "", err
+	}
+	return safe, nil
+}
+
+// CheckUpload validates a file name before any of the file has been read, so a
+// bad name or a name already on the printer is refused straight away rather
+// than after a 200 MB upload. It returns the name the file will be stored as.
+// The real checks happen again during the upload; this only saves the wait.
+func (m *PrinterManager) CheckUpload(id, name string) (string, error) {
+	p, ok := m.byID[id]
+	if !ok {
+		return "", fmt.Errorf("unknown printer")
+	}
+	safe, err := sanitizeUploadName(name)
+	if err != nil {
+		return "", err
+	}
+	if p.isPrinting(safe) {
+		return "", fmt.Errorf(
+			"%s is printing right now - rename your file or wait for it to finish", safe)
+	}
+	files, err := p.listFilesCached()
+	if err != nil {
+		return "", err
+	}
+	for _, f := range files {
+		if strings.EqualFold(f.Name, safe) {
+			return "", fmt.Errorf("%w (%s) - rename yours or delete the old one first", ErrFileExists, f.Name)
+		}
 	}
 	return safe, nil
 }

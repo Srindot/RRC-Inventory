@@ -16,7 +16,7 @@ learn its REAL serial number from the topic name.
 Usage:
     pip install "paho-mqtt>=2.0.0"
     cd /tmp && python3 ~/projects/RRC-Inventory/tools/printer_mqtt_debug.py \
-        --ip 192.168.2.101 --code 89a8541a [--serial 01P00A123456789]
+        --ip 192.168.1.50 --code 12345678 [--serial 01P00A123456789]
 """
 
 import argparse

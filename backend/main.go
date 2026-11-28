@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/csv"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -164,6 +163,7 @@ type PublicLoan struct {
 	UserID             *uint      `json:"user_id"`
 	Overdue            bool       `json:"overdue,omitempty"`
 	DaysOverdue        int        `json:"days_overdue,omitempty"`
+	Extensions         int        `json:"extensions,omitempty"` // "still using it" answers so far
 	CreatedAt          time.Time  `json:"CreatedAt"`
 	BorrowerName       string     `json:"borrower_name"`
 	ItemName           string     `json:"item_name"`
@@ -191,6 +191,7 @@ func toPublicLoans(loans []Loan) []PublicLoan {
 			PhotoFilename:      l.PhotoFilename,
 			Status:             l.Status,
 			ReturnedAt:         l.ReturnedAt,
+			Extensions:         l.Extensions,
 		})
 	}
 	return out
@@ -254,21 +255,62 @@ func (l *loginLimiter) blocked(ip string, now time.Time) bool {
 func (l *loginLimiter) fail(ip string, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	// Opportunistically drop windows that have expired.
-	if now.Sub(l.lastSweep) > loginWindow {
-		for k, a := range l.attempts {
-			if now.Sub(a.first) > loginWindow {
-				delete(l.attempts, k)
-			}
-		}
-		l.lastSweep = now
-	}
+	l.sweep(now)
 	a, ok := l.attempts[ip]
 	if !ok || now.Sub(a.first) > loginWindow {
 		l.attempts[ip] = &loginAttempts{failures: 1, first: now}
 		return
 	}
 	a.failures++
+}
+
+// reserve counts an attempt from ip before it is checked, and reports
+// whether the attempt may go ahead. Checking and counting under one lock
+// means parallel requests cannot all slip in under the limit while their
+// password checks run; a successful login clears the count with succeed.
+func (l *loginLimiter) reserve(ip string, now time.Time) bool {
+	if l.blocked(ip, now) {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.sweep(now)
+	a, ok := l.attempts[ip]
+	if !ok || now.Sub(a.first) > loginWindow {
+		l.attempts[ip] = &loginAttempts{failures: 1, first: now}
+		return true
+	}
+	if a.failures >= loginMaxFailures {
+		return false // another request took the last slot after blocked() ran
+	}
+	a.failures++
+	return true
+}
+
+// sweep drops windows that have expired, at most once per window. The
+// caller holds l.mu.
+func (l *loginLimiter) sweep(now time.Time) {
+	if now.Sub(l.lastSweep) <= loginWindow {
+		return
+	}
+	for k, a := range l.attempts {
+		if now.Sub(a.first) > loginWindow {
+			delete(l.attempts, k)
+		}
+	}
+	l.lastSweep = now
+}
+
+// refund gives back one attempt reserved for key, for an attempt that turned
+// out not to be a guess (the password was right). Unlike succeed it does not
+// wipe the count, so logging in to your own account between wrong guesses at
+// someone else's buys back only that one attempt.
+func (l *loginLimiter) refund(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if a, ok := l.attempts[key]; ok && a.failures > 0 {
+		a.failures--
+	}
 }
 
 // succeed clears the failure count for ip.
@@ -301,7 +343,17 @@ func legacySHA256(plain string) string {
 // verifyPassword checks a plaintext password against a stored hash.
 // The second return value is true when the stored hash is a legacy SHA-256
 // hash and should be re-hashed with bcrypt.
+// wrappedLegacyPrefix marks an old unsalted SHA-256 hash that has been put
+// through bcrypt at rest, so the unsalted value is no longer stored. It is
+// replaced with a plain bcrypt hash on the next login.
+const wrappedLegacyPrefix = "sha256+bcrypt:"
+
 func verifyPassword(stored, plain string) (ok bool, needsUpgrade bool) {
+	if strings.HasPrefix(stored, wrappedLegacyPrefix) {
+		inner := []byte(strings.TrimPrefix(stored, wrappedLegacyPrefix))
+		match := bcrypt.CompareHashAndPassword(inner, []byte(legacySHA256(plain))) == nil
+		return match, match
+	}
 	if strings.HasPrefix(stored, "$2") {
 		return bcrypt.CompareHashAndPassword([]byte(stored), []byte(plain)) == nil, false
 	}
@@ -317,6 +369,9 @@ func bearerToken(c *gin.Context) string {
 	}
 	return ""
 }
+
+// errStaleLoan means a loan changed between reading it and acting on it.
+var errStaleLoan = errors.New("loan changed")
 
 // --- DATABASE MODELS ---
 
@@ -336,6 +391,9 @@ type Item struct {
 	CustodianID     *uint      `json:"custodian_id"`
 	LastVerifiedAt  *time.Time `json:"last_verified_at"`
 	VerifyAskedAt   *time.Time `json:"-"`
+	// When the custodian last answered "can't find it", so a repeat answer
+	// in the same monthly check does not notify everyone again.
+	MissingReportedAt *time.Time `json:"missing_reported_at"`
 }
 
 // Admin is the pre-accounts admin table, read only by setupAccounts to carry
@@ -355,6 +413,8 @@ type Loan struct {
 	AcceptedAt           *time.Time `json:"accepted_at"`          // took responsibility for a tracked item
 	DueReminderSent      bool       `json:"-"`
 	OverdueReminderSent  bool       `json:"-"`
+	OverdueReminderAt    *time.Time `json:"-"`                                    // last overdue reminder; repeated weekly while overdue
+	Extensions           int        `json:"extensions" gorm:"not null;default:0"` // times the borrower answered "still using it"
 	BorrowerName         string     `json:"borrower_name"`
 	BorrowerPhone        string     `json:"borrower_phone"`
 	ItemName             string     `json:"item_name"`
@@ -363,7 +423,7 @@ type Loan struct {
 	ExpectedReturnDate   string     `json:"expected_return_date"`
 	Purpose              string     `json:"purpose"`
 	PhotoFilename        string     `json:"photo_filename"`
-	Status               string     `json:"status" gorm:"default:'active'"`            // active, returned, not_found
+	Status               string     `json:"status" gorm:"default:'active'"`            // pending, active, returned, not_found, denied, withdrawn
 	ApprovalStatus       string     `json:"approval_status" gorm:"default:'approved'"` // kept for historical records; borrowing no longer needs approval
 	ApprovedBy           string     `json:"approved_by"`                               // admin who last acted on the loan (marked missing/found)
 	ApprovedAt           *time.Time `json:"approved_at"`
@@ -392,6 +452,9 @@ type Booking struct {
 	ReviewedAt       *time.Time `json:"reviewed_at"`
 	NoShow           bool       `json:"no_show"`
 	NoShowReportedBy string     `json:"no_show_reported_by"`
+	// The approved booking this request was declined in favour of, so its
+	// owner can be told if that booking is cancelled and the slot frees up.
+	DeclinedFor *uint `json:"-" gorm:"index"`
 }
 
 // parseReturnDate reads the expected return date. It is stored as a plain
@@ -455,10 +518,23 @@ func main() {
 		log.Fatalf("failed to connect to database: %v", err)
 	}
 
+	// Maintenance commands run against the database and exit without
+	// starting the server, e.g. `main reset-admin <login>`.
+	if len(os.Args) > 1 {
+		os.Exit(runCommand(db, os.Args[1:]))
+	}
+
 	log.Println("Running database migrations...")
+	// A build of this code that added loans.extensions without a default
+	// left it NULL on old rows; fill those before the column becomes NOT NULL.
+	if db.Migrator().HasColumn(&Loan{}, "extensions") {
+		if err := db.Exec("UPDATE loans SET extensions = 0 WHERE extensions IS NULL").Error; err != nil {
+			log.Fatalf("Failed to fill loan extensions: %v", err)
+		}
+	}
 	if err := db.AutoMigrate(&Item{}, &Loan{}, &Admin{}, &Booking{}, &PrinterCredential{}, &PrintJob{}, &PrintUpload{},
 		&User{}, &Group{}, &GroupPermission{}, &UserPermission{}, &Session{},
-		&Resource{}, &Notification{}, &Thread{}, &ThreadMember{}, &ThreadResource{}); err != nil {
+		&Resource{}, &Notification{}, &Thread{}, &ThreadMember{}, &ThreadResource{}, &PermRollout{}); err != nil {
 		log.Fatalf("database migration failed: %v", err)
 	}
 
@@ -516,28 +592,48 @@ func main() {
 	}
 }
 
+// quietRequest keeps routine polling out of the access log: every open
+// printer page asks for status every 5 s and a camera frame per printer every
+// 2 s, which rotated the whole log away within hours and took the record of
+// everything else with it. Errors are still logged.
+func quietRequest(c *gin.Context) bool {
+	if c.Request.Method != http.MethodGet || c.Writer.Status() >= 400 {
+		return false
+	}
+	path := c.Request.URL.Path
+	return path == "/api/printers" || (strings.HasPrefix(path, "/api/printers/") && strings.HasSuffix(path, "/snapshot"))
+}
+
 // newRouter builds every API route. Kept out of main so a test can build it
 // without a database: gin panics on conflicting paths at registration.
 func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, loginLimits *loginLimiter) *gin.Engine {
 	requireLogin := authMiddleware(db, sessions)
 
-	router := gin.Default()
+	// Release mode unless GIN_MODE says otherwise: debug mode prints every
+	// route at start and warns on every request.
+	if os.Getenv(gin.EnvGinMode) == "" {
+		gin.SetMode(gin.ReleaseMode)
+	}
+	router := gin.New()
+	router.Use(gin.LoggerWithConfig(gin.LoggerConfig{Skip: quietRequest}), gin.Recovery())
 
-	// CORS. Set ALLOWED_ORIGINS (comma separated) to restrict which sites may
-	// call the API from a browser; defaults to allowing any origin so that the
-	// "login via IP" fallback keeps working on the lab network.
+	// CORS. The site calls the API from its own origin, which needs no CORS
+	// header at all. ALLOWED_ORIGINS (comma separated) lists any other
+	// origins allowed to call it from a browser; left empty, none are, so a
+	// page on another site cannot drive the API with a visitor's browser.
 	allowedOrigins := map[string]bool{}
 	for _, o := range strings.Split(os.Getenv("ALLOWED_ORIGINS"), ",") {
 		if o = strings.TrimSpace(o); o != "" {
 			allowedOrigins[o] = true
 		}
 	}
+	if len(allowedOrigins) == 0 {
+		log.Println("ALLOWED_ORIGINS is not set: only the site itself (same origin) can call the API from a browser")
+	}
 
 	router.Use(func(c *gin.Context) {
 		origin := c.GetHeader("Origin")
-		if len(allowedOrigins) == 0 {
-			c.Header("Access-Control-Allow-Origin", "*")
-		} else if allowedOrigins[origin] {
+		if allowedOrigins[origin] {
 			c.Header("Access-Control-Allow-Origin", origin)
 			c.Header("Vary", "Origin")
 		}
@@ -589,18 +685,35 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 		// --- 3D PRINTERS (read-only status and camera) ---
 
 		// Live status of every configured printer
+		// Who sent the job and who last pressed a button are names, so only
+		// signed-in viewers see them; the rest of the status stays public.
 		api.GET("/printers", func(c *gin.Context) {
-			c.JSON(200, printers.Statuses())
+			statuses := printers.Statuses()
+			if _, ok := requestUser(db, sessions, c); !ok {
+				for i := range statuses {
+					statuses[i].SentBy = nil
+					statuses[i].LastActionBy = nil
+				}
+			}
+			c.JSON(200, statuses)
 		})
 
-		// Latest camera frame as a single JPEG
+		// Latest camera frame as a single JPEG. Open to everyone on the lab
+		// network (the lab's choice), like the status and file list. The ETag is the frame's version, so a browser asking
+		// again before a new frame has arrived gets a 304 instead of 90 KB.
 		api.GET("/printers/:id/snapshot", func(c *gin.Context) {
-			frame, ok := printers.Frame(c.Param("id"))
+			frame, version, ok := printers.Frame(c.Param("id"))
 			if !ok {
 				c.JSON(404, gin.H{"error": "No camera image available"})
 				return
 			}
-			c.Header("Cache-Control", "no-store")
+			etag := fmt.Sprintf(`"%s-%d"`, c.Param("id"), version)
+			c.Header("Cache-Control", "no-cache, private")
+			c.Header("ETag", etag)
+			if c.GetHeader("If-None-Match") == etag {
+				c.Status(http.StatusNotModified)
+				return
+			}
 			c.Data(200, "image/jpeg", frame)
 		})
 
@@ -639,6 +752,25 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 			}
 			defer printers.EndSend(c.Param("id"))
 
+			// The page sends the name ahead of the file, so a bad or taken
+			// name is refused before 200 MB has been read. Replacing skips
+			// the taken-name check (it is checked below).
+			target := ""
+			if name := c.Query("name"); name != "" {
+				safe, err := printers.CheckUpload(c.Param("id"), name)
+				replacing := errors.Is(err, ErrFileExists) && c.Query("overwrite") == "true"
+				switch {
+				case err == nil:
+					target = safe
+				case errors.Is(err, ErrFileExists) && !replacing:
+					c.JSON(409, gin.H{"error": err.Error(), "exists": true})
+					return
+				case !replacing:
+					c.JSON(400, gin.H{"error": err.Error()})
+					return
+				}
+			}
+
 			file, err := c.FormFile("file")
 			if err != nil {
 				if bodyTooLarge(err) {
@@ -664,16 +796,20 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 			}
 			defer opened.Close()
 
+			if target == "" {
+				target = file.Filename
+			}
+
 			// Replacing a file of the same name needs an account: your own
 			// file (sent from the website), or any file for printer admins.
 			overwrite := false
-			if c.PostForm("overwrite") == "true" {
+			if c.PostForm("overwrite") == "true" || c.Query("overwrite") == "true" {
 				if !loggedIn {
 					c.JSON(403, gin.H{"error": "Log in to replace a file that is already on the printer"})
 					return
 				}
 				if !admin {
-					safe, err := sanitizeUploadName(file.Filename)
+					safe, err := sanitizeUploadName(target)
 					if err != nil {
 						c.JSON(400, gin.H{"error": err.Error()})
 						return
@@ -689,7 +825,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				overwrite = true
 			}
 
-			name, err := printers.SendFile(c.Param("id"), file.Filename, opened, file.Size, overwrite)
+			name, err := printers.SendFile(c.Param("id"), target, opened, file.Size, overwrite)
 			if err != nil {
 				if errors.Is(err, ErrFileExists) {
 					// The page offers to replace it (or to rename)
@@ -700,10 +836,14 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				return
 			}
 
-			log.Printf("printer %s: received upload %s", c.Param("id"), name)
 			// So the sender hears how the print goes (see print_notify.go)
 			if loggedIn {
 				recordPrintUpload(db, c.Param("id"), name, me.ID)
+				printers.Audit(c.Param("id"), me.ID, me.Name, "upload",
+					fmt.Sprintf("%s (%d KB)", name, file.Size/1024))
+			} else {
+				printers.Audit(c.Param("id"), 0, "no account ("+c.ClientIP()+")", "upload",
+					fmt.Sprintf("%s (%d KB)", name, file.Size/1024))
 			}
 
 			message := fmt.Sprintf("%s sent. Start it from the printer's screen.", name)
@@ -728,7 +868,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 		})
 
 		// What is already on the printer, so people can confirm their file
-		// arrived and find it on the screen
+		// arrived and find it on the screen. Open to everyone, like sending.
 		api.GET("/printers/:id/files", func(c *gin.Context) {
 			files, err := printers.ListFiles(c.Param("id"))
 			if err != nil {
@@ -774,9 +914,11 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				} else {
 					// For "all" status, exclude returned items older than 2 weeks
 					twoWeeksAgo := time.Now().AddDate(0, 0, -14)
+					// Declined and withdrawn requests never left the lab; they
+					// show, labelled, for the same two weeks as returns.
 					query = query.Where(`
-						(status != 'returned') OR 
-						(status = 'returned' AND updated_at > ?)
+						(status NOT IN ('returned', 'denied', 'withdrawn')) OR
+						(status IN ('returned', 'denied', 'withdrawn') AND updated_at > ?)
 					`, twoWeeksAgo)
 				}
 
@@ -821,22 +963,33 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 					return
 				}
 
-				var loan Loan
-				if err := db.First(&loan, "id = ?", loanID).Error; err != nil {
+				// Locked, so a return or hand-over committing meanwhile is
+				// not overwritten with this stale copy of the loan.
+				var badDate error
+				err := db.Transaction(func(tx *gorm.DB) error {
+					var loan Loan
+					if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&loan, "id = ?", loanID).Error; err != nil {
+						return err
+					}
+					newDate, err := extendReturnDate(loan.ExpectedReturnDate, req.ExtendDays, req.ExtendHours)
+					if err != nil {
+						badDate = err
+						return err
+					}
+					// A new date gets its own reminders.
+					return tx.Model(&loan).Updates(map[string]interface{}{
+						"expected_return_date": newDate, "due_reminder_sent": false, "overdue_reminder_sent": false,
+					}).Error
+				})
+				if badDate != nil {
+					c.JSON(400, gin.H{"error": badDate.Error()})
+					return
+				}
+				if errors.Is(err, gorm.ErrRecordNotFound) {
 					c.JSON(404, gin.H{"error": "Loan not found"})
 					return
 				}
-
-				newDate, err := extendReturnDate(loan.ExpectedReturnDate, req.ExtendDays, req.ExtendHours)
 				if err != nil {
-					c.JSON(400, gin.H{"error": err.Error()})
-					return
-				}
-
-				loan.ExpectedReturnDate = newDate
-				// A new date gets its own reminders.
-				loan.DueReminderSent, loan.OverdueReminderSent = false, false
-				if err := db.Save(&loan).Error; err != nil {
 					c.JSON(500, gin.H{"error": "Failed to extend loan"})
 					return
 				}
@@ -864,13 +1017,18 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				}
 
 				now := time.Now()
-				loan.Status = "not_found"
-				loan.ReturnApprovalStatus = "not_found"
-				loan.ApprovedBy = currentUser(c).Name
-				loan.ApprovedAt = &now
-
-				if err := db.Save(&loan).Error; err != nil {
+				// Only if it is still active: a return committed since the
+				// read above wins.
+				res := db.Model(&Loan{}).Where("id = ? AND status = ?", loan.ID, "active").Updates(map[string]interface{}{
+					"status": "not_found", "return_approval_status": "not_found",
+					"approved_by": currentUser(c).Name, "approved_at": now,
+				})
+				if res.Error != nil {
 					c.JSON(500, gin.H{"error": "Failed to mark item as missing"})
+					return
+				}
+				if res.RowsAffected == 0 {
+					c.JSON(409, gin.H{"error": "That loan just changed - reload and try again"})
 					return
 				}
 
@@ -893,20 +1051,36 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 					return
 				}
 
-				// Restore the item to borrowed status
-				now := time.Now()
-				loan.Status = "active"
-				loan.ReturnRequested = false
-				loan.ReturnApprovalStatus = "not_requested"
-				loan.ApprovedBy = currentUser(c).Name
-				loan.ApprovedAt = &now
-
-				if err := db.Save(&loan).Error; err != nil {
+				// Found means it is back in the lab: the loan closes as
+				// returned. Reviving it as an active loan would leave the
+				// borrower with an overdue loan for an item they no longer
+				// have, and pause their borrowing.
+				me := currentUser(c)
+				err := db.Transaction(func(tx *gorm.DB) error {
+					if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&loan, loan.ID).Error; err != nil {
+						return err
+					}
+					if loan.Status != "not_found" {
+						return errStaleLoan
+					}
+					loan.Purpose = strings.TrimSpace(loan.Purpose + " · found by " + me.Name)
+					return markReturned(tx, &loan)
+				})
+				if errors.Is(err, errStaleLoan) {
+					c.JSON(409, gin.H{"error": "That loan just changed - reload and try again"})
+					return
+				}
+				if err != nil {
 					c.JSON(500, gin.H{"error": "Failed to mark item as found"})
 					return
 				}
+				now := time.Now()
+				db.Model(&loan).Updates(map[string]interface{}{"return_approval_status": "found", "approved_by": me.Name, "approved_at": now})
+				if loan.UserID != nil {
+					notify(db, []uint{*loan.UserID}, fmt.Sprintf("%s found the %s that was missing - the loan is closed", me.Name, loan.ItemName), "/account")
+				}
 
-				c.JSON(200, gin.H{"message": "Item successfully marked as found and restored to borrowed status"})
+				c.JSON(200, gin.H{"message": "Marked as found - it's back in the lab and the loan is closed"})
 			})
 
 			// Get missing items
@@ -922,20 +1096,21 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 			// Stop the current print job. Admins only - a stray click here
 			// destroys someone's work, so it is deliberately not public.
 			admin.POST("/printers/:id/stop", managePrinters, func(c *gin.Context) {
-				adminName := currentUser(c).Name
-				if err := printers.Stop(c.Param("id"), adminName); err != nil {
+				me := currentUser(c)
+				if err := printers.Stop(c.Param("id"), me.Name); err != nil {
 					c.JSON(400, gin.H{"error": err.Error()})
 					return
 				}
+				printers.Audit(c.Param("id"), me.ID, me.Name, "stop", "")
 				c.JSON(200, gin.H{"message": "Stop command sent to the printer"})
 			})
 
 			// Start a print from a file already on the printer.
 			//
 			// This is the one command that makes a machine move on its own, so
-			// it is admin-only and the printer must be idle. Whoever presses it
-			// is responsible for the plate being clear - the camera on this page
-			// is there to be looked at first.
+			// it needs Control printers, the printer must not be busy, and the
+			// request must say the plate is clear (plate_clear) - the start
+			// dialog shows the camera for that.
 			admin.POST("/printers/:id/print", managePrinters, func(c *gin.Context) {
 				var req StartRequest
 				if err := c.ShouldBindJSON(&req); err != nil {
@@ -943,11 +1118,13 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 					return
 				}
 
-				adminName := currentUser(c).Name
-				if err := printers.StartPrint(c.Param("id"), req, adminName); err != nil {
+				me := currentUser(c)
+				if err := printers.StartPrint(c.Param("id"), req, me.Name); err != nil {
 					c.JSON(400, gin.H{"error": err.Error()})
 					return
 				}
+				printers.Audit(c.Param("id"), me.ID, me.Name, "start",
+					fmt.Sprintf("%s, plate %d, %s, plate confirmed clear", req.FileName, req.Plate, req.BedType))
 				c.JSON(200, gin.H{"message": "Print started"})
 			})
 
@@ -958,13 +1135,20 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 					c.JSON(400, gin.H{"error": err.Error()})
 					return
 				}
+				me := currentUser(c)
+				printers.Audit(c.Param("id"), me.ID, me.Name, "delete-file", c.Param("name"))
 				c.JSON(200, gin.H{"message": "File deleted from the printer"})
 			})
 
 			// Clear the whole card, for when a term's worth of plates has
 			// filled it up. Refuses while a job is running.
 			admin.DELETE("/printers/:id/files", managePrinters, func(c *gin.Context) {
-				deleted, err := printers.DeleteAllFiles(c.Param("id"), currentUser(c).Name)
+				me := currentUser(c)
+				deleted, err := printers.DeleteAllFiles(c.Param("id"), me.Name)
+				if deleted > 0 {
+					printers.Audit(c.Param("id"), me.ID, me.Name, "clear-files",
+						fmt.Sprintf("%d file(s) deleted", deleted))
+				}
 				if err != nil {
 					c.JSON(400, gin.H{"error": err.Error(), "deleted": deleted})
 					return
@@ -977,19 +1161,23 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 
 			// Pause the current job - reversible, unlike stop
 			admin.POST("/printers/:id/pause", managePrinters, func(c *gin.Context) {
-				if err := printers.Pause(c.Param("id"), currentUser(c).Name); err != nil {
+				me := currentUser(c)
+				if err := printers.Pause(c.Param("id"), me.Name); err != nil {
 					c.JSON(400, gin.H{"error": err.Error()})
 					return
 				}
+				printers.Audit(c.Param("id"), me.ID, me.Name, "pause", "")
 				c.JSON(200, gin.H{"message": "Pause command sent to the printer"})
 			})
 
 			// Resume a paused job
 			admin.POST("/printers/:id/resume", managePrinters, func(c *gin.Context) {
-				if err := printers.Resume(c.Param("id"), currentUser(c).Name); err != nil {
+				me := currentUser(c)
+				if err := printers.Resume(c.Param("id"), me.Name); err != nil {
 					c.JSON(400, gin.H{"error": err.Error()})
 					return
 				}
+				printers.Audit(c.Param("id"), me.ID, me.Name, "resume", "")
 				c.JSON(200, gin.H{"message": "Resume command sent to the printer"})
 			})
 
@@ -1015,6 +1203,8 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				if *req.On {
 					state = "on"
 				}
+				me := currentUser(c)
+				printers.Audit(c.Param("id"), me.ID, me.Name, "light", "turned "+state)
 				c.JSON(200, gin.H{"message": "Chamber light turned " + state})
 			})
 
@@ -1032,6 +1222,20 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				c.JSON(200, jobs)
 			})
 
+			// Who did what to the printers from the site, newest first
+			admin.GET("/printer-actions", managePrinters, func(c *gin.Context) {
+				limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
+				if limit < 1 || limit > 500 {
+					limit = 50
+				}
+				var actions []PrinterAction
+				if err := db.Order("created_at DESC").Limit(limit).Find(&actions).Error; err != nil {
+					c.JSON(500, gin.H{"error": "Failed to retrieve printer actions"})
+					return
+				}
+				c.JSON(200, actions)
+			})
+
 			// Print log as CSV
 			admin.GET("/export-print-jobs-csv", managePrinters, func(c *gin.Context) {
 				var jobs []PrintJob
@@ -1043,9 +1247,9 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				c.Header("Content-Type", "text/csv")
 				c.Header("Content-Disposition", "attachment; filename=print_jobs.csv")
 
-				writer := csv.NewWriter(c.Writer)
+				writer := newSafeCSVWriter(c.Writer)
 				defer writer.Flush()
-				writer.Write([]string{"ID", "Printer", "File", "Started", "Ended",
+				writer.Write([]string{"ID", "Printer", "File", "Sent By", "Started", "Ended",
 					"Minutes", "Result", "Stopped By", "Last Percent"})
 
 				for _, job := range jobs {
@@ -1059,6 +1263,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 						strconv.Itoa(int(job.ID)),
 						job.PrinterName,
 						job.FileName,
+						job.SentBy,
 						job.StartedAt.Local().Format("2006-01-02 15:04:05"),
 						ended,
 						minutes,
@@ -1087,6 +1292,9 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 					c.JSON(400, gin.H{"error": err.Error()})
 					return
 				}
+				me := currentUser(c)
+				// Never the code itself
+				printers.Audit(c.Param("id"), me.ID, me.Name, "access-code", "access code changed")
 
 				c.JSON(200, gin.H{
 					"message": "Access code updated. Reconnecting to the printer...",
@@ -1098,7 +1306,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 			admin.GET("/bookings", manageBookings, func(c *gin.Context) {
 				from, to := parseRange(c)
 				var bookings []Booking
-				if err := bookingQuery(db, c).Where("status <> ? AND start_time < ? AND end_time > ?", BookingRejected, to, from).
+				if err := bookingQuery(db, c).Where("start_time < ? AND end_time > ?", to, from).Where(liveBookingSQL, time.Now()).
 					Order("start_time ASC").Find(&bookings).Error; err != nil {
 					c.JSON(500, gin.H{"error": "Failed to retrieve bookings"})
 					return
@@ -1118,6 +1326,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 					c.JSON(500, gin.H{"error": "Failed to delete booking"})
 					return
 				}
+				announceSlotFree(db, booking)
 
 				c.JSON(200, gin.H{"message": "Booking deleted"})
 			})
@@ -1156,7 +1365,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				c.Header("Content-Type", "text/csv")
 				c.Header("Content-Disposition", "attachment; filename=robotics_research_centre_loans.csv")
 
-				writer := csv.NewWriter(c.Writer)
+				writer := newSafeCSVWriter(c.Writer)
 				defer writer.Flush()
 
 				// Write CSV header
@@ -1222,7 +1431,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				c.Header("Content-Type", "text/csv")
 				c.Header("Content-Disposition", "attachment; filename=bookings.csv")
 
-				writer := csv.NewWriter(c.Writer)
+				writer := newSafeCSVWriter(c.Writer)
 				defer writer.Flush()
 
 				writer.Write([]string{"ID", "Resource", "Thread", "Status", "No-show", "Booked By", "Phone", "Purpose", "Start Time", "End Time", "Hours", "Created At"})

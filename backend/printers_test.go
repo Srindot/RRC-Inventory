@@ -21,7 +21,7 @@ import (
 
 func TestParsePrinterConfig(t *testing.T) {
 	configs, err := parsePrinterConfig(
-		"3DP-01P-279|192.168.2.101|01P00A411600279|89a8541a," +
+		"3DP-01P-279|192.168.2.101|01P00A411600279|12345678," +
 			" 3DP-01P-739 | 192.168.2.102 | 01P00C580301739 | abcd1234 ")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -157,7 +157,7 @@ func TestStatusGoesStale(t *testing.T) {
 }
 
 func TestCameraAuthPacket(t *testing.T) {
-	packet := cameraAuthPacket("bblp", "89a8541a")
+	packet := cameraAuthPacket("bblp", "12345678")
 
 	if len(packet) != cameraAuthSize {
 		t.Fatalf("auth packet must be %d bytes, got %d", cameraAuthSize, len(packet))
@@ -174,7 +174,7 @@ func TestCameraAuthPacket(t *testing.T) {
 	if packet[20] != 0 {
 		t.Error("username field must be zero padded")
 	}
-	if string(packet[48:56]) != "89a8541a" {
+	if string(packet[48:56]) != "12345678" {
 		t.Errorf("access code field = %q", packet[48:56])
 	}
 }
@@ -297,7 +297,7 @@ func TestStreamCameraAgainstMockPrinter(t *testing.T) {
 	}
 
 	p := &printer{
-		cfg:        PrinterConfig{Name: "mock", Host: host, AccessCode: "89a8541a"},
+		cfg:        PrinterConfig{Name: "mock", Host: host, AccessCode: "12345678"},
 		cameraPort: atoiOrZero(port),
 	}
 
@@ -312,7 +312,7 @@ func TestStreamCameraAgainstMockPrinter(t *testing.T) {
 		if string(auth[16:20]) != "bblp" {
 			t.Errorf("username not sent: %q", auth[16:20])
 		}
-		if string(auth[48:56]) != "89a8541a" {
+		if string(auth[48:56]) != "12345678" {
 			t.Errorf("access code not sent: %q", auth[48:56])
 		}
 	case <-time.After(5 * time.Second):

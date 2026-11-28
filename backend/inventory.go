@@ -26,17 +26,52 @@ import (
 )
 
 const (
-	LoanPending  = "pending" // waiting for approval (items that need it)
-	LoanActive   = "active"
-	LoanReturned = "returned"
-	LoanMissing  = "not_found"
-	LoanDenied   = "denied" // a request an approver declined; never left the lab
+	LoanPending   = "pending" // waiting for approval (items that need it)
+	LoanActive    = "active"
+	LoanReturned  = "returned"
+	LoanMissing   = "not_found"
+	LoanDenied    = "denied"    // a request an approver declined; never left the lab
+	LoanWithdrawn = "withdrawn" // a request its borrower took back; never left the lab
 )
+
+const (
+	HandoverPending   = "pending"
+	HandoverConfirmed = "confirmed"
+	HandoverDeclined  = "declined"
+)
+
+// handoverStaleAfter is how long a hand-over waits on the holder before
+// inventory managers are shown it too.
+const handoverStaleAfter = 3 * 24 * time.Hour
+
+// LoanHandover is someone asking to take over (part of) a loan made with an
+// account. The holder confirms it, so knowing their phone number is not
+// enough to move their gear onto your account.
+type LoanHandover struct {
+	ID        uint       `json:"id"`
+	LoanID    uint       `json:"loan_id" gorm:"index"`
+	ToUserID  uint       `json:"to_user_id" gorm:"index"`
+	ToName    string     `json:"to_name"`
+	Quantity  int        `json:"quantity"`
+	Status    string     `json:"status"`
+	CreatedAt time.Time  `json:"created_at"`
+	DecidedAt *time.Time `json:"decided_at"`
+}
+
+// ItemAlias keeps a merged item's name pointing at the item it was merged
+// into, so typing the old name finds it instead of starting a new duplicate.
+type ItemAlias struct {
+	ID      uint   `json:"id"`
+	NameKey string `json:"name_key" gorm:"uniqueIndex"`
+	ItemID  uint   `json:"item_id" gorm:"index"`
+}
 
 const (
 	overdueBlockDays = 7                   // a loan this many days overdue pauses borrowing and booking
 	verifyEvery      = 30 * 24 * time.Hour // how often a tracked item's custodian is asked about it
 	handoverDays     = 7                   // a handed-over loan is due this long after the hand-over, at least
+	maxSelfExtends   = 3                   // "still using it" answers per loan; after that an inventory manager extends it
+	overdueRepeat    = 7 * 24 * time.Hour  // an overdue loan's reminder is repeated this often
 	itemLockKey      = 7_311_002           // with hashtext(name_key): serialises borrows of one item
 )
 
@@ -195,6 +230,9 @@ type itemView struct {
 // setupInventory fills in the comparison key for items created before it
 // existed.
 func setupInventory(db *gorm.DB) error {
+	if err := db.AutoMigrate(&ItemAlias{}, &LoanHandover{}); err != nil {
+		return err
+	}
 	var items []Item
 	if err := db.Where("name_key = '' OR name_key IS NULL").Find(&items).Error; err != nil {
 		return err
@@ -273,17 +311,77 @@ type loanUserError string
 
 func (e loanUserError) Error() string { return string(e) }
 
-// checkHandover decides whether me may take previous over. The phone has to be
-// the current holder's, as for a return; staff who manage the inventory may
-// move a loan without it.
-func checkHandover(me authUser, phone string, previous Loan) error {
+// checkHandover decides how me may take previous over. Staff who manage the
+// inventory move it straight away. A loan from before accounts moves with its
+// phone number, the same proof a return asks for. A loan made with an account
+// moves only once its holder confirms (direct is false): a phone number is
+// not a secret among lab-mates, so it can't prove a hand-over.
+func checkHandover(me authUser, phone string, previous Loan) (direct bool, err error) {
 	if previous.UserID != nil && *previous.UserID == me.ID {
-		return loanUserError("This is already yours")
+		return false, loanUserError("This is already yours")
 	}
-	if !me.can(PermManageInventory) && !phonesMatch(phone, previous.BorrowerPhone) {
-		return errHandoverPhone
+	if me.can(PermManageInventory) {
+		return true, nil
 	}
-	return nil
+	if previous.UserID == nil {
+		if !phonesMatch(phone, previous.BorrowerPhone) {
+			return false, errHandoverPhone
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// handoverQuantity is how many of previous are being handed over: all of
+// them unless asked otherwise.
+func handoverQuantity(asked int, previous Loan) (int, error) {
+	if asked == 0 {
+		return previous.QuantityBorrowed, nil
+	}
+	if asked < 1 || asked > previous.QuantityBorrowed {
+		return 0, loanUserError(fmt.Sprintf("%s has %d - take between 1 and %d", previous.BorrowerName, previous.QuantityBorrowed, previous.QuantityBorrowed))
+	}
+	return asked, nil
+}
+
+// transferLoan moves qty of previous onto the receiver's account: the
+// previous loan keeps the rest (or closes if none are left) and a new loan
+// opens for the receiver, due no sooner than handoverDays from now.
+func transferLoan(tx *gorm.DB, previous *Loan, to User, qty int) (Loan, error) {
+	now := time.Now()
+	due := now.AddDate(0, 0, handoverDays).Format("2006-01-02")
+	if d, ok := parseReturnDate(previous.ExpectedReturnDate); ok && d.After(now.AddDate(0, 0, handoverDays)) {
+		due = previous.ExpectedReturnDate
+	}
+	if qty >= previous.QuantityBorrowed {
+		qty = previous.QuantityBorrowed
+		previous.Purpose = strings.TrimSpace(previous.Purpose + " · handed to " + to.Name)
+		if err := markReturned(tx, previous); err != nil {
+			return Loan{}, err
+		}
+	} else {
+		previous.QuantityBorrowed -= qty
+		previous.Purpose = strings.TrimSpace(fmt.Sprintf("%s · %d handed to %s", previous.Purpose, qty, to.Name))
+		if err := tx.Model(previous).Updates(map[string]interface{}{"quantity_borrowed": previous.QuantityBorrowed, "purpose": previous.Purpose}).Error; err != nil {
+			return Loan{}, err
+		}
+	}
+	uid := to.ID
+	mine := Loan{
+		ItemID: previous.ItemID, UserID: &uid, BorrowerName: to.Name, BorrowerPhone: to.Phone,
+		ItemName: previous.ItemName, LabLocation: previous.LabLocation, QuantityBorrowed: qty,
+		ExpectedReturnDate: due, Purpose: "Handed over from " + previous.BorrowerName,
+		Status: LoanActive, ApprovalStatus: "approved", AcceptedAt: &now,
+	}
+	return mine, tx.Create(&mine).Error
+}
+
+// countOf is "the Drill" or "2 × Battery".
+func countOf(qty int, name string) string {
+	if qty == 1 {
+		return "the " + name
+	}
+	return fmt.Sprintf("%d × %s", qty, name)
 }
 
 func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionStore, requireLogin gin.HandlerFunc) {
@@ -311,9 +409,11 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 
 	user := api.Group("", requireLogin)
 
-	// Borrow. Anyone may borrow, as before accounts existed: without an
-	// account the borrower gives a name and phone number, and returns with
-	// that phone number. With an account, those come from the account.
+	// Borrow, with or without an account (the lab's choice). With one, who is
+	// borrowing comes from the account; without one, a name and a 10-digit
+	// phone are given, the item is returned with that phone, an overdue loan
+	// on that phone pauses further borrowing, and borrows are rate limited
+	// per network. Items that need approval need an account.
 	api.POST("/borrow", func(c *gin.Context) {
 		me, loggedIn := requestUser(db, sessions, c)
 		if loggedIn && !me.can(PermBorrowItems) {
@@ -363,6 +463,13 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 		// Borrows of one item take turns (locked on its name), so two people
 		// can't both take the last one or both add the same new item.
 		key := itemKey(req.ItemName)
+		if req.ItemID == 0 {
+			// A name merged into another item finds that item.
+			var alias ItemAlias
+			if db.Where("name_key = ?", key).First(&alias).Error == nil {
+				req.ItemID = alias.ItemID
+			}
+		}
 		if req.ItemID != 0 {
 			var known Item
 			if err := db.First(&known, req.ItemID).Error; err != nil {
@@ -474,6 +581,7 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 		}
 		c.ShouldBindJSON(&req)
 		me, loggedIn := requestUser(db, sessions, c)
+		withdrawn := false
 
 		err := db.Transaction(func(tx *gorm.DB) error {
 			var loan Loan
@@ -487,7 +595,13 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 				if *loan.UserID != me.ID && !me.can(PermManageInventory) {
 					return errReturnNotYours
 				}
-				if loan.Status != LoanActive && loan.Status != LoanPending {
+				if loan.Status == LoanPending {
+					// A request taken back never left the lab: it is
+					// withdrawn, not returned, so history stays truthful.
+					withdrawn = true
+					return tx.Model(&loan).Update("status", LoanWithdrawn).Error
+				}
+				if loan.Status != LoanActive {
 					return checkReturn(loan, "")
 				}
 			} else if err := checkReturn(loan, req.Phone); err != nil {
@@ -496,6 +610,8 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			return markReturned(tx, &loan)
 		})
 		switch {
+		case err == nil && withdrawn:
+			c.JSON(200, gin.H{"message": "Request withdrawn"})
 		case err == nil:
 			c.JSON(200, gin.H{"message": "Item marked as returned. Thank you!"})
 		case errors.Is(err, gorm.ErrRecordNotFound):
@@ -526,15 +642,17 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 	})
 
 	// "I have this now": the gear went from one person to the next without
-	// going back to the shelf. Their loan closes and one opens for the caller.
+	// going back to the shelf. Some or all of it moves to the caller.
 	//
-	// The caller must give the current holder's phone number, the same proof a
-	// return asks for - otherwise any account could close anyone's loan and
-	// claim the item. Staff who manage the inventory can move loans without it.
+	// For a loan made with an account the holder has to confirm, so nobody
+	// can close a lab-mate's loan and claim the item just by knowing their
+	// phone number. Loans from before accounts still move with the phone
+	// number they were made with; inventory managers move loans directly.
 	user.POST("/loans/:id/handover", requirePerm(PermBorrowItems), func(c *gin.Context) {
 		var req struct {
-			Accept bool   `json:"accept"`
-			Phone  string `json:"phone"`
+			Accept   bool   `json:"accept"`
+			Phone    string `json:"phone"`
+			Quantity int    `json:"quantity"` // 0 means all of it
 		}
 		c.ShouldBindJSON(&req)
 		me := currentUser(c)
@@ -542,8 +660,9 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			c.JSON(403, gin.H{"error": reason})
 			return
 		}
-		var previous Loan
-		var mine Loan
+		var previous, mine Loan
+		var direct, alreadyAsked bool
+		var qty int
 		err := db.Transaction(func(tx *gorm.DB) error {
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&previous, "id = ?", c.Param("id")).Error; err != nil {
 				return err
@@ -551,7 +670,11 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			if previous.Status != LoanActive {
 				return errReturnNotActive
 			}
-			if err := checkHandover(me, req.Phone, previous); err != nil {
+			var err error
+			if direct, err = checkHandover(me, req.Phone, previous); err != nil {
+				return err
+			}
+			if qty, err = handoverQuantity(req.Quantity, previous); err != nil {
 				return err
 			}
 			if previous.ItemID != nil {
@@ -565,50 +688,128 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 					}
 				}
 			}
-			now := time.Now()
-			due := now.AddDate(0, 0, handoverDays).Format("2006-01-02")
-			if d, ok := parseReturnDate(previous.ExpectedReturnDate); ok && d.After(now.AddDate(0, 0, handoverDays)) {
-				due = previous.ExpectedReturnDate
-			}
-			previous.Purpose = strings.TrimSpace(previous.Purpose + " · handed to " + me.Name)
-			if err := markReturned(tx, &previous); err != nil {
+			if direct {
+				mine, err = transferLoan(tx, &previous, me.User, qty)
 				return err
 			}
-			uid := me.ID
-			mine = Loan{
-				ItemID: previous.ItemID, UserID: &uid, BorrowerName: me.Name, BorrowerPhone: me.Phone,
-				ItemName: previous.ItemName, LabLocation: previous.LabLocation, QuantityBorrowed: previous.QuantityBorrowed,
-				ExpectedReturnDate: due, Purpose: "Handed over from " + previous.BorrowerName,
-				Status: LoanActive, ApprovalStatus: "approved", AcceptedAt: &now,
+			// Ask the holder. One open request per person per loan; asking
+			// again replaces it without notifying the holder a second time.
+			res := tx.Where("loan_id = ? AND to_user_id = ? AND status = ?", previous.ID, me.ID, HandoverPending).Delete(&LoanHandover{})
+			if res.Error != nil {
+				return res.Error
 			}
-			return tx.Create(&mine).Error
+			alreadyAsked = res.RowsAffected > 0
+			return tx.Create(&LoanHandover{LoanID: previous.ID, ToUserID: me.ID, ToName: me.Name, Quantity: qty, Status: HandoverPending}).Error
 		})
-		switch {
-		case err == nil:
-		case errors.Is(err, gorm.ErrRecordNotFound):
-			c.JSON(404, gin.H{"error": "Loan not found"})
+		if !handoverError(c, err) {
 			return
-		case errors.Is(err, errReturnNotActive):
-			c.JSON(409, gin.H{"error": "That loan is no longer open"})
+		}
+		if !direct && alreadyAsked {
+			c.JSON(202, gin.H{"message": fmt.Sprintf("Still waiting for %s to confirm.", previous.BorrowerName), "pending": true})
 			return
-		case errors.Is(err, errHandoverPhone):
-			c.JSON(403, gin.H{"error": "That phone number does not match the person who has it"})
-			return
-		default:
-			var userErr loanUserError
-			if errors.As(err, &userErr) {
-				c.JSON(400, gin.H{"error": string(userErr)})
-				return
-			}
-			log.Printf("handover of loan %s failed: %v", c.Param("id"), err)
-			c.JSON(500, gin.H{"error": "Could not hand the loan over"})
+		}
+		if !direct {
+			notify(db, []uint{*previous.UserID}, fmt.Sprintf("%s says you handed them %s - confirm it or say it wasn't you", me.Name, countOf(qty, previous.ItemName)), "/account")
+			c.JSON(202, gin.H{"message": fmt.Sprintf("Asked %s to confirm. It moves to your account once they do.", previous.BorrowerName), "pending": true})
 			return
 		}
 		if previous.UserID != nil {
-			notify(db, []uint{*previous.UserID}, fmt.Sprintf("%s now has the %s you borrowed - it's off your account", me.Name, previous.ItemName), "/account")
+			notify(db, []uint{*previous.UserID}, fmt.Sprintf("%s now has %s you borrowed - it's off your account", me.Name, countOf(qty, previous.ItemName)), "/account")
 		}
 		c.JSON(200, gin.H{"message": "It's on your account now, due " + mine.ExpectedReturnDate})
 	})
+
+	// Hand-over requests waiting for the caller to confirm.
+	// Inventory managers also get requests the holder has left unanswered for
+	// handoverStaleAfter, or cannot answer because their account is no longer
+	// active, so a request never waits on someone who has left.
+	user.GET("/handovers/mine", func(c *gin.Context) {
+		type view struct {
+			LoanHandover
+			ItemName   string `json:"item_name"`
+			Held       int    `json:"held"`        // how many the holder has on that loan
+			HolderName string `json:"holder_name"` // set when answering for someone else
+		}
+		me := currentUser(c)
+		out := []view{}
+		q := db.Model(&LoanHandover{}).
+			Select("loan_handovers.*, loans.item_name, loans.quantity_borrowed AS held, "+
+				"CASE WHEN loans.user_id = ? THEN '' ELSE loans.borrower_name END AS holder_name", me.ID).
+			Joins("JOIN loans ON loans.id = loan_handovers.loan_id AND loans.deleted_at IS NULL").
+			Where("loan_handovers.status = ? AND loans.status = ?", HandoverPending, LoanActive)
+		if me.can(PermManageInventory) {
+			q = q.Where("loans.user_id = ? OR loan_handovers.created_at < ? OR NOT EXISTS ("+
+				"SELECT 1 FROM users WHERE users.id = loans.user_id AND users.status = ? AND users.deleted_at IS NULL)",
+				me.ID, time.Now().Add(-handoverStaleAfter), UserActive)
+		} else {
+			q = q.Where("loans.user_id = ?", me.ID)
+		}
+		q.Order("loan_handovers.created_at").Scan(&out)
+		c.JSON(200, out)
+	})
+
+	// The holder (or an inventory manager) answers a hand-over request.
+	decideHandover := func(c *gin.Context, confirm bool) {
+		me := currentUser(c)
+		var request LoanHandover
+		var loan, mine Loan
+		var receiver User
+		err := db.Transaction(func(tx *gorm.DB) error {
+			// Lock the loan before the request, the same order as asking
+			// for a hand-over, so the two cannot deadlock.
+			if err := tx.First(&request, "id = ?", c.Param("id")).Error; err != nil {
+				return err
+			}
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&loan, request.LoanID).Error; err != nil {
+				return err
+			}
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&request, request.ID).Error; err != nil {
+				return err
+			}
+			if request.Status != HandoverPending {
+				return loanUserError("That request was already answered")
+			}
+			if !ownedBy(loan.UserID, me.ID) && !me.can(PermManageInventory) {
+				return errReturnNotYours
+			}
+			now := time.Now()
+			if !confirm {
+				return tx.Model(&request).Updates(map[string]interface{}{"status": HandoverDeclined, "decided_at": now}).Error
+			}
+			if loan.Status != LoanActive {
+				return errReturnNotActive
+			}
+			if request.Quantity > loan.QuantityBorrowed {
+				return loanUserError(fmt.Sprintf("%s asked for %d but only %d are on this loan now", request.ToName, request.Quantity, loan.QuantityBorrowed))
+			}
+			if err := tx.First(&receiver, request.ToUserID).Error; err != nil || receiver.Status != UserActive {
+				return loanUserError(request.ToName + "'s account is no longer active")
+			}
+			if !loadAuthUser(tx, receiver).can(PermBorrowItems) {
+				return loanUserError(request.ToName + " can't borrow items any more")
+			}
+			if reason := userBlock(tx, receiver.ID, now); reason != "" {
+				return loanUserError(request.ToName + " can't take on loans right now (an overdue loan or missed bookings)")
+			}
+			var err error
+			if mine, err = transferLoan(tx, &loan, receiver, request.Quantity); err != nil {
+				return err
+			}
+			return tx.Model(&request).Updates(map[string]interface{}{"status": HandoverConfirmed, "decided_at": now}).Error
+		})
+		if !handoverError(c, err) {
+			return
+		}
+		if !confirm {
+			notify(db, []uint{request.ToUserID}, fmt.Sprintf("%s says they didn't hand you %s - it stays on their account", loan.BorrowerName, countOf(request.Quantity, loan.ItemName)), "/items")
+			c.JSON(200, gin.H{"message": "Got it - it stays on your account"})
+			return
+		}
+		notify(db, []uint{receiver.ID}, fmt.Sprintf("%s confirmed: %s is on your account now, due %s", me.Name, countOf(request.Quantity, loan.ItemName), mine.ExpectedReturnDate), "/account")
+		c.JSON(200, gin.H{"message": fmt.Sprintf("Done - %s is on %s's account now", countOf(request.Quantity, loan.ItemName), receiver.Name)})
+	}
+	user.POST("/handovers/:id/confirm", func(c *gin.Context) { decideHandover(c, true) })
+	user.POST("/handovers/:id/decline", func(c *gin.Context) { decideHandover(c, false) })
 
 	// The borrower's answer to an overdue notice.
 	user.POST("/loans/:id/overdue-answer", func(c *gin.Context) {
@@ -637,10 +838,28 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 				c.JSON(400, gin.H{"error": "Only an overdue loan can be extended here"})
 				return
 			}
+			// "Still using it" can't go on forever: after maxSelfExtends an
+			// inventory manager has to extend it (or chase it).
+			if loan.Extensions >= maxSelfExtends {
+				c.JSON(403, gin.H{"error": fmt.Sprintf("You've already extended this %d times. Ask a lab admin to extend it, or return it.", maxSelfExtends)})
+				return
+			}
 			// From today, not from the old date, so an old loan does not stay overdue.
 			due := time.Now().AddDate(0, 0, 7).Format("2006-01-02")
-			err = db.Model(&loan).Updates(map[string]interface{}{"expected_return_date": due, "due_reminder_sent": false, "overdue_reminder_sent": false}).Error
+			upd := db.Model(&Loan{}).Where("id = ? AND extensions = ?", loan.ID, loan.Extensions).Updates(map[string]interface{}{
+				"expected_return_date": due, "due_reminder_sent": false, "overdue_reminder_sent": false,
+				"overdue_reminder_at": nil, "extensions": loan.Extensions + 1,
+			})
+			err = upd.Error
+			if err == nil && upd.RowsAffected == 0 {
+				c.JSON(409, gin.H{"error": "That loan just changed - reload and try again"})
+				return
+			}
 			msg = "Extended to " + due
+			if loan.Extensions+1 == maxSelfExtends {
+				msg += ". That was the last extension you can give yourself - after this, ask a lab admin."
+				notify(db, usersWithPerm(db, PermManageInventory), fmt.Sprintf("%s has extended %s %d times - any further extension is up to you", me.Name, loan.ItemName, maxSelfExtends), "/admin?tab=history")
+			}
 		case "returned":
 			err = db.Transaction(func(tx *gorm.DB) error {
 				// Re-read under lock so a concurrent hand-over is not overwritten.
@@ -712,10 +931,16 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			c.JSON(403, gin.H{"error": "Only the item's custodian can confirm it"})
 			return
 		}
+		now := time.Now()
 		switch req.Answer {
 		case "yes":
-			db.Model(&item).Update("last_verified_at", time.Now())
+			db.Model(&item).Updates(map[string]interface{}{"last_verified_at": now, "missing_reported_at": nil})
 		case "no":
+			if missingReportedThisCycle(item, now) {
+				c.JSON(200, gin.H{"message": "Already reported - the inventory managers know"})
+				return
+			}
+			db.Model(&item).Update("missing_reported_at", now)
 			notify(db, usersWithPerm(db, PermManageInventory), fmt.Sprintf("%s could not find %s where the system says it is", me.Name, item.Name), "/admin?tab=items")
 		default:
 			c.JSON(400, gin.H{"error": "Answer yes or no"})
@@ -724,10 +949,11 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 		c.JSON(200, gin.H{"message": "Thanks"})
 	})
 
-	// Tracked items the caller looks after.
+	// Tracked items the caller looks after. Only tracked items get the
+	// monthly check, so only they are listed.
 	user.GET("/items/custodian", func(c *gin.Context) {
 		var items []Item
-		db.Where("custodian_id = ?", currentUser(c).ID).Order("name").Find(&items)
+		db.Where("custodian_id = ? AND tracked = ?", currentUser(c).ID, true).Order("name").Find(&items)
 		c.JSON(200, items)
 	})
 
@@ -813,6 +1039,15 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			c.JSON(409, gin.H{"error": "Another item already has that name - merge them instead"})
 			return
 		}
+		var alias ItemAlias
+		if db.Where("name_key = ?", itemKey(req.Name)).First(&alias).Error == nil {
+			if alias.ItemID != item.ID {
+				c.JSON(409, gin.H{"error": "That is the old name of an item another one was merged into - pick another name"})
+				return
+			}
+			// Taking back its own old name: the alias is no longer needed.
+			db.Delete(&alias)
+		}
 		err := db.Model(&item).Updates(map[string]interface{}{
 			"name": req.Name, "name_key": itemKey(req.Name), "home_lab": strings.TrimSpace(req.HomeLab),
 			"total_quantity": req.TotalQuantity, "tracked": req.Tracked, "custodian_id": req.CustodianID,
@@ -850,6 +1085,24 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 				Updates(map[string]interface{}{"item_id": into.ID, "item_name": into.Name}).Error; err != nil {
 				return err
 			}
+			// The merged name, and any names merged into it before, now lead
+			// to into - so typing them again doesn't recreate the duplicate.
+			if err := tx.Model(&ItemAlias{}).Where("item_id = ?", from.ID).Update("item_id", into.ID).Error; err != nil {
+				return err
+			}
+			if from.NameKey != "" && from.NameKey != into.NameKey {
+				if err := tx.Clauses(clause.OnConflict{
+					Columns:   []clause.Column{{Name: "name_key"}},
+					DoUpdates: clause.Assignments(map[string]interface{}{"item_id": into.ID}),
+				}).Create(&ItemAlias{NameKey: from.NameKey, ItemID: into.ID}).Error; err != nil {
+					return err
+				}
+			}
+			if updates := mergedSettings(from, into); len(updates) > 0 {
+				if err := tx.Model(&into).Updates(updates).Error; err != nil {
+					return err
+				}
+			}
 			return tx.Delete(&from).Error
 		})
 		if err != nil {
@@ -870,6 +1123,7 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			c.JSON(500, gin.H{"error": "Failed to delete"})
 			return
 		}
+		db.Where("item_id = ?", c.Param("id")).Delete(&ItemAlias{})
 		c.JSON(200, gin.H{"message": "Deleted"})
 	})
 }
@@ -878,6 +1132,67 @@ var (
 	errReturnLogin    = errors.New("log in to return this - it was borrowed with an account")
 	errReturnNotYours = errors.New("only the person who borrowed this can return it")
 )
+
+// handoverError writes the response for a failed hand-over step and reports
+// whether the caller may carry on (err was nil).
+func handoverError(c *gin.Context, err error) bool {
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		c.JSON(404, gin.H{"error": "Not found"})
+	case errors.Is(err, errReturnNotActive):
+		c.JSON(409, gin.H{"error": "That loan is no longer open"})
+	case errors.Is(err, errHandoverPhone):
+		c.JSON(403, gin.H{"error": "That phone number does not match the person who has it"})
+	case errors.Is(err, errReturnNotYours):
+		c.JSON(403, gin.H{"error": "Only the person who has it can answer this"})
+	default:
+		var userErr loanUserError
+		if errors.As(err, &userErr) {
+			c.JSON(400, gin.H{"error": string(userErr)})
+			return false
+		}
+		log.Printf("hand-over %s: %v", c.Param("id"), err)
+		c.JSON(500, gin.H{"error": "Could not hand the loan over"})
+	}
+	return false
+}
+
+// mergedSettings is what into takes over from a duplicate merged into it:
+// rules it lacks, a custodian if it has none, and the counted quantity.
+func mergedSettings(from, into Item) map[string]interface{} {
+	u := map[string]interface{}{}
+	if from.Tracked && !into.Tracked {
+		u["tracked"] = true
+	}
+	if from.CustodianID != nil && into.CustodianID == nil {
+		u["custodian_id"] = *from.CustodianID
+	}
+	if from.NeedsApproval && !into.NeedsApproval {
+		u["needs_approval"] = true
+	}
+	if from.LabOnly && !into.LabOnly {
+		u["lab_only"] = true
+	}
+	if from.TotalQuantity > 0 {
+		u["total_quantity"] = into.TotalQuantity + from.TotalQuantity
+	}
+	if into.HomeLab == "" && from.HomeLab != "" {
+		u["home_lab"] = from.HomeLab
+	}
+	if into.Notes == "" && from.Notes != "" {
+		u["notes"] = from.Notes
+	}
+	return u
+}
+
+// missingReportedThisCycle: the custodian already said "can't find it" since
+// the item was last confirmed, within the last month.
+func missingReportedThisCycle(item Item, now time.Time) bool {
+	r := item.MissingReportedAt
+	return r != nil && now.Sub(*r) < verifyEvery && (item.LastVerifiedAt == nil || r.After(*item.LastVerifiedAt))
+}
 
 func markReturned(tx *gorm.DB, loan *Loan) error {
 	now := time.Now()
@@ -890,23 +1205,39 @@ func markReturned(tx *gorm.DB, loan *Loan) error {
 }
 
 // runReminders sends the in-app reminders once an hour: loans due tomorrow,
-// loans that just became overdue, and tracked items whose custodian has not
-// confirmed them for a month. Each reminder is sent once.
+// overdue loans (repeated weekly until answered), and tracked items whose
+// custodian has not confirmed them for a month. Once a day it also clears
+// out old read notifications.
 func runReminders(db *gorm.DB) {
+	var lastPrune time.Time
 	for {
-		sendReminders(db, time.Now())
+		now := time.Now()
+		sendReminders(db, now)
+		if now.Sub(lastPrune) >= 24*time.Hour {
+			pruneNotifications(db, now)
+			lastPrune = now
+		}
 		time.Sleep(time.Hour)
 	}
 }
 
 func sendReminders(db *gorm.DB, now time.Time) {
 	var loans []Loan
-	db.Where("user_id IS NOT NULL AND status = ? AND (due_reminder_sent = ? OR overdue_reminder_sent = ?)", LoanActive, false, false).Find(&loans)
+	db.Where("user_id IS NOT NULL AND status = ?", LoanActive).Find(&loans)
 	tomorrow := now.AddDate(0, 0, 1).Format("2006-01-02")
 	for _, l := range loans {
-		if overdue, _ := loanOverdue(l, now); overdue && !l.OverdueReminderSent {
-			notify(db, []uint{*l.UserID}, fmt.Sprintf("%s is overdue. Tell us what happened: still using it, returned, or lost?", l.ItemName), "/account")
-			db.Model(&l).Updates(map[string]interface{}{"overdue_reminder_sent": true, "due_reminder_sent": true})
+		if overdue, days := loanOverdue(l, now); overdue {
+			switch {
+			case !l.OverdueReminderSent:
+				notify(db, []uint{*l.UserID}, fmt.Sprintf("%s is overdue. Tell us what happened: still using it, returned, or lost?", l.ItemName), "/account")
+			case l.OverdueReminderAt == nil:
+				// Reminded before reminders were repeated: start the clock.
+			case now.Sub(*l.OverdueReminderAt) >= overdueRepeat:
+				notify(db, []uint{*l.UserID}, fmt.Sprintf("%s is still overdue (%d days). Please return it or say what happened.", l.ItemName, days), "/account")
+			default:
+				continue
+			}
+			db.Model(&l).Updates(map[string]interface{}{"overdue_reminder_sent": true, "due_reminder_sent": true, "overdue_reminder_at": now})
 		} else if !l.DueReminderSent && strings.HasPrefix(l.ExpectedReturnDate, tomorrow) {
 			notify(db, []uint{*l.UserID}, fmt.Sprintf("%s is due back tomorrow", l.ItemName), "/account")
 			db.Model(&l).Update("due_reminder_sent", true)
