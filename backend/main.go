@@ -608,7 +608,23 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 		// this, because avoiding a wifi switch is the whole point - but it only
 		// *uploads*. Starting the print still needs somebody at the machine
 		// who can see the plate is clear.
-		api.POST("/printers/:id/files", limitBody(printerBodyLimit), requireLogin, requirePerm(PermUploadPrints), func(c *gin.Context) {
+		// No account is needed: anyone on the lab network may send a file
+		// (anonymous senders are rate limited per network). Logged-in users
+		// still need upload_prints, and the print controls need an account.
+		api.POST("/printers/:id/files", limitBody(printerBodyLimit), func(c *gin.Context) {
+			me, loggedIn := requestUser(db, sessions, c)
+			if loggedIn && !me.can(PermUploadPrints) {
+				c.JSON(403, gin.H{"error": "Your account is not allowed to send print files"})
+				return
+			}
+			if !loggedIn {
+				ip, now := c.ClientIP(), time.Now()
+				if anonUploadLimits.blocked(ip, now) {
+					c.JSON(429, gin.H{"error": "Too many files sent from this network. Try again in a few minutes."})
+					return
+				}
+				anonUploadLimits.fail(ip, now)
+			}
 			file, err := c.FormFile("file")
 			if err != nil {
 				if bodyTooLarge(err) {
@@ -642,13 +658,29 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 
 			log.Printf("printer %s: received upload %s", c.Param("id"), name)
 			// So the sender hears how the print goes (see print_notify.go)
-			recordPrintUpload(db, c.Param("id"), name, currentUser(c).ID)
+			if loggedIn {
+				recordPrintUpload(db, c.Param("id"), name, me.ID)
+			}
 
+			message := fmt.Sprintf("%s sent. Start it from the printer's screen.", name)
+			if loggedIn {
+				message += " You'll get a notification when it finishes."
+			}
 			c.JSON(200, gin.H{
-				"message": fmt.Sprintf(
-					"%s sent. Start it from the printer's screen - you'll get a notification when it finishes.", name),
+				"message":   message,
 				"file_name": name,
 			})
+		})
+
+		// How far a file being sent has got on its way onto the printer
+		api.GET("/printers/:id/send-progress", func(c *gin.Context) {
+			progress, ok := printers.SendProgress(c.Param("id"))
+			if !ok {
+				c.JSON(404, gin.H{"error": "unknown printer"})
+				return
+			}
+			c.Header("Cache-Control", "no-store")
+			c.JSON(200, progress)
 		})
 
 		// What is already on the printer, so people can confirm their file

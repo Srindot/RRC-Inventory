@@ -2,6 +2,7 @@
     import { onMount, onDestroy, tick } from 'svelte';
     import { replaceState } from '$app/navigation';
     import { cameraFeed } from '$lib/camera.js';
+    import { sendPrintFile } from '$lib/printUpload.js';
     import { api, can, clearSession as clearAuth, getToken, loginUrl, refreshUser } from '$lib/auth.js';
     import BookingPage from '$lib/BookingPage.svelte';
     import { hueFor } from '$lib/palette.js';
@@ -696,6 +697,7 @@
     let uploadFiles = {};      // printer id -> files already on the printer
     let uploading = '';
     let uploadProgress = 0;
+    let uploadLabel = '';
 
     // Starting a print. This is the only thing here that makes a machine move
     // on its own, so the form asks for the plate explicitly rather than
@@ -914,32 +916,11 @@
         uploading = printer.id;
         uploadProgress = 0;
 
-        const form = new FormData();
-        form.append('file', file);
-
         try {
-            // XHR rather than fetch, because these files are big enough that a
-            // progress bar matters
-            const result = await new Promise((resolve) => {
-                const xhr = new XMLHttpRequest();
-                xhr.open('POST', `/api/printers/${printer.id}/files`);
-                xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
-                xhr.upload.onprogress = (e) => {
-                    if (e.lengthComputable) {
-                        uploadProgress = Math.round((e.loaded / e.total) * 100);
-                    }
-                };
-                xhr.onload = () => {
-                    let body = {};
-                    try {
-                        body = JSON.parse(xhr.responseText);
-                    } catch (e) {
-                        body = {};
-                    }
-                    resolve({ status: xhr.status, body });
-                };
-                xhr.onerror = () => resolve({ status: 0, body: {} });
-                xhr.send(form);
+            // Both hops (to this server, then onto the printer) in one bar
+            const result = await sendPrintFile(printer, file, (p) => {
+                uploadProgress = p.percent;
+                uploadLabel = p.label;
             });
 
             if (result.status === 401) {
@@ -2002,13 +1983,13 @@
                                                     </button>
                                                 </div>
                                                 <p class="form-hint mb-2">
-                                                    File names should start with the owner's name, e.g. <code>srinath_bracket.3mf</code>. The file lands on
+                                                    File names should start with the owner's name, e.g. <code>srinath_bracket.gcode.3mf</code>. The file lands on
                                                     <strong>{printer.name}</strong> only. Start it below or from the printer's screen once the plate is clear.
                                                 </p>
 
                                                 <label class="form-label" for="upload-{printer.id}">
                                                     <IconUpload size={16} class="icon" />
-                                                    {uploading === printer.id ? `Sending... ${uploadProgress}%` : 'Send a .3mf or .gcode file'}
+                                                    {uploading === printer.id ? (uploadLabel || 'Sending...') : 'Send a .3mf or .gcode file'}
                                                 </label>
                                                 <input id="upload-{printer.id}" class="form-control mb-2" type="file" accept=".3mf,.gcode" on:change={(e) => sendFile(printer, e)} disabled={uploading === printer.id} />
 

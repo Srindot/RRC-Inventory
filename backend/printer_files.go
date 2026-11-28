@@ -343,14 +343,44 @@ func (p *printer) connectFTP() (*ftpSession, error) {
 // countingReader records how many bytes were handed to the FTP session, so the
 // upload can be checked against what actually landed on the printer.
 type countingReader struct {
-	inner io.Reader
-	n     int64
+	inner  io.Reader
+	n      int64
+	onRead func(n int64) // optional: told the running total after each read
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
 	read, err := c.inner.Read(p)
 	c.n += int64(read)
+	if c.onRead != nil {
+		c.onRead(c.n)
+	}
 	return read, err
+}
+
+// SendProgress is how far the server has got copying a file onto the
+// printer. The browser's own progress bar only covers the hop to this server;
+// this covers the slower hop from here to the printer's card.
+type SendProgress struct {
+	Active bool   `json:"active"`
+	Name   string `json:"name"`
+	Sent   int64  `json:"sent"`
+	Total  int64  `json:"total"`
+}
+
+func (p *printer) setSend(sp SendProgress) {
+	p.mu.Lock()
+	p.send = sp
+	p.mu.Unlock()
+}
+
+func (m *PrinterManager) SendProgress(id string) (SendProgress, bool) {
+	p, ok := m.byID[id]
+	if !ok {
+		return SendProgress{}, false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.send, true
 }
 
 // removePartial deletes a half-written upload, best effort. It opens its own
@@ -412,7 +442,13 @@ func (p *printer) uploadFile(name string, contents io.Reader, expected int64) (p
 		}
 	}
 
-	counted := &countingReader{inner: contents}
+	p.setSend(SendProgress{Active: true, Name: name, Total: expected})
+	defer p.setSend(SendProgress{Name: name, Total: expected})
+	counted := &countingReader{inner: contents, onRead: func(n int64) {
+		p.mu.Lock()
+		p.send.Sent = n
+		p.mu.Unlock()
+	}}
 	if err := conn.Stor(name, counted); err != nil {
 		// A transfer that died part way still leaves what arrived on the card,
 		// under the name somebody is about to pick on the printer's screen. It

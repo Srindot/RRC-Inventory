@@ -248,6 +248,9 @@ type printer struct {
 	lastActionBy string
 	lastActionAt time.Time
 
+	// The file being copied onto the printer right now (see SendProgress)
+	send SendProgress
+
 	lightOn  bool
 	faults   []HMSFault
 	amsUnits []AMSUnit

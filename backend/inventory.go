@@ -143,6 +143,9 @@ func userBlock(db *gorm.DB, userID uint, now time.Time) string {
 // form cannot be used to flood the loan list.
 var anonBorrowLimits = newLoginLimiter()
 
+// Print files sent without an account, per network (see main.go).
+var anonUploadLimits = newLoginLimiter()
+
 // anonymousBorrower reads and checks the name and phone a borrow without an
 // account is made with. The phone is what they return the item with.
 func anonymousBorrower(values map[string][]string) (name, phone string, err error) {

@@ -1,7 +1,7 @@
 <script>
     import { onMount, onDestroy } from 'svelte';
     import { cameraFeed } from '$lib/camera.js';
-    import { api, can, getToken, getUser, loginUrl, refreshUser } from '$lib/auth.js';
+    import { api, can, getUser, refreshUser } from '$lib/auth.js';
     import IconBook from '@tabler/icons-svelte-runes/icons/book';
     import IconAlert from '@tabler/icons-svelte-runes/icons/alert-triangle';
     import IconLock from '@tabler/icons-svelte-runes/icons/lock';
@@ -18,11 +18,13 @@
     import IconFile from '@tabler/icons-svelte-runes/icons/file-3d';
     import IconTrash from '@tabler/icons-svelte-runes/icons/trash';
     import IconRefresh from '@tabler/icons-svelte-runes/icons/refresh';
-    import IconLogin from '@tabler/icons-svelte-runes/icons/login-2';
     import IconX from '@tabler/icons-svelte-runes/icons/x';
     import IconDroplet from '@tabler/icons-svelte-runes/icons/droplet';
     import IconTemp from '@tabler/icons-svelte-runes/icons/temperature';
     import IconPrinter from '@tabler/icons-svelte-runes/icons/printer';
+    import IconCheck from '@tabler/icons-svelte-runes/icons/circle-check';
+    import IconWarn from '@tabler/icons-svelte-runes/icons/alert-circle';
+    import { sendPrintFile } from '$lib/printUpload.js';
 
     const STATUS_INTERVAL = 5000;   // printers report every few seconds
     const CAMERA_INTERVAL = 2000;   // the camera itself only manages ~0.5 fps
@@ -35,7 +37,6 @@
     // The logged-in user (with permissions), for the access-code fix, sending
     // files and tidying files off a printer
     let user = null;
-    let loginHref = '/login';
     // Printer id currently showing the "change access code" box
     let editingCode = '';
     let newCode = '';
@@ -49,6 +50,10 @@
     let deleting = '';          // "<printer id>/<file name>", or "<printer id>/*" for clear all
     let uploading = '';
     let uploadProgress = 0;
+    let uploadLabel = '';
+    // The last send per printer, shown under its drop zone until the next one:
+    // { ok, text }
+    let sendResult = {};
     let dragOver = '';
 
     // Latest good frame per printer
@@ -123,7 +128,9 @@
     // The printer whose start-print dialog is open
     $: startPrinter = printers.find((p) => p.id === startFor);
 
-    $: canUpload = can(user, 'upload_prints');
+    // No account is needed to send a file; an account without the upload
+    // permission is the only thing refused
+    $: canUpload = !user || can(user, 'upload_prints');
     $: canManage = can(user, 'manage_printers');
 
     // At-a-glance counts for the strip under the title
@@ -136,7 +143,6 @@
 
     onMount(() => {
         user = getUser();
-        loginHref = loginUrl();
         // Permissions may have changed since login; a 401 ends the session
         refreshUser().then((fresh) => (user = fresh));
         notifyOn = loadNotify();
@@ -285,70 +291,52 @@
             showError('Only .3mf and .gcode files can be sent to a printer', 6000);
             return;
         }
-        if (!can(user, 'upload_prints')) {
-            if (!user) {
-                location.href = loginUrl();
-                return;
-            }
+        if (user && !can(user, 'upload_prints')) {
             showError("Your account can't send files to printers. Ask a server admin.");
             return;
         }
 
         uploading = printer.id;
         uploadProgress = 0;
+        uploadLabel = '';
+        sendResult = { ...sendResult, [printer.id]: null };
 
-        const form = new FormData();
-        form.append('file', file);
-
-        const result = await new Promise((resolve) => {
-            // XHR rather than fetch, because sliced files are big enough that
-            // a progress bar is worth having
-            const xhr = new XMLHttpRequest();
-            xhr.open('POST', `/api/printers/${printer.id}/files`);
-            xhr.setRequestHeader('Authorization', `Bearer ${getToken()}`);
-            xhr.upload.onprogress = (e) => {
-                if (e.lengthComputable) {
-                    uploadProgress = Math.round((e.loaded / e.total) * 100);
-                }
-            };
-            xhr.onload = () => {
-                let body = {};
-                try {
-                    body = JSON.parse(xhr.responseText);
-                } catch (e) {
-                    body = {};
-                }
-                resolve({ status: xhr.status, body });
-            };
-            xhr.onerror = () => resolve({ status: 0, body: {} });
-            xhr.send(form);
+        const result = await sendPrintFile(printer, file, (p) => {
+            uploadProgress = p.percent;
+            uploadLabel = p.label;
         });
 
         uploading = '';
         uploadProgress = 0;
 
+        const fail = (text) => {
+            sendResult = { ...sendResult, [printer.id]: { ok: false, text } };
+            showError(text);
+        };
+
         if (result.status === 200) {
             const sent = (result.body.message || 'File sent to the printer').replace(/\.?\s*$/, '.');
-            showNotice(`${sent} You'll get a notification when it finishes.`);
+            sendResult = { ...sendResult, [printer.id]: { ok: true, text: sent } };
+            showNotice(sent);
             loadPrinterFiles(printer);
         } else if (result.status === 401) {
             // The session ended while the page was open
             user = null;
-            showError('Your session expired. Log in again to send files.');
+            fail('Your session expired. Send the file again.');
         } else if (result.body.error) {
-            showError(result.body.error);
+            fail(result.body.error);
         } else {
             // The proxy's own errors (size limit, backend down) have no JSON body
             if (result.status === 413) {
-                showError('That file is too large to send to the printer');
+                fail('That file is too large to send to the printer');
             } else if (result.status === 429) {
-                showError('Too many uploads. Wait a few minutes and try again');
+                fail('Too many uploads. Wait a few minutes and try again');
             } else if (result.status === 0) {
-                showError('The upload was interrupted. Check your connection and try again');
+                fail('The upload was interrupted. Check your connection and try again');
             } else if (result.status >= 502 && result.status <= 504) {
-                showError('The server is not responding right now. Try again in a minute');
+                fail('The server is not responding right now. Try again in a minute');
             } else {
-                showError(`The printer would not accept that file (HTTP ${result.status})`);
+                fail(`The printer would not accept that file (HTTP ${result.status})`);
             }
         }
     }
@@ -1055,10 +1043,15 @@
                                 <div class="files mt-3 pt-3">
                                     {#if canUpload}
                                         <p class="small mb-2">
-                                            <strong>Name your file with your name first</strong> -
-                                            for example <code>srinath_bracket.3mf</code>. That is how
-                                            everyone knows whose print it is.
+                                            <strong>Name your file <code>name_product.gcode.3mf</code></strong>,
+                                            for example <code>srinath_bracket.gcode.3mf</code>, so everyone
+                                            knows whose print it is.
                                         </p>
+                                        <div class="alert alert-info py-2 mb-2 small">
+                                            Using the printer for the first time? Read
+                                            <a href="/?view=printer-guide">how to send a print file</a> first,
+                                            or ask the lab personnel.
+                                        </div>
 
                                         <div
                                             class="dropzone"
@@ -1081,7 +1074,7 @@
                                                 on:change={(e) => handlePick(printer, e)}
                                             />
                                             {#if uploading === printer.id}
-                                                <span class="fw-medium">Sending... {uploadProgress}%</span>
+                                                <span class="fw-medium">{uploadLabel || 'Sending...'}</span>
                                                 <div
                                                     class="progress progress-sm w-100 mt-2"
                                                     role="progressbar"
@@ -1099,17 +1092,17 @@
                                             {/if}
                                         </div>
 
+                                        {#if sendResult[printer.id] && uploading !== printer.id}
+                                            <div class="alert {sendResult[printer.id].ok ? 'alert-success' : 'alert-danger'} py-2 mt-2 mb-0 d-flex gap-2 align-items-start" role="status">
+                                                {#if sendResult[printer.id].ok}<IconCheck size={18} class="icon flex-shrink-0" />{:else}<IconWarn size={18} class="icon flex-shrink-0" />{/if}
+                                                <div>{sendResult[printer.id].text}</div>
+                                            </div>
+                                        {/if}
+
                                         <div class="form-hint mt-2">
                                             Slice in Bambu Studio and export the file. It lands on the
                                             printer - then go to the machine, check the plate is clear,
                                             and start it from the screen.
-                                        </div>
-                                    {:else if !user}
-                                        <div class="alert alert-info mb-0">
-                                            <div>Log in to send a sliced file to {printer.name} from here.</div>
-                                            <a class="btn btn-primary btn-sm mt-2" href={loginHref}>
-                                                <IconLogin size={16} class="icon" /> Log in to send files
-                                            </a>
                                         </div>
                                     {:else}
                                         <div class="alert alert-info mb-0">

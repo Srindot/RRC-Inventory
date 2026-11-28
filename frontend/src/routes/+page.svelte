@@ -212,6 +212,9 @@
 
     // Last purpose chip, so regulars tap even less
     const PURPOSE_KEY = 'rrc_purpose';
+    // Logged-in borrowers see the optional purpose and photo only on request
+    let showExtras = false;
+
     function savedPurpose() {
         try {
             return localStorage.getItem(PURPOSE_KEY) || '';
@@ -1113,6 +1116,19 @@
                         </div>
                     </div>
 
+                    <!-- With an account, who is borrowing is already known, so the
+                         optional extras fold away behind one link -->
+                    {#if user && !showExtras}
+                        <button type="button" class="btn btn-link px-0" on:click={() => (showExtras = true)}>
+                            {#if borrowForm.purpose}
+                                Purpose: {borrowForm.purpose} - change it, or add a photo
+                            {:else}
+                                Add a purpose or photo (optional)
+                            {/if}
+                        </button>
+                    {/if}
+
+                    <div class:d-none={user && !showExtras}>
                     <div class="mb-3">
                         <label class="form-label" for="purpose">Purpose <span class="form-label-description">Optional</span></label>
                         <div class="btn-list mb-2">
@@ -1157,6 +1173,7 @@
                                 <button type="button" class="btn btn-ghost-danger" on:click={clearPhoto}>Remove</button>
                             </div>
                         {/if}
+                    </div>
                     </div>
                 </div>
                 <div class="card-footer d-flex justify-content-end">
@@ -1392,8 +1409,8 @@
                     <div>
                         <h4 class="alert-title">The one rule: put your name in the file name.</h4>
                         <div>
-                            Name every print <code>yourname_object</code>, for example
-                            <code>srinath_bracket.3mf</code>. The <a href="/printers">printer page</a> shows
+                            Name every print <code>name_product.gcode.3mf</code>, for example
+                            <code>srinath_bracket.gcode.3mf</code>. The <a href="/printers">printer page</a> shows
                             the file name, so everyone can see whose print is running. A print with no
                             name on it may be stopped when someone else needs the printer.
                         </div>
