@@ -135,7 +135,7 @@
     <div class="text-center text-secondary mt-3">
         No account yet? <a href="/register">Sign up</a>
     </div>
-    <div class="text-center text-secondary small mt-1">Forgot your password? Ask a server admin to reset it.</div>
+    <div class="text-center text-secondary small mt-1">Forgot your password? Ask a staff member to reset it.</div>
 </div>
 
 <style>

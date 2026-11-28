@@ -322,7 +322,7 @@
             thread_id: Number(form.thread_id) || 0,
             start_time: start.toISOString(),
             end_time: end.toISOString()
-        }, needsApproval ? 'Requested - a lab admin will approve it' : 'Booked!');
+        }, needsApproval ? 'Requested - a staff member will approve it' : 'Booked!');
         submitting = false;
         if (ok) {
             showForm = false;
@@ -382,7 +382,7 @@
                 ? 'Request access for your thread on the Threads page.'
                 : "Robots are booked through research threads (a prof's project). Ask your prof to add you to theirs - see who leads what on the Threads page.";
         }
-        return "Your account can't book here yet - ask a lab admin.";
+        return "Your account can't book here yet - ask a staff member.";
     }
 
     async function openFormAt(day, hour) {
@@ -584,8 +584,8 @@
                     <p class="empty-title">{lab === 'mech' ? 'No robots yet' : 'Not open for booking yet'}</p>
                     <p class="empty-subtitle text-secondary">
                         {lab === 'mech'
-                            ? 'No robots have been added yet. A lab admin adds them from the admin page.'
-                            : "The Motion Capture Lab hasn't been set up for booking yet. A lab admin adds it from the admin page."}
+                            ? 'No robots have been added yet. A staff member adds them from the admin page.'
+                            : "The Motion Capture Lab hasn't been set up for booking yet. A staff member adds it from the admin page."}
                     </p>
                 </div>
             </div>
@@ -624,7 +624,7 @@
             <div class="alert alert-warning mb-3" role="alert">
                 <div class="d-flex">
                     <div class="alert-icon"><IconBan size={24} class="icon" /></div>
-                    <div>Your account can't book {lab === 'mech' ? 'robots' : 'this lab'} yet - ask a lab admin to give your group access.</div>
+                    <div>Your account can't book {lab === 'mech' ? 'robots' : 'this lab'} yet - ask a staff member to give your group access.</div>
                 </div>
             </div>
         {:else if noThread}
@@ -863,7 +863,7 @@
                                 {/if}
                                 {#if needsApproval}
                                     <div class="form-hint d-flex align-items-center gap-1">
-                                        <IconHourglass size={16} class="icon" />A lab admin approves this request. You'll get a notification.
+                                        <IconHourglass size={16} class="icon" />A staff member approves this request. You'll get a notification.
                                     </div>
                                 {/if}
                             </div>
@@ -998,7 +998,7 @@
                                     <div class="list-group-item d-flex align-items-center gap-2"><IconFlask size={18} class="icon text-secondary" />Booked by research threads with access</div>
                                 {/if}
                                 {#if resource.requires_approval}
-                                    <div class="list-group-item d-flex align-items-center gap-2"><IconCircleCheck size={18} class="icon text-secondary" />Each booking is approved by a lab admin</div>
+                                    <div class="list-group-item d-flex align-items-center gap-2"><IconCircleCheck size={18} class="icon text-secondary" />Each booking is approved by a staff member</div>
                                 {/if}
                                 {#if resource.max_hours}
                                     <div class="list-group-item d-flex align-items-center gap-2"><IconClock size={18} class="icon text-secondary" />Up to {resource.max_hours} h per booking</div>

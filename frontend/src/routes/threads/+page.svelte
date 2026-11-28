@@ -165,7 +165,7 @@
         <div class="col-12 col-md">
             <div class="page-pretitle">Projects</div>
             <h2 class="page-title">Research threads</h2>
-            <div class="text-secondary mt-1">A thread is a project. Its members book the robots a lab admin has signed off for it.</div>
+            <div class="text-secondary mt-1">A thread is a project. Its members book the robots a staff member has signed off for it.</div>
         </div>
         <div class="col-12 col-md-auto">
             <a class="btn btn-primary w-100" href="/mechlab"><IconRobot size={18} class="icon" />Book a robot</a>
@@ -199,7 +199,7 @@
                         <button class="btn btn-primary w-100" type="submit" disabled={busy}>{busy ? 'Creating...' : 'Create thread'}</button>
                     </div>
                 </div>
-                <div class="form-hint mt-3">You lead the threads you create: add members, then request robot access for a lab admin to sign off.</div>
+                <div class="form-hint mt-3">You lead the threads you create: add members, then request robot access for a staff member to sign off.</div>
             </form>
         </details>
     {/if}

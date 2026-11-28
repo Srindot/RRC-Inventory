@@ -310,7 +310,7 @@
             return;
         }
         if (user && !can(user, 'upload_prints')) {
-            showError("Your account can't send files to printers. Ask a server admin.");
+            showError("Your account can't send files to printers. Ask a staff member.");
             return;
         }
 
@@ -416,7 +416,7 @@
             if (response.ok) {
                 showNotice(okMessage || result.message || 'Deleted');
             } else if (response.status === 403) {
-                showError("Your account can't delete printer files. Ask a server admin.");
+                showError("Your account can't delete printer files. Ask a staff member.");
             } else {
                 showError(result.error || `Could not delete (HTTP ${response.status})`);
             }
@@ -449,7 +449,7 @@
                 return true;
             }
             if (response.status === 403) {
-                showError("Your account can't control printers. Ask a server admin.");
+                showError("Your account can't control printers. Ask a staff member.");
             } else {
                 showError(result.error || `The printer refused that command (HTTP ${response.status})`);
             }
@@ -909,7 +909,7 @@
                                                 </button>
                                             {/if}
                                         {:else}
-                                            <div class="form-hint mt-1">A printer admin can fix this from this page.</div>
+                                            <div class="form-hint mt-1">A staff member can fix this from this page.</div>
                                         {/if}
                                     </div>
                                 </div>
@@ -933,7 +933,7 @@
                                             <h4 class="alert-title">Remote control is off</h4>
                                             <div class="text-secondary">
                                                 {printer.name} isn't accepting commands from the website yet. Use
-                                                the printer's screen - a printer admin is sorting it out.
+                                                the printer's screen - a staff member is sorting it out.
                                             </div>
                                         {/if}
                                     </div>
@@ -1160,7 +1160,7 @@
                                     {:else}
                                         <div class="alert alert-info mb-0">
                                             Your account can't send files to printers yet. Ask a
-                                            server admin for the upload permission.
+                                            staff member for the upload permission.
                                         </div>
                                     {/if}
 

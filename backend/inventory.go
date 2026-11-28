@@ -525,7 +525,7 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 				// A request needs someone to follow up on it, which needs
 				// an account to notify.
 				if !loggedIn {
-					return httpError{403, item.Name + " needs a lab admin's approval. Log in to request it.", nil}
+					return httpError{403, item.Name + " needs approval from a staff member. Log in to request it.", nil}
 				}
 				status = LoanPending
 			}
@@ -566,7 +566,7 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 		status := loan.Status
 		if status == LoanPending {
 			notify(db, usersWithPerm(db, PermApproveLoans), fmt.Sprintf("%s asked to borrow %s", borrowerName, item.Name), "/items")
-			c.JSON(200, gin.H{"message": item.Name + " needs approval - you'll get a notification once a lab admin approves it.", "loan_id": loan.ID})
+			c.JSON(200, gin.H{"message": item.Name + " needs approval - you'll get a notification once a staff member approves it.", "loan_id": loan.ID})
 			return
 		}
 		c.JSON(200, gin.H{"message": "Borrowed! Please return it by the expected date.", "loan_id": loan.ID})
@@ -681,7 +681,7 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 				var item Item
 				if tx.First(&item, *previous.ItemID).Error == nil {
 					if item.NeedsApproval && !me.can(PermAutoApprove) {
-						return loanUserError(item.Name + " needs approval - borrow it instead so a lab admin can approve it")
+						return loanUserError(item.Name + " needs approval - borrow it instead so a staff member can approve it")
 					}
 					if item.Tracked && !req.Accept {
 						return loanUserError(item.Name + " is a tracked item: confirm you take responsibility for it")
@@ -841,7 +841,7 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			// "Still using it" can't go on forever: after maxSelfExtends an
 			// inventory manager has to extend it (or chase it).
 			if loan.Extensions >= maxSelfExtends {
-				c.JSON(403, gin.H{"error": fmt.Sprintf("You've already extended this %d times. Ask a lab admin to extend it, or return it.", maxSelfExtends)})
+				c.JSON(403, gin.H{"error": fmt.Sprintf("You've already extended this %d times. Ask a staff member to extend it, or return it.", maxSelfExtends)})
 				return
 			}
 			// From today, not from the old date, so an old loan does not stay overdue.
@@ -857,7 +857,7 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			}
 			msg = "Extended to " + due
 			if loan.Extensions+1 == maxSelfExtends {
-				msg += ". That was the last extension you can give yourself - after this, ask a lab admin."
+				msg += ". That was the last extension you can give yourself - after this, ask a staff member."
 				notify(db, usersWithPerm(db, PermManageInventory), fmt.Sprintf("%s has extended %s %d times - any further extension is up to you", me.Name, loan.ItemName, maxSelfExtends), "/admin?tab=history")
 			}
 		case "returned":

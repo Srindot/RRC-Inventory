@@ -280,7 +280,7 @@
                                 What happened? Your answer keeps the records right{loan.days_overdue >= 7 ? ' and lifts the pause on borrowing and booking' : ''}.
                             </p>
                             {#if (loan.extensions || 0) >= MAX_SELF_EXTENDS}
-                                <p class="text-secondary small">You've extended this {MAX_SELF_EXTENDS} times - to keep it longer, ask a lab admin.</p>
+                                <p class="text-secondary small">You've extended this {MAX_SELF_EXTENDS} times - to keep it longer, ask a staff member.</p>
                             {/if}
                             <div class="btn-list">
                                 {#if (loan.extensions || 0) < MAX_SELF_EXTENDS}
@@ -484,11 +484,11 @@
                     {:else}
                         <div class="empty py-3">
                             <p class="empty-title">No permissions yet</p>
-                            <p class="empty-subtitle text-secondary">Ask a server admin.</p>
+                            <p class="empty-subtitle text-secondary">Ask a staff member.</p>
                         </div>
                     {/if}
                 </div>
-                <div class="card-footer text-secondary small">Need something else? A server admin can change your group or permissions.</div>
+                <div class="card-footer text-secondary small">Need something else? A staff member can change your group or permissions.</div>
             </section>
         </div>
 

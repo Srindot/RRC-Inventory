@@ -192,7 +192,7 @@
         manage_inventory: 'Manage inventory and loans',
         manage_printers: 'Control printers',
         manage_bookings: 'Manage all bookings',
-        manage_users: 'Manage users (server admin)',
+        manage_users: 'Manage users and groups',
         approve_signups: 'Approve sign-ups'
     };
     const permLabel = (p) => PERM_LABELS[p] || p;
@@ -1597,7 +1597,7 @@
             <p class="empty-title">No admin access</p>
             <p class="empty-subtitle text-secondary">
                 Hi {adminInfo.name}. Your account{adminInfo.group ? ` (${adminInfo.group})` : ''} doesn't have any admin
-                permissions, so there is nothing to manage here. If you think you should have access, ask a server admin to
+                permissions, so there is nothing to manage here. If you think you should have access, ask a staff member to
                 change your group.
             </p>
             <div class="empty-action btn-list justify-content-center">
@@ -1785,7 +1785,7 @@
                     <div class="card-header">
                         <div>
                             <h3 class="card-title">Missing items</h3>
-                            <p class="card-subtitle">Items an admin could not find in the lab</p>
+                            <p class="card-subtitle">Items a staff member could not find in the lab</p>
                         </div>
                     </div>
                     {#if loading}
@@ -2371,8 +2371,8 @@
                         <div class="me-auto">
                             <h3 class="card-title">Robots and labs</h3>
                             <p class="card-subtitle">
-                                Each robot has its own calendar. Research threads get access from a lab admin on the Threads page;
-                                "needs approval" also sends every booking to a lab admin.
+                                Each robot has its own calendar. Research threads get access from a staff member on the Threads page;
+                                "needs approval" also sends every booking to a staff member.
                             </p>
                         </div>
                         <button type="button" class="btn btn-primary btn-sm" on:click={() => editResource(null)}>
@@ -3075,7 +3075,7 @@
                     {:else}
                         <div class="card-body pb-0 text-secondary small">
                             Check the person is in the lab and that the group they picked is right, then approve.
-                            Moving someone into Lab Admin or Server Admin is done by a server admin under Users &amp; groups.
+                            Moving someone into a staff group is done under Users &amp; groups.
                         </div>
                         <div class="table-responsive">
                             <table class="table table-vcenter card-table">
@@ -3414,7 +3414,7 @@
                         </label>
                         <label class="form-check">
                             <input class="form-check-input" type="checkbox" bind:checked={editingResource.requires_approval} />
-                            <span class="form-check-label">Every booking needs a lab admin's approval</span>
+                            <span class="form-check-label">Every booking needs approval from a staff member</span>
                         </label>
                         <label class="form-check mb-0">
                             <input class="form-check-input" type="checkbox" bind:checked={editingResource.active} />

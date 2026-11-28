@@ -166,7 +166,7 @@ func bookingBlock(db *gorm.DB, userID uint, now time.Time) string {
 	var missed int64
 	db.Model(&Booking{}).Where("user_id = ? AND no_show = ? AND start_time > ?", userID, true, now.Add(-noShowWindow)).Count(&missed)
 	if missed >= noShowLimit {
-		return fmt.Sprintf("You missed %d bookings in the last 30 days, so booking is paused until the oldest one is 30 days old. If a no-show was reported by mistake, ask a lab admin to clear it.", missed)
+		return fmt.Sprintf("You missed %d bookings in the last 30 days, so booking is paused until the oldest one is 30 days old. If a no-show was reported by mistake, ask a staff member to clear it.", missed)
 	}
 	return ""
 }
@@ -417,7 +417,7 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 		// rules (permission, limits, no-show pause) apply only to self-booking.
 		if !onBehalf {
 			if !me.can(bookPermFor(res.Lab)) {
-				c.JSON(403, gin.H{"error": "Your account can't book this. Ask a server admin."})
+				c.JSON(403, gin.H{"error": "Your account can't book this. Ask a staff member."})
 				return
 			}
 			if reason := userBlock(db, me.ID, now); reason != "" {
@@ -443,7 +443,7 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 			}
 			err := db.Where("thread_id = ? AND resource_id = ? AND status = ?", thread.ID, res.ID, AccessApproved).First(&access).Error
 			if res.RequiresThread && err != nil {
-				c.JSON(403, gin.H{"error": fmt.Sprintf("%s doesn't have access to %s yet. The thread lead can request it; a lab admin signs it off.", thread.Name, res.Name)})
+				c.JSON(403, gin.H{"error": fmt.Sprintf("%s doesn't have access to %s yet. The thread lead can request it; a staff member signs it off.", thread.Name, res.Name)})
 				return
 			}
 		}
@@ -609,7 +609,7 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 			db.Model(&Booking{}).Where("resource_id = ? AND user_id = ? AND status = ? AND start_time < ? AND end_time > ? AND created_at < ?",
 				b.ResourceID, me.ID, BookingApproved, b.EndTime.Add(12*time.Hour), b.StartTime.Add(-12*time.Hour), b.StartTime).Count(&mine)
 			if mine == 0 {
-				c.JSON(403, gin.H{"error": "Only someone with their own booking on it that day, or a lab admin, can report a no-show"})
+				c.JSON(403, gin.H{"error": "Only someone with their own booking on it that day, or a staff member, can report a no-show"})
 				return
 			}
 		}

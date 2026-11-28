@@ -1021,14 +1021,14 @@
                                 <div class="alert alert-danger mt-2 mb-0" role="note">
                                     <div class="d-flex gap-2">
                                         <IconLock size={20} class="icon alert-icon flex-shrink-0" />
-                                        <div>Needs a lab admin's approval. <a href={loginUrl()}>Log in</a> to request it.</div>
+                                        <div>Needs approval from a staff member. <a href={loginUrl()}>Log in</a> to request it.</div>
                                     </div>
                                 </div>
                             {:else if needsApproval}
                                 <div class="alert alert-info mt-2 mb-0" role="note">
                                     <div class="d-flex gap-2">
                                         <IconClock size={20} class="icon alert-icon flex-shrink-0" />
-                                        <div>Needs a lab admin's approval. You'll get a notification.</div>
+                                        <div>Needs approval from a staff member. You'll get a notification.</div>
                                     </div>
                                 </div>
                             {/if}
@@ -1205,7 +1205,7 @@
                     </ol>
                 </div>
                 <div class="card-footer text-secondary small">
-                    Some items need a lab admin's approval first. Those can only be requested with an account.
+                    Some items need approval from a staff member first. Those can only be requested with an account.
                 </div>
             </div>
         </div>
@@ -1315,7 +1315,7 @@
 
                             <div class="col-12 col-md-auto">
                                 {#if itemCategory === 'missing'}
-                                    <div class="text-danger small">Marked missing by an admin. If you find it, tell lab staff.</div>
+                                    <div class="text-danger small">Marked missing. If you find it, tell a staff member.</div>
                                 {:else if itemCategory === 'returned'}
                                     <div class="text-success small"><IconCircleCheck size={16} class="icon me-1" />Returned</div>
                                 {:else if mine}
@@ -1640,7 +1640,7 @@
                             on the spool.
                         </li>
                         <li class="step-item">
-                            <strong>First few prints?</strong> Show your settings to a lab admin before
+                            <strong>First few prints?</strong> Show your settings to a staff member before
                             you start. A 30-second check can save a failed 10-hour print.
                         </li>
                         <li class="step-item">
@@ -1718,7 +1718,7 @@
                 <div class="card-body">
                     <p>
                         Stop the print on the printer's screen <strong>straight away</strong> and tell
-                        a lab admin if you see any of these. Anyone may stop a print that is going
+                        a staff member if you see any of these. Anyone may stop a print that is going
                         wrong. It is always better to stop early than to damage the printer.
                     </p>
                 </div>
@@ -1748,12 +1748,12 @@
                         <span class="avatar avatar-sm bg-red-lt flex-shrink-0"><IconCamera size={18} class="icon" /></span>
                         <div>
                             <div class="fw-medium">An error on the printer's screen</div>
-                            <div class="text-secondary">Take a photo of the error <em>before</em> clearing it, then tell an admin.</div>
+                            <div class="text-secondary">Take a photo of the error <em>before</em> clearing it, then tell a staff member.</div>
                         </div>
                     </div>
                     <div class="list-group-item d-flex gap-3 align-items-center">
                         <span class="avatar avatar-sm bg-secondary-lt flex-shrink-0"><IconUsers size={18} class="icon" /></span>
-                        <div>If you stop someone else's print, tell them or a lab admin.</div>
+                        <div>If you stop someone else's print, tell them or a staff member.</div>
                     </div>
                 </div>
             </section>
@@ -1786,7 +1786,7 @@
                                 <ol class="mb-0 ps-3">
                                     <li>On the screen, choose <em>Filament &gt; Unload</em>.</li>
                                     <li>Wait for the nozzle to heat up. Do not skip this.</li>
-                                    <li>Let the printer pull it back, then pull gently. If it resists, stop and ask an admin.</li>
+                                    <li>Let the printer pull it back, then pull gently. If it resists, stop and ask a staff member.</li>
                                     <li>Clip the end into the spool so it does not unwind for the next person.</li>
                                 </ol>
                             </div>
@@ -1828,7 +1828,7 @@
                         <li>Put your name in the file name. Every time.</li>
                         <li>Use the RRC presets. Do not change printer settings, calibration or firmware.</li>
                         <li>Ask before using filament that is not yours. If you are not sure whose it is, ask; do not assume it is lab stock.</li>
-                        <li>Do not cancel or remove someone else's print unless it is failing (see above). Otherwise ask an admin.</li>
+                        <li>Do not cancel or remove someone else's print unless it is failing (see above). Otherwise ask a staff member.</li>
                         <li>Do not start a long print and disappear without telling anyone.</li>
                         <li>Keep the printer area clean: clear purge blobs and supports, put tools back.</li>
                         <li>If you break something, say so. Hiding it costs the lab more.</li>
@@ -1843,19 +1843,19 @@
                 <div class="list-group list-group-flush">
                     <div class="list-group-item">
                         <div class="fw-medium">A printer shows Offline?</div>
-                        <div class="text-secondary">It is switched off or off the network. Tell an admin.</div>
+                        <div class="text-secondary">It is switched off or off the network. Tell a staff member.</div>
                     </div>
                     <div class="list-group-item">
                         <div class="fw-medium">Your print stopped and you do not know why?</div>
-                        <div class="text-secondary">An admin may have stopped it; the printer page shows who. Ask them.</div>
+                        <div class="text-secondary">A staff member may have stopped it; the printer page shows who. Ask them.</div>
                     </div>
                     <div class="list-group-item">
                         <div class="fw-medium">A printer says "Access code changed"?</div>
-                        <div class="text-secondary">Nothing you did. Tell an admin so they can update it.</div>
+                        <div class="text-secondary">Nothing you did. Tell a staff member so they can update it.</div>
                     </div>
                     <div class="list-group-item">
                         <div class="fw-medium">Your print is failing and you are not in the lab?</div>
-                        <div class="text-secondary">Message a lab admin. Admins can stop any print from the printer page.</div>
+                        <div class="text-secondary">Message a staff member. Staff can stop any print from the printer page.</div>
                     </div>
                 </div>
             </section>
@@ -1894,7 +1894,7 @@
                     <IconHelp size={20} class="icon alert-icon flex-shrink-0" />
                     <div>
                         <h4 class="alert-title">Need help?</h4>
-                        <div>Ask a lab admin. It is always better to stop and ask than to damage a printer.</div>
+                        <div>Ask a staff member. It is always better to stop and ask than to damage a printer.</div>
                     </div>
                 </div>
             </div>

@@ -161,7 +161,7 @@ func registerThreadRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.Ha
 			return t, false
 		}
 		if !canManageThread(currentUser(c), t) {
-			c.JSON(403, gin.H{"error": "Only the thread's lead or a lab admin can change it"})
+			c.JSON(403, gin.H{"error": "Only the thread's lead or a staff member can change it"})
 			return t, false
 		}
 		return t, true
@@ -313,7 +313,7 @@ func registerThreadRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.Ha
 		}
 		if access.Status == AccessPending {
 			notify(db, usersWithPerm(db, PermApproveMechBookings), fmt.Sprintf("%s asks for %s to use %s", me.Name, t.Name, res.Name), "/threads")
-			c.JSON(200, gin.H{"message": "Asked - a lab admin will sign it off"})
+			c.JSON(200, gin.H{"message": "Asked - a staff member will sign it off"})
 			return
 		}
 		c.JSON(200, gin.H{"message": t.Name + " can now book " + res.Name})

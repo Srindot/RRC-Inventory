@@ -271,7 +271,7 @@ func setupAccounts(db *gorm.DB) error {
 	if err != nil {
 		return err
 	}
-	if err := db.Create(&User{Name: login + " (Server Admin)", Email: login, Password: hash, GroupID: admins.ID, Status: UserActive}).Error; err != nil {
+	if err := db.Create(&User{Name: login, Email: login, Password: hash, GroupID: admins.ID, Status: UserActive}).Error; err != nil {
 		return err
 	}
 	log.Printf("Bootstrap server admin created: %s", login)
@@ -602,7 +602,7 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 		var group Group
 		db.First(&group, req.GroupID)
 		notify(db, usersWithPerm(db, PermApproveSignups), fmt.Sprintf("%s signed up as %s - approve or reject", req.Name, group.Name), "/admin?tab=signups")
-		c.JSON(201, gin.H{"message": "Account created. A lab admin will approve it soon."})
+		c.JSON(201, gin.H{"message": "Account created. A staff member will approve it soon."})
 	})
 
 	auth.POST("/login", func(c *gin.Context) {
@@ -649,7 +649,7 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 		accountLimits.succeed(email)
 		switch u.Status {
 		case UserPending:
-			c.JSON(403, gin.H{"error": "Your account is waiting for a lab admin to approve it"})
+			c.JSON(403, gin.H{"error": "Your account is waiting for a staff member to approve it"})
 			return
 		case UserDisabled:
 			c.JSON(403, gin.H{"error": "Your account has been disabled"})
@@ -758,7 +758,7 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 			}
 			if req.GroupID != nil {
 				if !slices.Contains(groupIDs, *req.GroupID) {
-					c.JSON(400, gin.H{"error": "Sign-ups can only go into Student, Intern or Prof - a server admin moves people into staff groups"})
+					c.JSON(400, gin.H{"error": "Sign-ups can only go into Student, Intern or Prof - other groups are set later from Users and groups"})
 					return
 				}
 				updates["group_id"] = *req.GroupID
@@ -770,7 +770,7 @@ func registerAccountRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionS
 			var granted int64
 			db.Model(&UserPermission{}).Where("user_id = ? AND allow = ?", id, true).Count(&granted)
 			if granted > 0 {
-				c.JSON(409, gin.H{"error": "This account has extra permissions set - a server admin needs to approve it"})
+				c.JSON(409, gin.H{"error": "This account has extra permissions set - a staff member needs to approve it"})
 				return
 			}
 		}
