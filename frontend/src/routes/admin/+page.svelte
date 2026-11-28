@@ -918,10 +918,18 @@
 
         try {
             // Both hops (to this server, then onto the printer) in one bar
-            const result = await sendPrintFile(printer, file, (p) => {
+            const progress = (p) => {
                 uploadProgress = p.percent;
                 uploadLabel = p.label;
-            });
+            };
+            let result = await sendPrintFile(printer, file, progress);
+
+            // Same name already on the card: admins may replace it
+            if (result.status === 409 && result.body.exists &&
+                confirm(`${file.name} is already on ${printer.name}. Replace it?`)) {
+                uploadProgress = 0;
+                result = await sendPrintFile(printer, file, progress, { overwrite: true });
+            }
 
             if (result.status === 401) {
                 clearSession();

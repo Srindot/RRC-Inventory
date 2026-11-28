@@ -285,7 +285,7 @@
         document.getElementById(`pick-${printer.id}`)?.click();
     }
 
-    async function uploadToPrinter(printer, file) {
+    async function uploadToPrinter(printer, file, overwrite = false) {
         if (uploading) return;
         if (!/\.(3mf|gcode)$/i.test(file.name)) {
             showError('Only .3mf and .gcode files can be sent to a printer', 6000);
@@ -301,10 +301,15 @@
         uploadLabel = '';
         sendResult = { ...sendResult, [printer.id]: null };
 
-        const result = await sendPrintFile(printer, file, (p) => {
-            uploadProgress = p.percent;
-            uploadLabel = p.label;
-        });
+        const result = await sendPrintFile(
+            printer,
+            file,
+            (p) => {
+                uploadProgress = p.percent;
+                uploadLabel = p.label;
+            },
+            { overwrite }
+        );
 
         uploading = '';
         uploadProgress = 0;
@@ -323,6 +328,18 @@
             // The session ended while the page was open
             user = null;
             fail('Your session expired. Send the file again.');
+        } else if (result.status === 409 && result.body.exists && !overwrite) {
+            if (!user) {
+                fail('A file with that name is already on this printer. Rename yours (for example add _v2), or log in to replace a file you sent.');
+                return;
+            }
+            const replace = await ask({
+                title: `Replace ${file.name}?`,
+                lines: [`A file with this name is already on ${printer.name}. Replacing it deletes the old one.`],
+                ok: 'Replace'
+            });
+            if (replace) uploadToPrinter(printer, file, true);
+            else fail('Not sent. Rename your file and send it again.');
         } else if (result.body.error) {
             fail(result.body.error);
         } else {

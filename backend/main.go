@@ -617,14 +617,28 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				c.JSON(403, gin.H{"error": "Your account is not allowed to send print files"})
 				return
 			}
-			if !loggedIn {
-				ip, now := c.ClientIP(), time.Now()
-				if anonUploadLimits.blocked(ip, now) {
-					c.JSON(429, gin.H{"error": "Too many files sent from this network. Try again in a few minutes."})
+			admin := loggedIn && me.can(PermManagePrinters)
+			if !admin {
+				key, now := "ip:"+c.ClientIP(), time.Now()
+				if loggedIn {
+					key = fmt.Sprintf("user:%d", me.ID)
+				}
+				if uploadLimits.blocked(key, now) {
+					c.JSON(429, gin.H{"error": "You have sent a lot of files in a short time. Wait a few minutes and try again."})
 					return
 				}
-				anonUploadLimits.fail(ip, now)
+				if files, err := printers.ListFiles(c.Param("id")); err == nil && len(files) >= maxFilesOnPrinter {
+					c.JSON(409, gin.H{"error": "This printer's storage is full. Ask the lab personnel to clear old files, or use another printer."})
+					return
+				}
+				uploadLimits.fail(key, now)
 			}
+			if !printers.BeginSend(c.Param("id")) {
+				c.JSON(409, gin.H{"error": "This printer is receiving another file right now. Try again in a minute."})
+				return
+			}
+			defer printers.EndSend(c.Param("id"))
+
 			file, err := c.FormFile("file")
 			if err != nil {
 				if bodyTooLarge(err) {
@@ -650,8 +664,38 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 			}
 			defer opened.Close()
 
-			name, err := printers.UploadFile(c.Param("id"), file.Filename, opened, file.Size)
+			// Replacing a file of the same name needs an account: your own
+			// file (sent from the website), or any file for printer admins.
+			overwrite := false
+			if c.PostForm("overwrite") == "true" {
+				if !loggedIn {
+					c.JSON(403, gin.H{"error": "Log in to replace a file that is already on the printer"})
+					return
+				}
+				if !admin {
+					safe, err := sanitizeUploadName(file.Filename)
+					if err != nil {
+						c.JSON(400, gin.H{"error": err.Error()})
+						return
+					}
+					var mine int64
+					db.Model(&PrintUpload{}).Where("printer_id = ? AND name_key = ? AND user_id = ?",
+						c.Param("id"), printNameKey(safe), me.ID).Count(&mine)
+					if mine == 0 {
+						c.JSON(403, gin.H{"error": "You can only replace files you sent yourself. Rename yours instead."})
+						return
+					}
+				}
+				overwrite = true
+			}
+
+			name, err := printers.SendFile(c.Param("id"), file.Filename, opened, file.Size, overwrite)
 			if err != nil {
+				if errors.Is(err, ErrFileExists) {
+					// The page offers to replace it (or to rename)
+					c.JSON(409, gin.H{"error": err.Error(), "exists": true})
+					return
+				}
 				c.JSON(400, gin.H{"error": err.Error()})
 				return
 			}

@@ -373,6 +373,32 @@ func (p *printer) setSend(sp SendProgress) {
 	p.mu.Unlock()
 }
 
+// BeginSend claims the printer for one incoming file. Only one file is sent
+// to a printer at a time: a second FTPS transfer onto the same card only
+// slows both down, and lets a burst of sends pile up on one machine.
+// It reports false while another send is under way. Call EndSend after.
+func (m *PrinterManager) BeginSend(id string) bool {
+	p, ok := m.byID[id]
+	if !ok {
+		return true // unknown printers fail later with a clear error
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sendBusy {
+		return false
+	}
+	p.sendBusy = true
+	return true
+}
+
+func (m *PrinterManager) EndSend(id string) {
+	if p, ok := m.byID[id]; ok {
+		p.mu.Lock()
+		p.sendBusy = false
+		p.mu.Unlock()
+	}
+}
+
 func (m *PrinterManager) SendProgress(id string) (SendProgress, bool) {
 	p, ok := m.byID[id]
 	if !ok {
@@ -408,12 +434,21 @@ func (p *printer) removePartial(name string) {
 // we got, however little that was.
 //
 // A file already on the printer under the same name is never replaced; that
-// returns an error wrapping ErrFileExists.
+// returns an error wrapping ErrFileExists. ReplaceFile is the same, but
+// replaces it.
 func (p *printer) UploadFile(name string, contents io.Reader, expected int64) error {
+	return p.sendFile(name, contents, expected, false)
+}
+
+func (p *printer) ReplaceFile(name string, contents io.Reader, expected int64) error {
+	return p.sendFile(name, contents, expected, true)
+}
+
+func (p *printer) sendFile(name string, contents io.Reader, expected int64, overwrite bool) error {
 	// Whatever happens, the listing may have changed
 	defer p.invalidateFiles()
 
-	partial, err := p.uploadFile(name, contents, expected)
+	partial, err := p.uploadFile(name, contents, expected, overwrite)
 	if partial {
 		// Done here, after the failed session has given its slot back
 		p.removePartial(name)
@@ -424,7 +459,7 @@ func (p *printer) UploadFile(name string, contents io.Reader, expected int64) er
 // uploadFile does the transfer on one session. partial reports that something
 // may have been left on the card under name and needs clearing on a fresh
 // connection, since this one is in an unknown state.
-func (p *printer) uploadFile(name string, contents io.Reader, expected int64) (partial bool, err error) {
+func (p *printer) uploadFile(name string, contents io.Reader, expected int64, overwrite bool) (partial bool, err error) {
 	conn, err := p.connectFTP()
 	if err != nil {
 		return false, err
@@ -437,6 +472,12 @@ func (p *printer) uploadFile(name string, contents io.Reader, expected int64) (p
 	}
 	for _, entry := range entries {
 		if entry.Type == ftp.EntryTypeFile && strings.EqualFold(entry.Name, name) {
+			if overwrite {
+				if err := conn.Delete(entry.Name); err != nil {
+					return false, fmt.Errorf("could not replace %s on the printer: %w", entry.Name, err)
+				}
+				continue
+			}
 			return false, fmt.Errorf("%w (%s) - rename yours or delete the old one first",
 				ErrFileExists, entry.Name)
 		}
@@ -755,6 +796,11 @@ func (p *printer) isPrinting(name string) bool {
 // --- manager wrappers ---------------------------------------------------
 
 func (m *PrinterManager) UploadFile(id, name string, contents io.Reader, expected int64) (string, error) {
+	return m.SendFile(id, name, contents, expected, false)
+}
+
+// SendFile is UploadFile, optionally replacing a file of the same name.
+func (m *PrinterManager) SendFile(id, name string, contents io.Reader, expected int64, overwrite bool) (string, error) {
 	p, ok := m.byID[id]
 	if !ok {
 		return "", fmt.Errorf("unknown printer")
@@ -770,7 +816,7 @@ func (m *PrinterManager) UploadFile(id, name string, contents io.Reader, expecte
 			"%s is printing right now - rename your file or wait for it to finish", safe)
 	}
 
-	if err := p.UploadFile(safe, contents, expected); err != nil {
+	if err := p.sendFile(safe, contents, expected, overwrite); err != nil {
 		return "", err
 	}
 	return safe, nil

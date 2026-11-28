@@ -143,8 +143,13 @@ func userBlock(db *gorm.DB, userID uint, now time.Time) string {
 // form cannot be used to flood the loan list.
 var anonBorrowLimits = newLoginLimiter()
 
-// Print files sent without an account, per network (see main.go).
-var anonUploadLimits = newLoginLimiter()
+// Print files sent per network (no account) or per account, so nobody can
+// flood the printers' cards (see main.go). Printer admins are exempt.
+var uploadLimits = newLoginLimiter()
+
+// A printer's card holding this many files takes no more from anyone but
+// printer admins, until somebody clears it.
+const maxFilesOnPrinter = 100
 
 // anonymousBorrower reads and checks the name and phone a borrow without an
 // account is made with. The phone is what they return the item with.

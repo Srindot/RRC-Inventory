@@ -5,14 +5,16 @@
 //
 // sendPrintFile reports one bar across both hops through onProgress:
 //   { percent: 0-100 (never goes down), label: what is happening }
-// and resolves with { status, body } from the upload request.
+// and resolves with { status, body } from the upload request. A 409 with
+// body.exists means a file of that name is already there; send again with
+// { overwrite: true } to replace it (needs an account, see backend).
 
 import { getToken } from '$lib/auth.js';
 
 // The first hop is quick, so it gets the first fifth of the bar
 const UPLOAD_SHARE = 20;
 
-export function sendPrintFile(printer, file, onProgress = () => {}) {
+export function sendPrintFile(printer, file, onProgress = () => {}, { overwrite = false } = {}) {
     let shown = 0;
     const report = (percent, label) => {
         shown = Math.max(shown, Math.min(100, Math.round(percent)));
@@ -23,6 +25,7 @@ export function sendPrintFile(printer, file, onProgress = () => {}) {
 
     return new Promise((resolve) => {
         const form = new FormData();
+        if (overwrite) form.append('overwrite', 'true');
         form.append('file', file);
 
         let polling = null;
