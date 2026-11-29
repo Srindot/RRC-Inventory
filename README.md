@@ -211,7 +211,7 @@ list, and can send a sliced file (without an account: at most 10 files per 15
 minutes per network). The controls (light, pause, resume, stop, start, delete)
 need an account with printer admin rights. Who sent a print is shown only to
 people who are logged in. A printer takes one file at a time and refuses new
-ones from non-admins once it holds 100 files; logged-in users may replace a
+ones from non-admins once it holds 500 files; logged-in users may replace a
 file of the same name that they sent themselves.
 The page stops polling while its tab is hidden.
 

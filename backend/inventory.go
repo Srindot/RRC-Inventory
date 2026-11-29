@@ -184,7 +184,7 @@ var uploadLimits = newLoginLimiter()
 
 // A printer's card holding this many files takes no more from anyone but
 // printer admins, until somebody clears it.
-const maxFilesOnPrinter = 100
+const maxFilesOnPrinter = 500
 
 // anonymousBorrower reads and checks the name and phone a borrow without an
 // account is made with. The phone is what they return the item with.

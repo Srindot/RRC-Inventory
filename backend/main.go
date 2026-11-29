@@ -741,7 +741,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 					return
 				}
 				if files, err := printers.ListFiles(c.Param("id")); err == nil && len(files) >= maxFilesOnPrinter {
-					c.JSON(409, gin.H{"error": "This printer's storage is full. Ask the lab personnel to clear old files, or use another printer."})
+					c.JSON(409, gin.H{"error": fmt.Sprintf("This printer already holds %d files. Ask a staff member to clear old ones, or use another printer.", len(files))})
 					return
 				}
 				uploadLimits.fail(key, now)
