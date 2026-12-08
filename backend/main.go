@@ -394,6 +394,34 @@ type Item struct {
 	// When the custodian last answered "can't find it", so a repeat answer
 	// in the same monthly check does not notify everyone again.
 	MissingReportedAt *time.Time `json:"missing_reported_at"`
+
+	// --- Catalogue fields (catalogue_models.go has the constants and helpers) ---
+
+	// AssetTag is the label on the item, "RRC-0142". Every item gets one
+	// (Item.BeforeCreate, backfillAssetTags); NULL only for a moment on rows
+	// from before tags existed, so the unique index never trips over blanks.
+	AssetTag     *string `json:"asset_tag" gorm:"uniqueIndex"`
+	Kind         string  `json:"kind" gorm:"not null;default:'equipment'"` // ItemKindEquipment, ItemKindConsumable
+	Category     string  `json:"category" gorm:"index"`
+	LocationID   *uint   `json:"location_id" gorm:"index"`                 // where it lives (Location); HomeLab stays for old rows
+	Status       string  `json:"status" gorm:"not null;default:'working'"` // ItemWorking, ItemNeedsRepair, ItemOutOfService, ItemRetired
+	SerialNumber string  `json:"serial_number"`
+	Manufacturer string  `json:"manufacturer"`
+	ModelNumber  string  `json:"model_number"`
+	// PurchaseCostPaise is the price in paise (1 rupee = 100 paise), an
+	// integer so sums never pick up float rounding. 0 means unknown.
+	PurchaseCostPaise int64      `json:"purchase_cost_paise" gorm:"not null;default:0"`
+	PurchaseDate      *time.Time `json:"purchase_date" gorm:"type:date"`
+	FundingSource     string     `json:"funding_source"` // grant or budget it was bought from
+	PhotoFilename     string     `json:"photo_filename"` // in ./uploads, like loan photos
+	// Consumables only: stock is counted in Unit ("pcs", "m", "g"), whole
+	// numbers, so pick a unit small enough (g rather than kg).
+	Unit         string `json:"unit"`
+	StockLevel   int    `json:"stock_level" gorm:"not null;default:0"`
+	ReorderLevel int    `json:"reorder_level" gorm:"not null;default:0"` // at or below this it is low on stock; 0 = no alert
+	// RequiresTrainingID is the training someone must hold (and not have let
+	// expire) to borrow or use this item. nil = no training needed.
+	RequiresTrainingID *uint `json:"requires_training_id" gorm:"index"`
 }
 
 // Admin is the pre-accounts admin table, read only by setupAccounts to carry
@@ -534,7 +562,8 @@ func main() {
 	}
 	if err := db.AutoMigrate(&Item{}, &Loan{}, &Admin{}, &Booking{}, &PrinterCredential{}, &PrintJob{}, &PrintUpload{},
 		&User{}, &Group{}, &GroupPermission{}, &UserPermission{}, &Session{},
-		&Resource{}, &Notification{}, &Thread{}, &ThreadMember{}, &ThreadResource{}, &PermRollout{}, &PaperJob{}); err != nil {
+		&Resource{}, &Notification{}, &Thread{}, &ThreadMember{}, &ThreadResource{}, &PermRollout{}, &PaperJob{},
+		&Location{}, &ItemEvent{}); err != nil {
 		log.Fatalf("database migration failed: %v", err)
 	}
 
@@ -570,6 +599,9 @@ func main() {
 	}
 	if err := setupInventory(db); err != nil {
 		log.Fatalf("failed to set up inventory: %v", err)
+	}
+	if err := backfillAssetTags(db); err != nil {
+		log.Fatalf("failed to give items asset tags: %v", err)
 	}
 	go runReminders(db)
 
@@ -984,9 +1016,13 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 						return err
 					}
 					// A new date gets its own reminders.
-					return tx.Model(&loan).Updates(map[string]interface{}{
+					if err := tx.Model(&loan).Updates(map[string]interface{}{
 						"expected_return_date": newDate, "due_reminder_sent": false, "overdue_reminder_sent": false,
-					}).Error
+					}).Error; err != nil {
+						return err
+					}
+					me := currentUser(c)
+					return logLoanEvent(tx, loan, actorFor(me), EventExtended, fmt.Sprintf("%s extended %s's loan to %s", me.Name, loan.BorrowerName, newDate), 0)
 				})
 				if badDate != nil {
 					c.JSON(400, gin.H{"error": badDate.Error()})
@@ -1038,6 +1074,8 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 					c.JSON(409, gin.H{"error": "That loan just changed - reload and try again"})
 					return
 				}
+				me := currentUser(c)
+				logOrWarn(logLoanEvent(db, loan, actorFor(me), EventMissing, fmt.Sprintf("%s marked it missing (was with %s)", me.Name, loan.BorrowerName), 0))
 
 				c.JSON(200, gin.H{"message": "Item marked as missing"})
 			})
@@ -1071,7 +1109,10 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 						return errStaleLoan
 					}
 					loan.Purpose = strings.TrimSpace(loan.Purpose + " · found by " + me.Name)
-					return markReturned(tx, &loan)
+					if err := markReturned(tx, &loan); err != nil {
+						return err
+					}
+					return logLoanEvent(tx, loan, actorFor(me), EventFound, me.Name+" found it; back in the lab", loan.QuantityBorrowed)
 				})
 				if errors.Is(err, errStaleLoan) {
 					c.JSON(409, gin.H{"error": "That loan just changed - reload and try again"})

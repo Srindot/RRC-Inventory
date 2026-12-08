@@ -1,4 +1,5 @@
 <script>
+    import PageHeader from '$lib/ui/PageHeader.svelte';
     import { onMount, onDestroy } from 'svelte';
     import { cameraFeed } from '$lib/camera.js';
     import { api, can, getUser, refreshUser } from '$lib/auth.js';
@@ -965,21 +966,12 @@
 
 <svelte:window on:keydown={onKey} />
 
-<div class="page-header d-print-none mt-0 mb-3">
-    <div class="row g-2 align-items-center">
-        <div class="col">
-            <div class="page-pretitle">Lab equipment</div>
-            <h2 class="page-title">3D Printers</h2>
-            <div class="text-secondary mt-1">Live status of the lab's Bambu Lab P1S printers</div>
-        </div>
-        <div class="col-12 col-sm-auto">
-            <a href="/?view=printer-guide" class="btn btn-outline-primary w-100">
-                <IconBook size={18} class="icon" />
-                How to print
-            </a>
-        </div>
-    </div>
-</div>
+<PageHeader page="printers" subtitle="Live status of the lab's Bambu Lab P1S printers.">
+    <a slot="actions" href="/?view=printer-guide" class="btn btn-outline-primary w-100">
+        <IconBook size={18} class="icon" />
+        How to print
+    </a>
+</PageHeader>
 
 {#if error}
     <div class="toast-msg error" role="status">{error}</div>

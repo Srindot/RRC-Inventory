@@ -262,7 +262,12 @@ func setupInventory(db *gorm.DB) error {
 			err := db.Where("name_key = ?", key).First(&item).Error
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				item = Item{Name: strings.TrimSpace(l.ItemName), NameKey: key, HomeLab: l.LabLocation}
-				err = db.Create(&item).Error
+				err = db.Transaction(func(tx *gorm.DB) error {
+					if err := tx.Create(&item).Error; err != nil {
+						return err
+					}
+					return logItemEvent(tx, item.ID, systemActor, EventCreated, "Added to the catalogue from an old loan", 0)
+				})
 			}
 			if err != nil {
 				return err
@@ -443,6 +448,7 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			return
 		}
 		borrowerName, borrowerPhone := me.Name, me.Phone
+		actor := actorFor(me)
 		if loggedIn {
 			if reason := userBlock(db, me.ID, time.Now()); reason != "" {
 				c.JSON(403, gin.H{"error": reason})
@@ -454,6 +460,7 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 				c.JSON(400, gin.H{"error": err.Error()})
 				return
 			}
+			actor = actorNamed(borrowerName)
 			if reason := phoneBlock(db, borrowerPhone, time.Now()); reason != "" {
 				c.JSON(403, gin.H{"error": reason})
 				return
@@ -504,6 +511,9 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 				if err := tx.Create(&item).Error; err != nil {
 					return err
 				}
+				if err := logItemEvent(tx, item.ID, actor, EventCreated, "Added to the catalogue while borrowing it", 0); err != nil {
+					return err
+				}
 			}
 			if item.Tracked && !req.Accept {
 				return httpError{400, item.Name + " is a tracked item: tick that you take responsibility for it", nil}
@@ -544,7 +554,13 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 				now := time.Now()
 				loan.AcceptedAt = &now
 			}
-			return tx.Create(&loan).Error
+			if err := tx.Create(&loan).Error; err != nil {
+				return err
+			}
+			if status == LoanPending {
+				return logLoanEvent(tx, loan, actor, EventRequested, fmt.Sprintf("%s asked to borrow %d, until %s", borrowerName, loan.QuantityBorrowed, loan.ExpectedReturnDate), 0)
+			}
+			return logLoanEvent(tx, loan, actor, EventBorrowed, fmt.Sprintf("%s borrowed %d, due %s", borrowerName, loan.QuantityBorrowed, loan.ExpectedReturnDate), -loan.QuantityBorrowed)
 		})
 		if err != nil {
 			if photo != "" {
@@ -599,7 +615,10 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 					// A request taken back never left the lab: it is
 					// withdrawn, not returned, so history stays truthful.
 					withdrawn = true
-					return tx.Model(&loan).Update("status", LoanWithdrawn).Error
+					if err := tx.Model(&loan).Update("status", LoanWithdrawn).Error; err != nil {
+						return err
+					}
+					return logLoanEvent(tx, loan, actorFor(me), EventWithdrawn, me.Name+" withdrew the request", 0)
 				}
 				if loan.Status != LoanActive {
 					return checkReturn(loan, "")
@@ -607,7 +626,17 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			} else if err := checkReturn(loan, req.Phone); err != nil {
 				return err
 			}
-			return markReturned(tx, &loan)
+			if err := markReturned(tx, &loan); err != nil {
+				return err
+			}
+			actor, detail := actorNamed(loan.BorrowerName), loan.BorrowerName+" returned it"
+			if loggedIn {
+				actor = actorFor(me)
+				if !ownedBy(loan.UserID, me.ID) {
+					detail = fmt.Sprintf("%s returned it for %s", me.Name, loan.BorrowerName)
+				}
+			}
+			return logLoanEvent(tx, loan, actor, EventReturned, detail, loan.QuantityBorrowed)
 		})
 		switch {
 		case err == nil && withdrawn:
@@ -689,8 +718,11 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 				}
 			}
 			if direct {
-				mine, err = transferLoan(tx, &previous, me.User, qty)
-				return err
+				from := previous.BorrowerName
+				if mine, err = transferLoan(tx, &previous, me.User, qty); err != nil {
+					return err
+				}
+				return logLoanEvent(tx, mine, actorFor(me), EventHandedOver, fmt.Sprintf("%d handed from %s to %s", qty, from, me.Name), 0)
 			}
 			// Ask the holder. One open request per person per loan; asking
 			// again replaces it without notifying the holder a second time.
@@ -791,8 +823,12 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			if reason := userBlock(tx, receiver.ID, now); reason != "" {
 				return loanUserError(request.ToName + " can't take on loans right now (an overdue loan or missed bookings)")
 			}
+			from := loan.BorrowerName
 			var err error
 			if mine, err = transferLoan(tx, &loan, receiver, request.Quantity); err != nil {
+				return err
+			}
+			if err := logLoanEvent(tx, mine, actorFor(me), EventHandedOver, fmt.Sprintf("%d handed from %s to %s", request.Quantity, from, receiver.Name), 0); err != nil {
 				return err
 			}
 			return tx.Model(&request).Updates(map[string]interface{}{"status": HandoverConfirmed, "decided_at": now}).Error
@@ -856,6 +892,9 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 				return
 			}
 			msg = "Extended to " + due
+			if err == nil {
+				logOrWarn(logLoanEvent(db, loan, actorFor(me), EventExtended, me.Name+" is still using it: due "+due, 0))
+			}
 			if loan.Extensions+1 == maxSelfExtends {
 				msg += ". That was the last extension you can give yourself - after this, ask a staff member."
 				notify(db, usersWithPerm(db, PermManageInventory), fmt.Sprintf("%s has extended %s %d times - any further extension is up to you", me.Name, loan.ItemName, maxSelfExtends), "/admin?tab=history")
@@ -869,7 +908,10 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 				if loan.Status != LoanActive {
 					return errReturnNotActive
 				}
-				return markReturned(tx, &loan)
+				if err := markReturned(tx, &loan); err != nil {
+					return err
+				}
+				return logLoanEvent(tx, loan, actorFor(me), EventReturned, me.Name+" returned it (answering an overdue notice)", loan.QuantityBorrowed)
 			})
 			msg = "Marked as returned"
 		case "lost":
@@ -881,6 +923,9 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 				return
 			}
 			msg = "Thanks for saying - it's marked missing"
+			if err == nil {
+				logOrWarn(logLoanEvent(db, loan, actorFor(me), EventMissing, me.Name+" reported it lost", 0))
+			}
 			notify(db, usersWithPerm(db, PermManageInventory), fmt.Sprintf("%s reported %s as lost", me.Name, loan.ItemName), "/admin?tab=missing")
 		default:
 			c.JSON(400, gin.H{"error": "Answer extend, returned or lost"})
@@ -903,13 +948,30 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			return
 		}
 		issue := strings.TrimSpace(req.Issue)
+		me := currentUser(c)
 		by := ""
 		if issue != "" {
-			by = currentUser(c).Name
+			by = me.Name
 		}
-		res := db.Model(&Item{}).Where("id = ?", c.Param("id")).Updates(map[string]interface{}{"issue": issue, "issue_reported_by": by})
-		if res.Error != nil || res.RowsAffected == 0 {
+		var item Item
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.First(&item, "id = ?", c.Param("id")).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&item).Updates(map[string]interface{}{"issue": issue, "issue_reported_by": by}).Error; err != nil {
+				return err
+			}
+			if issue == "" {
+				return logItemEvent(tx, item.ID, actorFor(me), EventIssueCleared, me.Name+" cleared the reported problem", 0)
+			}
+			return logItemEvent(tx, item.ID, actorFor(me), EventIssueReported, issue, 0)
+		})
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(404, gin.H{"error": "Item not found"})
+			return
+		}
+		if err != nil {
+			c.JSON(500, gin.H{"error": "Failed to save"})
 			return
 		}
 		c.JSON(200, gin.H{"message": "Saved"})
@@ -935,12 +997,14 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 		switch req.Answer {
 		case "yes":
 			db.Model(&item).Updates(map[string]interface{}{"last_verified_at": now, "missing_reported_at": nil})
+			logOrWarn(logItemEvent(db, item.ID, actorFor(me), EventVerified, me.Name+" confirmed it is where the system says", 0))
 		case "no":
 			if missingReportedThisCycle(item, now) {
 				c.JSON(200, gin.H{"message": "Already reported - the inventory managers know"})
 				return
 			}
 			db.Model(&item).Update("missing_reported_at", now)
+			logOrWarn(logItemEvent(db, item.ID, actorFor(me), EventMissing, me.Name+" could not find it where the system says", 0))
 			notify(db, usersWithPerm(db, PermManageInventory), fmt.Sprintf("%s could not find %s where the system says it is", me.Name, item.Name), "/admin?tab=items")
 		default:
 			c.JSON(400, gin.H{"error": "Answer yes or no"})
@@ -987,13 +1051,26 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 		}
 		// Still pending? The borrower may have withdrawn it, or another
 		// approver got there first.
-		upd := db.Model(&Loan{}).Where("id = ? AND status = ?", loan.ID, LoanPending).Updates(updates)
-		if upd.Error != nil {
-			c.JSON(500, gin.H{"error": "Failed to save"})
+		errHandled := errors.New("already handled")
+		err := db.Transaction(func(tx *gorm.DB) error {
+			upd := tx.Model(&Loan{}).Where("id = ? AND status = ?", loan.ID, LoanPending).Updates(updates)
+			if upd.Error != nil {
+				return upd.Error
+			}
+			if upd.RowsAffected == 0 {
+				return errHandled
+			}
+			if decision == "reject" {
+				return logLoanEvent(tx, loan, actorFor(me), EventDeclined, fmt.Sprintf("%s declined %s's request", me.Name, loan.BorrowerName), 0)
+			}
+			return logLoanEvent(tx, loan, actorFor(me), EventApproved, fmt.Sprintf("%s approved %s's request: %d out, due %s", me.Name, loan.BorrowerName, loan.QuantityBorrowed, loan.ExpectedReturnDate), -loan.QuantityBorrowed)
+		})
+		if errors.Is(err, errHandled) {
+			c.JSON(409, gin.H{"error": "That request was already handled or withdrawn"})
 			return
 		}
-		if upd.RowsAffected == 0 {
-			c.JSON(409, gin.H{"error": "That request was already handled or withdrawn"})
+		if err != nil {
+			c.JSON(500, gin.H{"error": "Failed to save"})
 			return
 		}
 		if loan.UserID != nil {
@@ -1048,17 +1125,33 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			// Taking back its own old name: the alias is no longer needed.
 			db.Delete(&alias)
 		}
-		err := db.Model(&item).Updates(map[string]interface{}{
-			"name": req.Name, "name_key": itemKey(req.Name), "home_lab": strings.TrimSpace(req.HomeLab),
-			"total_quantity": req.TotalQuantity, "tracked": req.Tracked, "custodian_id": req.CustodianID,
-			"lab_only": req.LabOnly, "needs_approval": req.NeedsApproval, "notes": strings.TrimSpace(req.Notes),
-		}).Error
+		before, edited := item, item // Updates below writes into item
+		edited.Name, edited.HomeLab, edited.TotalQuantity = req.Name, strings.TrimSpace(req.HomeLab), req.TotalQuantity
+		edited.Tracked, edited.CustodianID, edited.LabOnly = req.Tracked, req.CustodianID, req.LabOnly
+		edited.NeedsApproval, edited.Notes = req.NeedsApproval, strings.TrimSpace(req.Notes)
+		me := currentUser(c)
+		err := db.Transaction(func(tx *gorm.DB) error {
+			err := tx.Model(&item).Updates(map[string]interface{}{
+				"name": edited.Name, "name_key": itemKey(edited.Name), "home_lab": edited.HomeLab,
+				"total_quantity": edited.TotalQuantity, "tracked": edited.Tracked, "custodian_id": edited.CustodianID,
+				"lab_only": edited.LabOnly, "needs_approval": edited.NeedsApproval, "notes": edited.Notes,
+			}).Error
+			if err != nil {
+				return err
+			}
+			// Loans keep the item's name for history and search.
+			if err := tx.Model(&Loan{}).Where("item_id = ?", item.ID).Update("item_name", req.Name).Error; err != nil {
+				return err
+			}
+			if changes := itemChanges(before, edited); changes != "" {
+				return logItemEvent(tx, item.ID, actorFor(me), EventEdited, changes, 0)
+			}
+			return nil
+		})
 		if err != nil {
 			c.JSON(500, gin.H{"error": "Failed to save"})
 			return
 		}
-		// Loans keep the item's name for history and search.
-		db.Model(&Loan{}).Where("item_id = ?", item.ID).Update("item_name", req.Name)
 		c.JSON(200, gin.H{"message": "Saved"})
 	})
 
@@ -1080,7 +1173,15 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			c.JSON(400, gin.H{"error": "Pick a different item to merge into"})
 			return
 		}
+		me := currentUser(c)
 		err := db.Transaction(func(tx *gorm.DB) error {
+			// The duplicate's history becomes part of the item it joins.
+			if err := tx.Model(&ItemEvent{}).Where("item_id = ?", from.ID).Update("item_id", into.ID).Error; err != nil {
+				return err
+			}
+			if err := logItemEvent(tx, into.ID, actorFor(me), EventMerged, fmt.Sprintf("%s merged %s (%s) into this item", me.Name, from.Name, tagOf(from)), 0); err != nil {
+				return err
+			}
 			if err := tx.Model(&Loan{}).Where("item_id = ?", from.ID).
 				Updates(map[string]interface{}{"item_id": into.ID, "item_name": into.Name}).Error; err != nil {
 				return err
@@ -1119,7 +1220,19 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			c.JSON(409, gin.H{"error": "Someone still has this item - it can be deleted once it's back"})
 			return
 		}
-		if err := db.Delete(&Item{}, "id = ?", c.Param("id")).Error; err != nil {
+		var item Item
+		if err := db.First(&item, "id = ?", c.Param("id")).Error; err != nil {
+			c.JSON(404, gin.H{"error": "Item not found"})
+			return
+		}
+		me := currentUser(c)
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := logItemEvent(tx, item.ID, actorFor(me), EventDeleted, me.Name+" deleted it from the catalogue", 0); err != nil {
+				return err
+			}
+			return tx.Delete(&item).Error
+		})
+		if err != nil {
 			c.JSON(500, gin.H{"error": "Failed to delete"})
 			return
 		}
@@ -1262,4 +1375,46 @@ func requestUser(db *gorm.DB, sessions *sessionStore, c *gin.Context) (authUser,
 		return authUser{}, false
 	}
 	return loadAuthUser(db, u), true
+}
+
+// tagOf is the item's asset tag, or "no tag".
+func tagOf(item Item) string {
+	if item.AssetTag == nil || *item.AssetTag == "" {
+		return "no tag"
+	}
+	return *item.AssetTag
+}
+
+// itemChanges describes what an edit changed, for the item's history:
+// "name: Drill → Cordless drill; total quantity: 1 → 2". Empty if nothing did.
+func itemChanges(before, after Item) string {
+	var parts []string
+	add := func(field string, a, b interface{}) {
+		if fmt.Sprint(a) != fmt.Sprint(b) {
+			parts = append(parts, fmt.Sprintf("%s: %v → %v", field, a, b))
+		}
+	}
+	shown := func(s string) string {
+		if s == "" {
+			return "(none)"
+		}
+		return s
+	}
+	custodian := func(id *uint) string {
+		if id == nil {
+			return "(none)"
+		}
+		return fmt.Sprintf("account %d", *id)
+	}
+	add("name", before.Name, after.Name)
+	add("home lab", shown(before.HomeLab), shown(after.HomeLab))
+	add("total quantity", before.TotalQuantity, after.TotalQuantity)
+	add("tracked", before.Tracked, after.Tracked)
+	add("custodian", custodian(before.CustodianID), custodian(after.CustodianID))
+	add("lab only", before.LabOnly, after.LabOnly)
+	add("needs approval", before.NeedsApproval, after.NeedsApproval)
+	if before.Notes != after.Notes {
+		parts = append(parts, "notes changed")
+	}
+	return strings.Join(parts, "; ")
 }

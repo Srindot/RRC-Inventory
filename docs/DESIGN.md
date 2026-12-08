@@ -1,5 +1,11 @@
 # Design guide
 
+> Parts of this guide predate the move to Tabler: `Icon.svelte`, `.page-head`,
+> the `--bg`/`--card` tokens and "sentence case everywhere" are out of date.
+> For wording, page structure and the shared components, follow
+> [STYLE.md](STYLE.md); the colour principles and the "Don't" list below
+> still hold.
+
 The site should look like a calm, professional tool, not a demo. The frame is
 the lab's original design: the RRC logo and name across the top, a home page of
 large tiles ("What would you like to do?"), and a "Back to Home" link on every

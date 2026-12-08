@@ -1,4 +1,5 @@
 <script>
+    import PageHeader from '$lib/ui/PageHeader.svelte';
     import { onMount, onDestroy } from 'svelte';
     import { api, can, getUser, refreshUser } from '$lib/auth.js';
     import IconPrinter from '@tabler/icons-svelte-runes/icons/printer';
@@ -297,17 +298,11 @@
 
 <svelte:window on:keydown={onKey} />
 
-<div class="page-header d-print-none mt-0 mb-3">
-    <div class="row g-2 align-items-center">
-        <div class="col">
-            <div class="page-pretitle">Lab equipment</div>
-            <h2 class="page-title">Paper Printer</h2>
-            <div class="text-secondary mt-1">
-                Print documents on {status?.name || "the lab's printer"}{status?.model ? ` (${status.model})` : ''}
-            </div>
-        </div>
-    </div>
-</div>
+<PageHeader page="paper">
+    <svelte:fragment slot="subtitle">
+        Print documents on {status?.name || "the lab's printer"}{status?.model ? ` (${status.model})` : ''}.
+    </svelte:fragment>
+</PageHeader>
 
 {#if error}
     <div class="toast-msg error" role="status">{error}</div>

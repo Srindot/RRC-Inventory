@@ -2,6 +2,7 @@
     // Research threads: a prof's project, its members, and the robots a lab
     // admin has signed off for it. Members book those robots for the thread.
     // The server decides who may change what; the page hides what it'd refuse.
+    import PageHeader from '$lib/ui/PageHeader.svelte';
     import { onMount } from 'svelte';
     import { api, can, getUser, loginUrl, refreshUser } from '$lib/auth.js';
     import { hueFor } from '$lib/palette.js';
@@ -160,18 +161,9 @@
 
 <svelte:head><title>Research Threads · RRC</title></svelte:head>
 
-<div class="page-header d-print-none mb-3">
-    <div class="row g-3 align-items-center">
-        <div class="col-12 col-md">
-            <div class="page-pretitle">Projects</div>
-            <h2 class="page-title">Research threads</h2>
-            <div class="text-secondary mt-1">A thread is a project. Its members book the robots a staff member has signed off for it.</div>
-        </div>
-        <div class="col-12 col-md-auto">
-            <a class="btn btn-primary w-100" href="/mechlab"><IconRobot size={18} class="icon" />Book a robot</a>
-        </div>
-    </div>
-</div>
+<PageHeader page="threads" subtitle="A thread is a project. Its members book the robots a staff member has signed off for it.">
+    <a slot="actions" class="btn btn-primary w-100" href="/mechlab"><IconRobot size={18} class="icon" />Book a robot</a>
+</PageHeader>
 
 {#if message}<div class="toast-msg {messageType}" role="status">{message}</div>{/if}
 

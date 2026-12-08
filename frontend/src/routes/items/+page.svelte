@@ -3,9 +3,12 @@
     // problem. People keep it accurate as they go - handing gear on, flagging
     // issues - so nobody has to run a stocktake.
     import { onMount } from 'svelte';
+    import { browser } from '$app/environment';
+    import { page } from '$app/stores';
     import { api, can, getUser, loginUrl, refreshUser } from '$lib/auth.js';
     import { handoverRequest } from '$lib/handover.js';
     import { LAB } from '$lib/palette.js';
+    import PageHeader from '$lib/ui/PageHeader.svelte';
     import IconBorrow from '@tabler/icons-svelte-runes/icons/package-export';
     import IconOut from '@tabler/icons-svelte-runes/icons/arrow-up-right';
     import IconHourglass from '@tabler/icons-svelte-runes/icons/hourglass';
@@ -50,10 +53,15 @@
         if (show_ === 'out' && outOf(i) === 0) return false;
         if (show_ === 'issues' && !i.issue) return false;
         return !q || (i.name || '').toLowerCase().includes(q) || (i.home_lab || '').toLowerCase().includes(q) ||
+               (i.asset_tag || '').toLowerCase().includes(q) ||
                (i.notes || '').toLowerCase().includes(q) ||
                i.out.some((l) => (l.borrower_name || '').toLowerCase().includes(q));
     });
     $: filtered = query.trim() || labFilter || show_ !== 'all';
+
+    // /items?q=<text> opens the list already searched (quick jump links here)
+    $: urlQuery = browser ? $page.url.searchParams.get('q') : null;
+    $: if (urlQuery !== null) query = urlQuery;
 
     onMount(async () => {
         user = getUser();
@@ -141,7 +149,7 @@
     const since = (d) => new Date(d).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 </script>
 
-<svelte:head><title>What's in the Lab · RRC</title></svelte:head>
+<svelte:head><title>Inventory · RRC</title></svelte:head>
 
 {#snippet labDot(lab)}
     <span class="status-dot flex-shrink-0" style="background: {LAB[lab] || 'var(--tblr-tertiary-color)'}"></span>
@@ -237,20 +245,11 @@
     {/if}
 {/snippet}
 
-<div class="page-header d-print-none mt-0 mb-3">
-    <div class="row g-2 align-items-center">
-        <div class="col">
-            <div class="page-pretitle">Inventory</div>
-            <h1 class="page-title">What's in the Lab</h1>
-            <div class="text-secondary mt-1">Every item, who has it right now, and any reported problem</div>
-        </div>
-        <div class="col-12 col-sm-auto ms-auto">
-            <a class="btn btn-primary w-100" href="/?view=borrow">
-                <IconBorrow size={18} class="icon" /> Borrow something
-            </a>
-        </div>
-    </div>
-</div>
+<PageHeader page="inventory" subtitle="Every item in the lab, who has it right now, and any reported problem.">
+    <a slot="actions" class="btn btn-primary w-100" href="/?view=borrow">
+        <IconBorrow size={18} class="icon" /> Borrow something
+    </a>
+</PageHeader>
 
 {#if message}<div class="toast-msg {messageType}" role="status">{message}</div>{/if}
 

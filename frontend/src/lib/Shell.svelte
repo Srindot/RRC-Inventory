@@ -1,26 +1,22 @@
 <script>
     // The frame around every page: Tabler's horizontal layout. The top bar
-    // carries the RRC logo and name, the theme switch, notifications and the
-    // account menu; the bar below it is the site menu, which folds behind the
-    // menu button on phones.
-    import { onMount } from 'svelte';
+    // carries the RRC logo and name, search, the theme switch, notifications
+    // and the account menu; the bar below it is the site menu, built from
+    // lib/nav.js: one drop-down per section on wide screens, folding behind
+    // the menu button into grouped lists on phones.
+    import { onMount, tick } from 'svelte';
+    import { browser } from '$app/environment';
     import { page } from '$app/stores';
-    import { api, can, clearSession, getUser, loginUrl, refreshUser } from '$lib/auth.js';
+    import { api, clearSession, getUser, loginUrl, refreshUser } from '$lib/auth.js';
+    import { ADMIN, canSee, currentPage, navSections } from '$lib/nav.js';
     import NotificationBell from '$lib/NotificationBell.svelte';
+    import QuickJump from '$lib/QuickJump.svelte';
+    import Toast from '$lib/ui/Toast.svelte';
     import IconMenu from '@tabler/icons-svelte-runes/icons/menu-2';
     import IconX from '@tabler/icons-svelte-runes/icons/x';
     import IconSun from '@tabler/icons-svelte-runes/icons/sun';
     import IconMoon from '@tabler/icons-svelte-runes/icons/moon';
-    import IconHome from '@tabler/icons-svelte-runes/icons/home';
-    import IconBorrow from '@tabler/icons-svelte-runes/icons/package-export';
-    import IconReturn from '@tabler/icons-svelte-runes/icons/package-import';
-    import IconItems from '@tabler/icons-svelte-runes/icons/list-search';
-    import IconPrinter from '@tabler/icons-svelte-runes/icons/printer';
-    import IconFileText from '@tabler/icons-svelte-runes/icons/file-text';
-    import IconVideo from '@tabler/icons-svelte-runes/icons/video';
-    import IconRobot from '@tabler/icons-svelte-runes/icons/robot';
-    import IconDashboard from '@tabler/icons-svelte-runes/icons/layout-dashboard';
-    import IconThreads from '@tabler/icons-svelte-runes/icons/flask';
+    import IconSearch from '@tabler/icons-svelte-runes/icons/search';
     import IconShield from '@tabler/icons-svelte-runes/icons/shield-lock';
     import IconUser from '@tabler/icons-svelte-runes/icons/user';
     import IconLogin from '@tabler/icons-svelte-runes/icons/login-2';
@@ -28,37 +24,26 @@
 
     let user = null;
     let theme = 'dark';
-    let menuOpen = false;
+    let menuOpen = false; // the phone menu
+    let openSection = ''; // the section whose drop-down (or phone list) is open
     let userMenu = false;
+    let searchOpen = false;
 
     $: path = $page.url.pathname;
     // The home page also hosts the borrow/return/guide views, opened either
     // with a ?view= link or with shallow routing (page.state), so both count.
-    $: view = $page.state?.view || $page.url.searchParams.get('view') || ($page.url.searchParams.has('borrow') ? 'borrow' : 'home');
-    $: isAdmin = ['manage_users', 'manage_inventory', 'manage_printers', 'manage_bookings', 'approve_mech_bookings', 'approve_loans', 'approve_signups'].some((p) => can(user, p));
+    // (url.searchParams can't be read while prerendering, hence the browser check.)
+    $: params = browser ? $page.url.searchParams : new URLSearchParams();
+    $: view = $page.state?.view || params.get('view') || (params.has('borrow') ? 'borrow' : 'home');
+    $: here = currentPage(path, view);
+    $: activeSection = here?.section || '';
+    $: sections = navSections(user);
+    $: isAdmin = canSee({ access: ADMIN }, user);
     $: initial = (user?.name || '?').trim().charAt(0).toUpperCase();
     $: firstName = (user?.name || '').trim().split(/\s+/)[0];
 
-    $: links = [
-        { href: '/', label: 'Home', icon: IconHome, active: path === '/' && !['borrow', 'return'].includes(view) },
-        { href: '/?view=borrow', label: 'Borrow', icon: IconBorrow, active: path === '/' && view === 'borrow' },
-        { href: '/?view=return', label: 'Return', icon: IconReturn, active: path === '/' && view === 'return' },
-        { href: '/items', label: 'Inventory', icon: IconItems, active: path.startsWith('/items') },
-        { href: '/printers', label: '3D Printers', icon: IconPrinter, active: path.startsWith('/printers') },
-        { href: '/paper', label: 'Paper Printer', icon: IconFileText, active: path.startsWith('/paper') },
-        { href: '/mocap', label: 'MoCap Lab', icon: IconVideo, active: path.startsWith('/mocap') },
-        { href: '/mechlab', label: 'Mech Lab', icon: IconRobot, active: path.startsWith('/mechlab') },
-        ...(user
-            ? [
-                  { href: '/dashboard', label: 'Dashboard', icon: IconDashboard, active: path.startsWith('/dashboard') },
-                  { href: '/threads', label: 'Threads', icon: IconThreads, active: path.startsWith('/threads') }
-              ]
-            : []),
-        ...(isAdmin ? [{ href: '/admin', label: 'Admin', icon: IconShield, active: path.startsWith('/admin') }] : [])
-    ];
-
     // Close the menus whenever the page changes
-    $: $page.url, (menuOpen = false), (userMenu = false);
+    $: $page.url, (menuOpen = false), (userMenu = false), (openSection = '');
 
     onMount(async () => {
         theme = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
@@ -86,12 +71,48 @@
     // Read at click time: the shell outlives client-side navigation.
     const goLogin = () => (location.href = loginUrl());
 
+    function togglePhoneMenu() {
+        menuOpen = !menuOpen;
+        // The phone menu opens with the current section unfolded
+        openSection = menuOpen ? activeSection : '';
+    }
+
+    function toggleSection(key) {
+        openSection = openSection === key ? '' : key;
+    }
+
+    // Down arrow on a section opens it and moves into its list
+    async function sectionKey(e, key) {
+        if (e.key !== 'ArrowDown') return;
+        e.preventDefault();
+        openSection = key;
+        await tick();
+        /** @type {HTMLElement | null} */ (document.querySelector(`#menu-${key} .dropdown-item`))?.focus();
+    }
+
+    // Up/down arrows move through an open list; Esc closes it
+    function listKey(e, key) {
+        const links = [...e.currentTarget.querySelectorAll('.dropdown-item')];
+        const i = links.indexOf(document.activeElement);
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            const next = e.key === 'ArrowDown' ? Math.min(i + 1, links.length - 1) : i - 1;
+            if (next < 0) document.getElementById(`toggle-${key}`)?.focus();
+            else links[next]?.focus();
+        } else if (e.key === 'Escape') {
+            e.stopPropagation();
+            openSection = '';
+            document.getElementById(`toggle-${key}`)?.focus();
+        }
+    }
+
     function outside(e) {
         if (userMenu && !e.target.closest?.('.user-menu')) userMenu = false;
+        if (openSection && !menuOpen && !e.target.closest?.('.site-menu')) openSection = '';
     }
 </script>
 
-<svelte:window on:click={outside} on:keydown={(e) => e.key === 'Escape' && ((userMenu = false), (menuOpen = false))} />
+<svelte:window on:click={outside} on:keydown={(e) => e.key === 'Escape' && ((userMenu = false), (menuOpen = false), (openSection = ''))} />
 
 <div class="page">
     <header class="navbar navbar-expand-lg d-print-none top-bar">
@@ -102,7 +123,7 @@
                 aria-controls="site-menu"
                 aria-expanded={menuOpen}
                 aria-label="Toggle navigation"
-                on:click={() => (menuOpen = !menuOpen)}
+                on:click={togglePhoneMenu}
             >
                 {#if menuOpen}<IconX size={22} />{:else}<IconMenu size={22} />{/if}
             </button>
@@ -117,6 +138,17 @@
             </a>
 
             <div class="navbar-nav flex-row flex-nowrap order-lg-last align-items-center gap-1 ms-auto">
+                <button
+                    class="btn btn-ghost-secondary btn-icon"
+                    type="button"
+                    on:click={() => (searchOpen = true)}
+                    aria-label="Search pages and items"
+                    aria-keyshortcuts="Control+K Meta+K /"
+                    title="Search (Ctrl+K)"
+                >
+                    <IconSearch size={20} />
+                </button>
+
                 <button
                     class="btn btn-ghost-secondary btn-icon"
                     type="button"
@@ -145,7 +177,7 @@
                         </button>
                         <div class="dropdown-menu dropdown-menu-end dropdown-menu-arrow" class:show={userMenu}>
                             <span class="dropdown-header">{user.name}</span>
-                            <a class="dropdown-item" href="/account"><IconUser size={18} class="icon dropdown-item-icon" />Your account</a>
+                            <a class="dropdown-item" href="/account"><IconUser size={18} class="icon dropdown-item-icon" />Your Account</a>
                             {#if isAdmin}
                                 <a class="dropdown-item" href="/admin"><IconShield size={18} class="icon dropdown-item-icon" />Admin</a>
                             {/if}
@@ -169,22 +201,65 @@
         <div class="collapse navbar-collapse" class:show={menuOpen} id="site-menu">
             <div class="navbar menu-bar">
                 <div class="container-xl">
-                    <ul class="navbar-nav">
-                        {#each links as link (link.href)}
-                            <li class="nav-item" class:active={link.active}>
-                                <a class="nav-link" href={link.href} aria-current={link.active ? 'page' : undefined}>
-                                    <span class="nav-link-icon d-md-none d-lg-inline-block">
-                                        <svelte:component this={link.icon} size={20} class="icon" />
-                                    </span>
-                                    <span class="nav-link-title">{link.label}</span>
-                                </a>
-                            </li>
-                        {/each}
-                    </ul>
+                    <nav class="site-menu w-100" aria-label="Site">
+                        <ul class="navbar-nav">
+                            {#each sections as section (section.key)}
+                                {@const active = section.key === activeSection}
+                                {#if section.pages.length === 1}
+                                    {@const only = section.pages[0]}
+                                    <li class="nav-item" class:active>
+                                        <a class="nav-link" href={only.href} aria-current={only === here ? 'page' : undefined}>
+                                            <span class="nav-link-icon d-md-none d-lg-inline-block">
+                                                <svelte:component this={section.icon} size={20} class="icon" />
+                                            </span>
+                                            <span class="nav-link-title">{section.key === 'home' ? section.label : only.label}</span>
+                                        </a>
+                                    </li>
+                                {:else}
+                                    <li class="nav-item dropdown" class:active>
+                                        <button
+                                            id="toggle-{section.key}"
+                                            class="nav-link dropdown-toggle"
+                                            class:show={openSection === section.key}
+                                            type="button"
+                                            aria-expanded={openSection === section.key}
+                                            aria-controls="menu-{section.key}"
+                                            on:click={() => toggleSection(section.key)}
+                                            on:keydown={(e) => sectionKey(e, section.key)}
+                                        >
+                                            <span class="nav-link-icon d-md-none d-lg-inline-block">
+                                                <svelte:component this={section.icon} size={20} class="icon" />
+                                            </span>
+                                            <span class="nav-link-title">{section.label}</span>
+                                        </button>
+                                        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+                                        <div
+                                            id="menu-{section.key}"
+                                            class="dropdown-menu"
+                                            class:show={openSection === section.key}
+                                            role="group"
+                                            aria-label={section.label}
+                                            on:keydown={(e) => listKey(e, section.key)}
+                                        >
+                                            {#each section.pages as p (p.key)}
+                                                <a class="dropdown-item" class:active={p === here} href={p.href} aria-current={p === here ? 'page' : undefined}>
+                                                    <svelte:component this={p.icon} size={18} class="icon dropdown-item-icon" />
+                                                    {p.label}
+                                                </a>
+                                            {/each}
+                                        </div>
+                                    </li>
+                                {/if}
+                            {/each}
+                        </ul>
+                    </nav>
                 </div>
             </div>
         </div>
     </header>
+
+    <QuickJump bind:open={searchOpen} {user} />
+    <Toast />
 
     <div class="page-wrapper">
         <div class="page-body">
@@ -282,5 +357,47 @@
 
     .top-bar > .container-xl {
         flex-wrap: nowrap;
+    }
+
+    /* Section toggles are buttons; keep them looking like the links */
+    .site-menu .dropdown-toggle {
+        background: none;
+        border: 0;
+        font: inherit;
+    }
+
+    .site-menu .dropdown-menu {
+        min-width: 13rem;
+    }
+
+    /* Wide screens: each list drops down under its own section */
+    @media (min-width: 992px) {
+        .site-menu .nav-item.dropdown {
+            position: relative;
+        }
+
+        .site-menu .dropdown-menu {
+            position: absolute;
+            top: 100%;
+            left: 0;
+            margin-top: 0;
+        }
+    }
+
+    /* Phones: the sections are lists that unfold in place */
+    @media (max-width: 991.98px) {
+        .site-menu .dropdown-menu {
+            position: static;
+            border: 0;
+            box-shadow: none;
+            background: transparent;
+            padding-top: 0;
+            margin-left: 0.75rem;
+        }
+
+        .site-menu .dropdown-toggle {
+            width: 100%;
+            justify-content: flex-start;
+        }
     }
 </style>

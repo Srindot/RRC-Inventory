@@ -1,4 +1,5 @@
 <script>
+    import PageHeader from '$lib/ui/PageHeader.svelte';
     import { onMount } from 'svelte';
     import { api, clearSession, loginUrl, refreshUser } from '$lib/auth.js';
     import { hueFor } from '$lib/palette.js';
@@ -24,6 +25,11 @@
     import IconLock from '@tabler/icons-svelte-runes/icons/lock';
     import IconArrowRight from '@tabler/icons-svelte-runes/icons/arrow-right';
     import IconExchange from '@tabler/icons-svelte-runes/icons/arrows-exchange';
+    import IconCertificate from '@tabler/icons-svelte-runes/icons/certificate';
+    import IconCart from '@tabler/icons-svelte-runes/icons/shopping-cart';
+    import IconSpeakerphone from '@tabler/icons-svelte-runes/icons/speakerphone';
+    import IconChart from '@tabler/icons-svelte-runes/icons/chart-bar';
+    import IconDoorEnter from '@tabler/icons-svelte-runes/icons/door-enter';
 
     let user = null;
     let loans = [];
@@ -56,7 +62,14 @@
         manage_printers: [IconPrinter, 'Manage the printers'],
         manage_bookings: [IconCalendar, 'Manage bookings and robots'],
         manage_users: [IconShield, 'Manage user accounts'],
-        approve_signups: [IconCircleCheck, 'Approve new sign-ups']
+        approve_signups: [IconCircleCheck, 'Approve new sign-ups'],
+        manage_maintenance: [IconTools, 'Log repairs, servicing and equipment status'],
+        manage_training: [IconCertificate, 'Record training'],
+        request_purchases: [IconCart, 'Ask the lab to buy things'],
+        approve_purchases: [IconCircleCheck, 'Approve and order purchases'],
+        post_announcements: [IconSpeakerphone, 'Post announcements to the lab'],
+        view_reports: [IconChart, 'See usage reports'],
+        sign_presence: [IconDoorEnter, 'Sign in and out of the lab']
     };
 
     $: initial = (user?.name || '?').trim().charAt(0).toUpperCase();
@@ -167,29 +180,19 @@
         `${new Date(b.end_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
 </script>
 
-<svelte:head><title>My account · RRC</title></svelte:head>
+<svelte:head><title>Your Account · RRC</title></svelte:head>
 
 {#if user}
-    <div class="page-header d-print-none mt-0 mb-3">
-        <div class="row g-3 align-items-center">
-            <div class="col-auto">
-                <span class="avatar avatar-lg bg-primary-lt" aria-hidden="true">{initial}</span>
-            </div>
-            <div class="col min-w-0">
-                <div class="page-pretitle">Your account</div>
-                <h1 class="page-title text-break">{user.name}</h1>
-                <div class="text-secondary small mt-1 text-break">
-                    {user.group || 'No group'} · {user.email}{#if user.phone}{' · '}<span class="tabular">{user.phone}</span>{/if}
-                </div>
-            </div>
-            <div class="col-12 col-sm-auto ms-auto">
-                <button class="btn btn-outline-danger w-100" type="button" on:click={logout}>
-                    <IconLogout size={18} class="icon" />
-                    Log out
-                </button>
-            </div>
-        </div>
-    </div>
+    <PageHeader page="account" pretitle="Your Account" title={user.name}>
+        <span slot="before" class="avatar avatar-lg bg-primary-lt" aria-hidden="true">{initial}</span>
+        <span slot="subtitle" class="small text-break">
+            {user.group || 'No group'} · {user.email}{#if user.phone}{' · '}<span class="tabular">{user.phone}</span>{/if}
+        </span>
+        <button slot="actions" class="btn btn-outline-danger w-100" type="button" on:click={logout}>
+            <IconLogout size={18} class="icon" />
+            Log out
+        </button>
+    </PageHeader>
 
     {#if notice}<div class="toast-msg {noticeError ? 'error' : 'success'}" role="status">{notice}</div>{/if}
 

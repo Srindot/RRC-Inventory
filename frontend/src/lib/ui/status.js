@@ -1,0 +1,68 @@
+// The badge colour and wording for every status string the site shows, so a
+// status looks the same on every page. ui/StatusBadge.svelte draws them; use
+// statusLabel() where a badge is not wanted (a select, a sentence).
+//
+// Colours follow what the pages already used: yellow for waiting, blue for
+// out / in progress, green for done or fine, orange for late or running low,
+// red for missing or broken, grey for closed or retired.
+
+/** @type {Record<string, [string, string]>} status -> [badge class, label] */
+export const STATUS = {
+    // Loans
+    pending: ['bg-warning-lt', 'Pending'],
+    active: ['bg-blue-lt', 'Borrowed'],
+    borrowed: ['bg-blue-lt', 'Borrowed'],
+    returned: ['bg-green-lt', 'Returned'],
+    overdue: ['bg-orange-lt', 'Overdue'],
+    not_found: ['bg-red-lt', 'Missing'],
+    missing: ['bg-red-lt', 'Missing'],
+    denied: ['bg-secondary-lt', 'Declined'],
+    withdrawn: ['bg-secondary-lt', 'Withdrawn'],
+
+    // Sign-offs and bookings
+    waiting: ['bg-warning-lt', 'Waiting for sign-off'],
+    approved: ['bg-success-lt', 'Approved'],
+    rejected: ['bg-danger-lt', 'Declined'],
+    declined: ['bg-danger-lt', 'Declined'],
+    no_show: ['bg-danger-lt', 'No-show'],
+
+    // Equipment (Item.status)
+    working: ['bg-green-lt', 'Working'],
+    needs_repair: ['bg-yellow-lt', 'Needs repair'],
+    out_of_service: ['bg-red-lt', 'Out of service'],
+    retired: ['bg-secondary-lt', 'Retired'],
+
+    // Consumable stock
+    in_stock: ['bg-green-lt', 'In stock'],
+    low_stock: ['bg-orange-lt', 'Low stock'],
+    out_of_stock: ['bg-red-lt', 'Out of stock'],
+
+    // Purchase requests
+    requested: ['bg-warning-lt', 'Requested'],
+    ordered: ['bg-blue-lt', 'Ordered'],
+    received: ['bg-green-lt', 'Received'],
+    cancelled: ['bg-secondary-lt', 'Cancelled'],
+
+    // Training and service dates
+    current: ['bg-green-lt', 'Current'],
+    expiring: ['bg-yellow-lt', 'Expiring soon'],
+    due: ['bg-yellow-lt', 'Due soon'],
+    expired: ['bg-red-lt', 'Expired'],
+
+    // Generic
+    inactive: ['bg-secondary-lt', 'Inactive']
+};
+
+/** "needs_repair" -> "Needs repair", for statuses not in the table. */
+function humanise(status) {
+    const s = String(status || '').replace(/[_-]+/g, ' ').trim();
+    return s ? s.charAt(0).toUpperCase() + s.slice(1) : 'Unknown';
+}
+
+export function statusClass(status) {
+    return STATUS[status]?.[0] || 'bg-secondary-lt';
+}
+
+export function statusLabel(status) {
+    return STATUS[status]?.[1] || humanise(status);
+}

@@ -24,6 +24,8 @@
 	},
 	"dependencies": {
 		"@tabler/core": "^1.7.5",
-		"@tabler/icons-svelte-runes": "^3.53.0"
+		"@tabler/icons-svelte-runes": "^3.53.0",
+		"jsqr": "1.4.0",
+		"qrcode": "1.5.4"
 	}
 }

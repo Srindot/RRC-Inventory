@@ -4,6 +4,7 @@
     // tab per robot), and embedded in the admin page. Robots are booked for a
     // research thread (see /threads). Who may book, cancel or approve is
     // decided by the server; the page only hides buttons that would be refused.
+    import PageHeader from '$lib/ui/PageHeader.svelte';
     import { onMount, tick } from 'svelte';
     import { api, can, getUser, loginUrl, refreshUser } from '$lib/auth.js';
     import { AREA, hueFor } from '$lib/palette.js';
@@ -469,28 +470,22 @@
 
 <div class="booking" style="--hue: {labHue}">
     {#if !embedded}
-        <div class="page-header d-print-none mb-3">
-            <div class="row g-3 align-items-center">
-                <div class="col-12 col-md">
-                    <div class="page-pretitle">Lab booking</div>
-                    <h2 class="page-title">
-                        <span class="lab-icon me-2"><svelte:component this={LAB_ICON[lab]} size={24} class="icon" /></span>
-                        {title}
-                    </h2>
-                    {#if subtitle}<div class="text-secondary mt-1">{subtitle}</div>{/if}
-                </div>
-                <div class="col-12 col-md-auto">
-                    <nav class="nav nav-segmented w-100" aria-label="Booking pages">
-                        <a class="nav-link" href="/mechlab" class:active={lab === 'mech'} aria-current={lab === 'mech' ? 'page' : undefined}>
-                            <IconRobot size={18} class="icon nav-link-icon" />Mech Lab
-                        </a>
-                        <a class="nav-link" href="/mocap" class:active={lab === 'mocap'} aria-current={lab === 'mocap' ? 'page' : undefined}>
-                            <IconVideo size={18} class="icon nav-link-icon" />MoCap Lab
-                        </a>
-                    </nav>
-                </div>
-            </div>
-        </div>
+        <PageHeader page={lab === 'mech' ? 'mechlab' : 'mocap'} {title} {subtitle}>
+            <svelte:fragment slot="title">
+                <span class="lab-icon me-2"><svelte:component this={LAB_ICON[lab]} size={24} class="icon" /></span>
+                {title}
+            </svelte:fragment>
+            <svelte:fragment slot="actions">
+                <nav class="nav nav-segmented w-100" aria-label="Booking pages">
+                    <a class="nav-link" href="/mechlab" class:active={lab === 'mech'} aria-current={lab === 'mech' ? 'page' : undefined}>
+                        <IconRobot size={18} class="icon nav-link-icon" />Mech Lab
+                    </a>
+                    <a class="nav-link" href="/mocap" class:active={lab === 'mocap'} aria-current={lab === 'mocap' ? 'page' : undefined}>
+                        <IconVideo size={18} class="icon nav-link-icon" />MoCap Lab
+                    </a>
+                </nav>
+            </svelte:fragment>
+        </PageHeader>
     {:else}
         <h3 class="d-flex align-items-center gap-2 mb-3">
             <span class="lab-icon"><svelte:component this={LAB_ICON[lab]} size={20} class="icon" /></span>

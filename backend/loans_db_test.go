@@ -51,7 +51,7 @@ func newLabTest(t *testing.T) *labTest {
 	}
 	if err := db.AutoMigrate(&Item{}, &Loan{}, &Admin{}, &Booking{}, &PrinterCredential{}, &PrintJob{}, &PrintUpload{},
 		&User{}, &Group{}, &GroupPermission{}, &UserPermission{}, &Session{},
-		&Resource{}, &Notification{}, &Thread{}, &ThreadMember{}, &ThreadResource{}, &PermRollout{}); err != nil {
+		&Resource{}, &Notification{}, &Thread{}, &ThreadMember{}, &ThreadResource{}, &PermRollout{}, &Location{}, &ItemEvent{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := setupInventory(db); err != nil {

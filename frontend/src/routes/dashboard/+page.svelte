@@ -1,6 +1,7 @@
 <script>
     // One glanceable page per person: what needs them, their next booking and
     // gear, their research threads, and (for lab admins) how the lab is used.
+    import PageHeader from '$lib/ui/PageHeader.svelte';
     import { onMount } from 'svelte';
     import { api, getUser, loginUrl, refreshUser } from '$lib/auth.js';
     import { AREA, hueFor } from '$lib/palette.js';
@@ -109,20 +110,10 @@
 
 <svelte:head><title>Dashboard · RRC</title></svelte:head>
 
-<div class="page-header d-print-none mt-0 mb-3">
-    <div class="row g-3 align-items-center">
-        <div class="col-auto">
-            <span class="avatar avatar-md bg-primary-lt" aria-hidden="true">{initial}</span>
-        </div>
-        <div class="col min-w-0">
-            <div class="page-pretitle">{today}</div>
-            <h1 class="page-title">{greeting}{firstName ? `, ${firstName}` : ''}</h1>
-        </div>
-        <div class="col-auto ms-auto d-none d-sm-block">
-            <span class="h2 mb-0 tabular text-secondary" aria-hidden="true">{clock}</span>
-        </div>
-    </div>
-</div>
+<PageHeader page="dashboard" pretitle={today} title="{greeting}{firstName ? `, ${firstName}` : ''}" actionsClass="col-auto ms-auto d-none d-sm-block">
+    <span slot="before" class="avatar avatar-md bg-primary-lt" aria-hidden="true">{initial}</span>
+    <span slot="actions" class="h2 mb-0 tabular text-secondary" aria-hidden="true">{clock}</span>
+</PageHeader>
 
 {#if error}
     <div class="alert alert-danger" role="alert">

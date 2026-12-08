@@ -44,11 +44,22 @@ const (
 	PermManageBookings      = "manage_bookings"
 	PermManageUsers         = "manage_users"
 	PermApproveSignups      = "approve_signups" // approve or reject pending sign-ups, nothing else
+
+	// For the lab-management features (see docs/STYLE.md, "How to add a feature").
+	PermManageMaintenance = "manage_maintenance" // set equipment status, log repairs, service and calibration
+	PermManageTraining    = "manage_training"    // record who is trained on what, and when it expires
+	PermRequestPurchases  = "request_purchases"  // ask the lab to buy something
+	PermApprovePurchases  = "approve_purchases"  // approve, order and receive purchase requests
+	PermPostAnnouncements = "post_announcements" // lab-wide banner and notification
+	PermViewReports       = "view_reports"       // usage reports for staff
+	PermSignPresence      = "sign_presence"      // sign in and out of the lab
 )
 
 var allPerms = []string{
 	PermBorrowItems, PermBookMocap, PermBookMech, PermApproveMechBookings, PermApproveLoans, PermAutoApprove, PermCreateThreads, PermUploadPrints, PermPrintPaper,
 	PermManageInventory, PermManagePrinters, PermManageBookings, PermManageUsers, PermApproveSignups,
+	PermManageMaintenance, PermManageTraining, PermRequestPurchases, PermApprovePurchases, PermPostAnnouncements,
+	PermViewReports, PermSignPresence,
 }
 
 func validPerm(p string) bool {
@@ -118,6 +129,15 @@ var permRollouts = []struct {
 	{PermApproveSignups, []string{PermManageUsers, PermApproveLoans}},
 	// Whoever may send 3D prints may print documents.
 	{PermPrintPaper, []string{PermUploadPrints}},
+	// The lab-management features: staff who run the inventory get the
+	// staff side; everyone who may borrow may sign in and ask for purchases.
+	{PermManageMaintenance, []string{PermManageInventory}},
+	{PermManageTraining, []string{PermManageInventory, PermApproveMechBookings}},
+	{PermApprovePurchases, []string{PermManageInventory}},
+	{PermPostAnnouncements, []string{PermManageInventory, PermManageUsers}},
+	{PermViewReports, []string{PermManageInventory, PermManageUsers}},
+	{PermRequestPurchases, []string{PermBorrowItems}},
+	{PermSignPresence, []string{PermBorrowItems}},
 }
 
 func rollOutPerms(db *gorm.DB) error {
@@ -167,16 +187,19 @@ const serverAdminGroup = "Server Admin"
 // super admins land here too. Profs do not sign off.
 const labAdminGroup = "Lab Admin"
 
-var studentPerms = []string{PermBorrowItems, PermBookMocap, PermBookMech, PermUploadPrints, PermPrintPaper}
+var studentPerms = []string{PermBorrowItems, PermBookMocap, PermBookMech, PermUploadPrints, PermPrintPaper,
+	PermRequestPurchases, PermSignPresence}
 
 var labAdminPerms = append(slices.Clone(studentPerms), PermAutoApprove, PermCreateThreads,
 	PermApproveMechBookings, PermApproveLoans, PermManageInventory, PermManagePrinters, PermManageBookings,
-	PermApproveSignups)
+	PermApproveSignups, PermManageMaintenance, PermManageTraining, PermApprovePurchases, PermPostAnnouncements,
+	PermViewReports)
 
 // staffPerms are what nobody may give themselves by picking a group at
 // sign-up; a server admin moves people into groups that hold them.
 var staffPerms = []string{PermApproveMechBookings, PermApproveLoans, PermManageInventory,
-	PermManagePrinters, PermManageBookings, PermManageUsers, PermApproveSignups}
+	PermManagePrinters, PermManageBookings, PermManageUsers, PermApproveSignups,
+	PermManageMaintenance, PermManageTraining, PermApprovePurchases, PermPostAnnouncements, PermViewReports}
 
 // defaultGroups are created on first start; after that the admin UI owns them.
 var defaultGroups = []struct {

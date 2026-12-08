@@ -5,16 +5,13 @@
     import { page } from '$app/stores';
     import { api, can, getUser, loginUrl, refreshUser } from '$lib/auth.js';
     import { AREA } from '$lib/palette.js';
+    import { navSections, pageByKey } from '$lib/nav.js';
+    import PageHeader from '$lib/ui/PageHeader.svelte';
     import IconBorrow from '@tabler/icons-svelte-runes/icons/package-export';
     import IconReturn from '@tabler/icons-svelte-runes/icons/package-import';
     import IconVideo from '@tabler/icons-svelte-runes/icons/video';
-    import IconRobot from '@tabler/icons-svelte-runes/icons/robot';
-    import IconItems from '@tabler/icons-svelte-runes/icons/list-search';
     import IconBook from '@tabler/icons-svelte-runes/icons/book';
-    import IconDashboard from '@tabler/icons-svelte-runes/icons/layout-dashboard';
-    import IconThreads from '@tabler/icons-svelte-runes/icons/flask';
     import IconPrinter from '@tabler/icons-svelte-runes/icons/printer';
-    import IconFileText from '@tabler/icons-svelte-runes/icons/file-text';
     import IconBox from '@tabler/icons-svelte-runes/icons/box';
     import IconArrowRight from '@tabler/icons-svelte-runes/icons/arrow-right';
     import IconAlert from '@tabler/icons-svelte-runes/icons/alert-triangle';
@@ -153,24 +150,14 @@
         else replaceState('/', { view: 'home' });
     }
 
-    // The home page's action cards. Those with a `view` open in place (a
-    // plain click is shallow-routed by go(); the href still works for a new tab).
-    $: tiles = [
-        { view: 'borrow', href: '/?view=borrow', title: 'Borrow', sub: 'Take equipment from the lab', icon: IconBorrow, color: 'pink' },
-        { view: 'return', href: '/?view=return', title: 'Return', sub: 'Give equipment back', icon: IconReturn, color: 'azure' },
-        { href: '/printers', title: '3D Printers', sub: 'See which printers are free', img: '/P1S.png', color: 'yellow' },
-        { href: '/paper', title: 'Paper Printer', sub: 'Print documents in the lab', icon: IconFileText, color: 'cyan' },
-        { href: '/mocap', title: 'MoCap Lab', sub: 'Book a slot, see the calendar', icon: IconVideo, color: 'purple' },
-        { href: '/mechlab', title: 'Mech Lab', sub: 'Book a robot', icon: IconRobot, color: 'red' },
-        { href: '/items', title: "What's in the Lab", sub: 'Who has what, report a problem', icon: IconItems, color: 'teal' },
-        { view: 'printer-guide', href: '/?view=printer-guide', title: 'Printer guidelines', sub: 'How to print, safely', icon: IconBook, color: 'orange' },
-        ...(user
-            ? [
-                  { href: '/dashboard', title: 'Dashboard', sub: 'What needs you, your bookings', icon: IconDashboard, color: 'indigo' },
-                  { href: '/threads', title: 'Research Threads', sub: 'Your projects and robot access', icon: IconThreads, color: 'green' }
-              ]
-            : [])
-    ];
+    // The home page's tiles: every page in lib/nav.js the visitor may see,
+    // grouped by section. Tiles with a `view` open in place (a plain click is
+    // shallow-routed by go(); the href still works for a new tab).
+    const BORROW = pageByKey('borrow');
+    const RETURN = pageByKey('return');
+    $: tileSections = navSections(user)
+        .map((section) => ({ ...section, pages: section.pages.filter((p) => p.tile !== false) }))
+        .filter((section) => section.pages.length > 0);
 
     $: firstName = (user?.name || '').trim().split(/\s+/)[0];
 
@@ -743,25 +730,21 @@
 {/if}
 
 {#if currentView === 'home'}
-    <div class="page-header d-print-none mt-0 mb-4">
-        <div class="row g-3 align-items-center">
-            <div class="col">
-                <div class="page-pretitle">Robotics Research Centre</div>
-                <h2 class="page-title">{firstName ? `Hello, ${firstName}` : 'Welcome to the lab'}</h2>
-                <div class="text-secondary mt-1">Borrow and return equipment, book the labs and check on the printers.</div>
-            </div>
-            <div class="col-12 col-md-auto">
-                <div class="btn-list">
-                    <a class="btn btn-primary" href="/?view=borrow" on:click={(e) => openTile(e, tiles[0])}>
-                        <IconBorrow size={18} class="icon" />Borrow
-                    </a>
-                    <a class="btn btn-outline-secondary" href="/?view=return" on:click={(e) => openTile(e, tiles[1])}>
-                        <IconReturn size={18} class="icon" />Return
-                    </a>
-                </div>
-            </div>
+    <PageHeader
+        pretitle="Robotics Research Centre"
+        title={firstName ? `Hello, ${firstName}` : 'Welcome to the Lab'}
+        subtitle="Borrow and return equipment, book the labs and check on the printers."
+        spacing="mb-4"
+    >
+        <div slot="actions" class="btn-list">
+            <a class="btn btn-primary" href={BORROW.href} on:click={(e) => openTile(e, BORROW)}>
+                <IconBorrow size={18} class="icon" />Borrow
+            </a>
+            <a class="btn btn-outline-secondary" href={RETURN.href} on:click={(e) => openTile(e, RETURN)}>
+                <IconReturn size={18} class="icon" />Return
+            </a>
         </div>
-    </div>
+    </PageHeader>
 
     <!-- The lab right now: each card appears once its request answers -->
     {#if pulse.printers || pulse.out !== null || pulse.mocap}
@@ -790,7 +773,7 @@
             {/if}
             {#if pulse.out !== null}
                 <div class="col-12 col-sm-6 col-lg-4">
-                    <a class="card card-sm card-link h-100" href="/?view=return" on:click={(e) => openTile(e, tiles[1])}>
+                    <a class="card card-sm card-link h-100" href="/?view=return" on:click={(e) => openTile(e, RETURN)}>
                         <div class="card-body">
                             <div class="row align-items-center g-3">
                                 <div class="col-auto">
@@ -834,7 +817,7 @@
             <div class="card-header">
                 <h3 class="card-title" id="my-loans-title">You have</h3>
                 <div class="card-actions">
-                    <a class="btn btn-ghost-secondary btn-sm" href="/?view=return" on:click={(e) => openTile(e, tiles[1])}>All loans</a>
+                    <a class="btn btn-ghost-secondary btn-sm" href="/?view=return" on:click={(e) => openTile(e, RETURN)}>All loans</a>
                 </div>
             </div>
             <div class="list-group list-group-flush">
@@ -865,34 +848,35 @@
         </section>
     {/if}
 
-    <div class="row row-cards g-3">
-        {#each tiles as tile (tile.href)}
-            <div class="col-12 col-sm-6 col-lg-4 col-xxl-3">
-                <a class="card card-link card-link-pop h-100" href={tile.href} on:click={(e) => openTile(e, tile)}>
-                    <div class="card-body d-flex align-items-center gap-3">
-                        {#if tile.img}
-                            <span class="avatar avatar-md bg-{tile.color}-lt"><img class="tile-img" src={tile.img} alt="" /></span>
-                        {:else}
-                            <span class="avatar avatar-md bg-{tile.color}-lt"><svelte:component this={tile.icon} size={24} class="icon" /></span>
-                        {/if}
-                        <div class="flex-fill min-w-0">
-                            <div class="fw-semibold">{tile.title}</div>
-                            <div class="text-secondary small">{tile.sub}</div>
-                        </div>
-                        <IconArrowRight size={18} class="icon text-secondary flex-shrink-0" />
+    {#each tileSections as section (section.key)}
+        <section class="mb-4" aria-labelledby="tiles-{section.key}">
+            <h2 class="tile-heading text-secondary mb-2" id="tiles-{section.key}">{section.label}</h2>
+            <div class="row row-cards g-3">
+                {#each section.pages as tile (tile.key)}
+                    <div class="col-12 col-sm-6 col-lg-4 col-xxl-3">
+                        <a class="card card-link card-link-pop h-100" href={tile.href} on:click={(e) => openTile(e, tile)}>
+                            <div class="card-body d-flex align-items-center gap-3">
+                                {#if tile.img}
+                                    <span class="avatar avatar-md bg-{tile.color || 'secondary'}-lt"><img class="tile-img" src={tile.img} alt="" /></span>
+                                {:else}
+                                    <span class="avatar avatar-md bg-{tile.color || 'secondary'}-lt"><svelte:component this={tile.icon} size={24} class="icon" /></span>
+                                {/if}
+                                <div class="flex-fill min-w-0">
+                                    <div class="fw-semibold">{tile.label}</div>
+                                    <div class="text-secondary small">{tile.description}</div>
+                                </div>
+                                <IconArrowRight size={18} class="icon text-secondary flex-shrink-0" />
+                            </div>
+                        </a>
                     </div>
-                </a>
+                {/each}
             </div>
-        {/each}
-    </div>
+        </section>
+    {/each}
 {/if}
 
 {#if currentView === 'borrow'}
-    <div class="page-header d-print-none mt-0 mb-4">
-        <div class="page-pretitle">Equipment</div>
-        <h2 class="page-title">Borrow equipment</h2>
-        <div class="text-secondary mt-1">Pick the item, say when it comes back, and you're done.</div>
-    </div>
+    <PageHeader page="borrow" title="Borrow Equipment" subtitle="Pick the item, say when it comes back, and you're done." spacing="mb-4" />
 
     <div class="row g-3">
         <div class="col-12 col-lg-8">
@@ -1200,7 +1184,7 @@
                         <li class="step-item">
                             <div class="fw-medium">Return it here</div>
                             <div class="text-secondary small">
-                                Use <a href="/?view=return" on:click={(e) => openTile(e, tiles[1])}>Return</a>.
+                                Use <a href="/?view=return" on:click={(e) => openTile(e, RETURN)}>Return</a>.
                                 {user ? 'Your loans return in one tap.' : 'You return it with the phone number you borrowed with.'}
                             </div>
                         </li>
@@ -1215,13 +1199,11 @@
 {/if}
 
 {#if currentView === 'return'}
-    <div class="page-header d-print-none mt-0 mb-4">
-        <div class="page-pretitle">Equipment</div>
-        <h2 class="page-title">Return equipment</h2>
-        <div class="text-secondary mt-1">
+    <PageHeader page="return" title="Return Equipment" spacing="mb-4">
+        <svelte:fragment slot="subtitle">
             Your own loans are at the top.{#if !user}{' '}Borrowed without an account? Return it with the phone number you used.{/if}
-        </div>
-    </div>
+        </svelte:fragment>
+    </PageHeader>
 
     <div class="card">
         <div class="card-header flex-wrap gap-2">
@@ -1380,11 +1362,7 @@
 {/if}
 
 {#if currentView === 'printer-guide'}
-    <div class="page-header d-print-none mt-0 mb-4">
-        <div class="page-pretitle">3D printers</div>
-        <h2 class="page-title">Printer guide</h2>
-        <div class="text-secondary mt-1">How to print on the lab's Bambu Lab P1S printers, step by step.</div>
-    </div>
+    <PageHeader page="printer-guide" subtitle="How to print on the lab's Bambu Lab P1S printers, step by step." spacing="mb-4" />
 
     <div class="row g-4">
         <div class="col-lg-3 d-none d-lg-block">
@@ -1905,6 +1883,12 @@
 {/if}
 
 <style>
+    /* Section names over the home tiles: small, quiet */
+    .tile-heading {
+        font-size: 0.875rem;
+        font-weight: 600;
+    }
+
     /* The P1S picture inside its avatar */
     .tile-img {
         width: 100%;

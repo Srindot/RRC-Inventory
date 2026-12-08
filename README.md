@@ -28,7 +28,8 @@ The site is hosted on a lab server and is only reachable from the IIIT network
 - [Management commands](#management-commands)
 
 Maintainers taking over the server should read [docs/RUNBOOK.md](docs/RUNBOOK.md).
-UI conventions are in [docs/DESIGN.md](docs/DESIGN.md).
+UI conventions are in [docs/STYLE.md](docs/STYLE.md) (wording, shared
+components, how to add a feature) and [docs/DESIGN.md](docs/DESIGN.md) (look).
 
 ## Quick start
 

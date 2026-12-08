@@ -1,4 +1,6 @@
 <script>
+    import PageHeader from '$lib/ui/PageHeader.svelte';
+    import { ADMIN_PERMS } from '$lib/nav.js';
     import { onMount, onDestroy, tick } from 'svelte';
     import { replaceState } from '$app/navigation';
     import { cameraFeed } from '$lib/camera.js';
@@ -194,7 +196,14 @@
         manage_printers: 'Control printers',
         manage_bookings: 'Manage all bookings',
         manage_users: 'Manage users and groups',
-        approve_signups: 'Approve sign-ups'
+        approve_signups: 'Approve sign-ups',
+        manage_maintenance: 'Manage maintenance and equipment status',
+        manage_training: 'Manage training records',
+        request_purchases: 'Request purchases',
+        approve_purchases: 'Approve and order purchases',
+        post_announcements: 'Post announcements',
+        view_reports: 'View reports',
+        sign_presence: 'Sign in and out of the lab'
     };
     const permLabel = (p) => PERM_LABELS[p] || p;
     $: draftPerms = [...allPermissions, ...Object.keys(overrideDraft).filter((p) => !allPermissions.includes(p))];
@@ -306,7 +315,6 @@
         replaceState(tab === 'overview' ? location.pathname : `?tab=${encodeURIComponent(tab)}`, {});
     }
 
-    const ADMIN_PERMS = ['manage_inventory', 'manage_printers', 'manage_bookings', 'manage_users', 'approve_mech_bookings', 'approve_loans', 'approve_signups'];
     $: hasAdminArea = ADMIN_PERMS.some((p) => can(adminInfo, p));
 
     // Authenticated fetch. Sends the user back to log in on 401.
@@ -1589,9 +1597,7 @@
     </div>
 {:else if !hasAdminArea}
     <!-- Signed in, but nothing here is theirs to manage -->
-    <div class="page-header d-print-none mb-3">
-        <h2 class="page-title">Admin</h2>
-    </div>
+    <PageHeader title="Admin" />
     <div class="card">
         <div class="empty">
             <div class="empty-icon"><IconLock size={48} class="icon" /></div>
@@ -1608,23 +1614,16 @@
         </div>
     </div>
 {:else}
-    <div class="page-header d-print-none mb-3">
-        <div class="row g-2 align-items-center">
-            <div class="col">
-                <div class="page-pretitle">
-                    Signed in as {adminInfo.name}
-                    {#if adminInfo.group}<span class="badge bg-primary-lt ms-1">{adminInfo.group}</span>{/if}
-                </div>
-                <h2 class="page-title">Admin</h2>
-            </div>
-            <div class="col-auto">
-                <button type="button" class="btn btn-outline-secondary" on:click={logout}>
-                    <IconLogout size={18} class="icon" />
-                    Log out
-                </button>
-            </div>
-        </div>
-    </div>
+    <PageHeader page="admin">
+        <svelte:fragment slot="pretitle">
+            Logged in as {adminInfo.name}
+            {#if adminInfo.group}<span class="badge bg-primary-lt ms-1">{adminInfo.group}</span>{/if}
+        </svelte:fragment>
+        <button slot="actions" type="button" class="btn btn-outline-secondary w-100" on:click={logout}>
+            <IconLogout size={18} class="icon" />
+            Log out
+        </button>
+    </PageHeader>
 
     <div class="row g-3">
         <!-- Section menu: a drop-down on phones, a side list on wide screens -->
