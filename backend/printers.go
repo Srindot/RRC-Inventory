@@ -348,6 +348,13 @@ type printer struct {
 
 	// Commands carry an incrementing sequence id
 	sequence int
+	// Commands waiting for the printer's answer, by sequence id (printer_ack.go)
+	pending map[string]pendingCommand
+	// Zero means defaultAckTimeout; tests shorten it
+	ackTimeout time.Duration
+	// Set when a start is accepted, so a second start cannot go out while the
+	// printer still reports the old idle state. Cleared when the state moves.
+	startPendingUntil time.Time
 }
 
 // PrinterManager owns the connections to every configured printer.
@@ -603,6 +610,7 @@ func NewPrinterManager(configs []PrinterConfig, db *gorm.DB) *PrinterManager {
 			restart:    make(chan struct{}, 1),
 			quit:       m.quit,
 			jobs:       db,
+			sequence:   initialSequence(),
 		}
 		m.printers = append(m.printers, p)
 		m.byID[cfg.ID] = p
@@ -880,7 +888,14 @@ func (p *printer) newStatusClient() (mqtt.Client, <-chan error) {
 			p.applyReport(msg.Payload())
 		})
 		if !token.WaitTimeout(10*time.Second) || token.Error() != nil {
+			// Connected but deaf: no reports would ever arrive and nothing
+			// would notice. Drop the session so runStatus reconnects.
 			log.Printf("printer %s: subscribe failed: %v", p.cfg.Name, token.Error())
+			go c.Disconnect(250)
+			select {
+			case lost <- fmt.Errorf("subscribe failed"):
+			default:
+			}
 			return
 		}
 
@@ -902,6 +917,10 @@ func (p *printer) newStatusClient() (mqtt.Client, <-chan error) {
 // applyReport merges a report into the printer's state. Reports are partial,
 // so only fields actually present are updated.
 func (p *printer) applyReport(payload []byte) {
+	// Answers to commands go to whoever is waiting for them first, before
+	// the state lock is taken below.
+	p.deliverReplies(payload)
+
 	var report printerReport
 	if err := json.Unmarshal(payload, &report); err != nil {
 		return
@@ -922,6 +941,9 @@ func (p *printer) applyReport(payload []byte) {
 	previousState := p.state
 	if info.GcodeState != nil {
 		p.state = *info.GcodeState
+		if p.state != previousState {
+			p.startPendingUntil = time.Time{}
+		}
 	}
 	if info.Percent != nil {
 		p.progress = *info.Percent
@@ -1691,8 +1713,9 @@ func (p *printer) pause(adminName string) error {
 		return fmt.Errorf("nothing is printing right now (state: %s)", state)
 	}
 
-	payload := fmt.Sprintf(`{"print":{"sequence_id":"%d","command":"pause"}}`, p.nextSequence())
-	if err := p.publishCommand(payload); err != nil {
+	sequence := p.nextSequence()
+	payload := fmt.Sprintf(`{"print":{"sequence_id":"%d","command":"pause"}}`, sequence)
+	if err := p.sendCommand(sequence, "pause", payload); err != nil {
 		return err
 	}
 
@@ -1711,8 +1734,9 @@ func (p *printer) resume(adminName string) error {
 		return fmt.Errorf("the printer is not paused (state: %s)", state)
 	}
 
-	payload := fmt.Sprintf(`{"print":{"sequence_id":"%d","command":"resume"}}`, p.nextSequence())
-	if err := p.publishCommand(payload); err != nil {
+	sequence := p.nextSequence()
+	payload := fmt.Sprintf(`{"print":{"sequence_id":"%d","command":"resume"}}`, sequence)
+	if err := p.sendCommand(sequence, "resume", payload); err != nil {
 		return err
 	}
 
@@ -1729,15 +1753,16 @@ func (p *printer) setLight(on bool) error {
 		mode = "on"
 	}
 
+	sequence := p.nextSequence()
 	payload := fmt.Sprintf(
 		`{"system":{"sequence_id":"%d","command":"ledctrl","led_node":"chamber_light","led_mode":"%s","led_on_time":500,"led_off_time":500,"loop_times":0,"interval_time":0}}`,
-		p.nextSequence(), mode)
+		sequence, mode)
 
-	if err := p.publishCommand(payload); err != nil {
+	if err := p.sendCommand(sequence, "ledctrl", payload); err != nil {
 		return err
 	}
 
-	// Reflect it immediately; the printer confirms in its next report
+	// Not refused, so reflect it now; the printer confirms in its next report
 	p.mu.Lock()
 	p.lightOn = on
 	p.mu.Unlock()
@@ -1759,32 +1784,18 @@ func (p *printer) recordAction(action, adminName string) {
 // stop asks the printer to abort the current job. Read-only everywhere else,
 // this is the single command the system can send, and only admins reach it.
 func (p *printer) stop(adminName string) error {
-	p.mu.Lock()
-	client := p.client
-	online := !p.lastReport.IsZero() && time.Since(p.lastReport) < statusStaleAfter
+	p.mu.RLock()
 	state := p.state
-	p.sequence++
-	sequence := p.sequence
-	p.mu.Unlock()
-
-	if client == nil || !client.IsConnected() || !online {
-		return fmt.Errorf("printer is not reachable")
-	}
+	p.mu.RUnlock()
 
 	if !stoppableStates[strings.ToUpper(state)] {
 		return fmt.Errorf("nothing is printing right now (state: %s)", state)
 	}
 
-	payload := fmt.Sprintf(
-		`{"print":{"sequence_id":"%d","command":"stop"}}`, sequence)
-
-	topic := fmt.Sprintf("device/%s/request", p.cfg.Serial)
-	token := client.Publish(topic, 0, false, payload)
-	if !token.WaitTimeout(10*time.Second) || token.Error() != nil {
-		if token.Error() != nil {
-			return fmt.Errorf("could not send the stop command: %w", token.Error())
-		}
-		return fmt.Errorf("timed out sending the stop command")
+	sequence := p.nextSequence()
+	payload := fmt.Sprintf(`{"print":{"sequence_id":"%d","command":"stop"}}`, sequence)
+	if err := p.sendCommand(sequence, "stop", payload); err != nil {
+		return err
 	}
 
 	p.recordAction("stop", adminName)

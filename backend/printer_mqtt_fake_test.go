@@ -27,6 +27,9 @@ type fakePrinterMQTT struct {
 	passwords []string // every password tried, in order
 	accepted  int
 	conns     []net.Conn
+	// answer, when set, builds the printer's reply to a command the client
+	// publishes; nil sends nothing back.
+	answer func(payload []byte) []byte
 }
 
 func newFakePrinterMQTT(t *testing.T, serial, code string) *fakePrinterMQTT {
@@ -199,6 +202,20 @@ func (f *fakePrinterMQTT) serve(conn net.Conn) {
 			conn.Write(append(append([]byte{0x30}, encodeRemainingLength(len(packet))...), packet...))
 
 		case 3: // PUBLISH from the client, QoS 0 - nothing to acknowledge
+			_, payload := mqttString(body)
+			f.mu.Lock()
+			answer := f.answer
+			f.mu.Unlock()
+			if answer == nil {
+				break
+			}
+			if reply := answer(payload); reply != nil {
+				topic := "device/" + f.serial + "/report"
+				packet := []byte{byte(len(topic) >> 8), byte(len(topic))}
+				packet = append(packet, topic...)
+				packet = append(packet, reply...)
+				conn.Write(append(append([]byte{0x30}, encodeRemainingLength(len(packet))...), packet...))
+			}
 		case 12: // PINGREQ
 			conn.Write([]byte{0xD0, 0x00})
 		case 14: // DISCONNECT

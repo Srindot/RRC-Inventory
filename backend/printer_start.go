@@ -15,7 +15,12 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// startPendingFor is how long an accepted start blocks another one while the
+// printer has yet to leave its idle state.
+const startPendingFor = 60 * time.Second
 
 // startableStates are the states where a new job can be dispatched. Sending a
 // project_file to a printer that is already running is rejected by the
@@ -162,6 +167,13 @@ func validateStart(req *StartRequest) error {
 	if _, _, ok := splitUploadSuffix(name); !ok {
 		return fmt.Errorf("only .3mf and .gcode files can be printed")
 	}
+	// project_file opens Metadata/plate_N.gcode inside a 3MF. A bare .gcode
+	// has no such entry, so the firmware would drop back to idle with nothing
+	// said about why.
+	if !strings.HasSuffix(strings.ToLower(name), ".3mf") {
+		return fmt.Errorf("a plain .gcode file can only be started from the printer's screen - " +
+			"export it from Bambu Studio as a sliced .gcode.3mf to start it from here")
+	}
 	req.FileName = name
 
 	if req.Plate == 0 {
@@ -190,13 +202,30 @@ func (p *printer) startPrint(req StartRequest, adminName string) error {
 		return err
 	}
 
-	p.mu.RLock()
+	// Checked and claimed in one step: the state stays IDLE or FINISH for a
+	// few seconds after an accepted start, and two admins (or one retrying)
+	// must not both get a job out in that window.
+	p.mu.Lock()
 	state := strings.ToUpper(p.state)
-	p.mu.RUnlock()
-
 	if !startableStates[state] {
+		p.mu.Unlock()
 		return fmt.Errorf("the printer is busy (state: %s) - wait for it to finish", state)
 	}
+	if time.Now().Before(p.startPendingUntil) {
+		p.mu.Unlock()
+		return fmt.Errorf("a print was just started on this printer - give it a minute to begin")
+	}
+	p.startPendingUntil = time.Now().Add(startPendingFor)
+	p.mu.Unlock()
+
+	started := false
+	defer func() {
+		if !started {
+			p.mu.Lock()
+			p.startPendingUntil = time.Time{}
+			p.mu.Unlock()
+		}
+	}()
 
 	// Refuse a file that is not actually there. Without this the firmware
 	// accepts the command, fails to open the file, and drops back to idle with
@@ -217,9 +246,11 @@ func (p *printer) startPrint(req StartRequest, adminName string) error {
 		return fmt.Errorf("%s is not on the printer - send it first", req.FileName)
 	}
 
-	if err := p.publishCommand(projectFilePayload(p.nextSequence(), req)); err != nil {
+	sequence := p.nextSequence()
+	if err := p.sendCommand(sequence, "project_file", projectFilePayload(sequence, req)); err != nil {
 		return err
 	}
+	started = true
 
 	p.recordAction("start", adminName)
 	log.Printf("printer %s: start %s (plate %d, bed %s, ams %v slot %d) requested by %s",
