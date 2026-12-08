@@ -236,7 +236,11 @@ with your own (`srinath_bracket.3mf`).
 
 **Control.** Starting, pausing, resuming and stopping prints, the chamber light,
 and deleting files from a printer need *control printers* access (Lab Admins
-and Server Admins by default). Prints can be started from the site: the start
+and Server Admins by default). When starting a sliced `.3mf` with the AMS, the dialog reads the file and
+lists each filament the plate uses (colour, type, grams), each with its own AMS
+slot. It starts with the best match by material and colour. Start is blocked
+while a used filament has no slot, or its slot is empty. Prints can be started
+from the site: the start
 dialog shows the latest camera picture and will not send the job until you tick
 that the plate is clear, because a P1S cannot tell and a printer showing
 *Finished* usually still has the last part on it.
@@ -298,13 +302,22 @@ how many documents are waiting. Below that is your print history, where you
 can cancel a document that has not printed yet. If a print fails (paper jam,
 out of paper), you get a notification.
 
-Printing needs an account with *print documents* (every group that can send 3D
-prints gets it). Each account can send 10 documents per 15 minutes; staff with
-*control printers* have no limit, can see everyone's prints and can cancel any
-of them.
+Before printing, the page shows a preview: every page of a PDF (drawn by the
+server), or the photo. Pages outside the chosen range are dimmed and everything
+is grey when colour is off, with a count such as "3 pages, 2 copies = 3 sheets
+of A4". Black-and-white documents are converted to grey before printing, so
+they use only black ink.
 
-Documents go through a CUPS container (`cups/`). It converts them using the
-printer's driverless IPP Everywhere support, so no Brother driver is needed.
+Printing needs an account with *print documents* (every group that can send 3D
+prints gets it). Each account can send 10 documents per 15 minutes, at most 60
+sheets per document and 120 sheets per 24 hours. Staff with *control printers*
+have no limits, can see everyone's prints and can cancel any of them.
+
+Documents go through a CUPS container (`cups/`). It converts them to PWG
+raster using the printer's driverless IPP Everywhere support, so no Brother
+driver is needed. The queue's description is kept on a volume, so a printer
+that is asleep when the site starts still gets a queue, and documents wait in
+it.
 
 ### Configuration
 

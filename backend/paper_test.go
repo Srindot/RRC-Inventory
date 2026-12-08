@@ -7,9 +7,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestIPPRoundTrip(t *testing.T) {
@@ -172,5 +174,58 @@ func TestPaperConfig(t *testing.T) {
 	}
 	if got := friendlyReasons([]string{"media-empty-error", "media-needed", "none"}); got != "out of paper" {
 		t.Errorf("friendlyReasons = %q", got)
+	}
+}
+
+func TestCountSheets(t *testing.T) {
+	ctx := context.Background()
+	png := []byte("\x89PNG\r\n\x1a\n")
+	if _, s, _ := countSheets(ctx, png, "image/png", nil, 3, "one-sided"); s != 3 {
+		t.Errorf("photo x3 = %d sheets", s)
+	}
+	if _, err := exec.LookPath("pdfinfo"); err != nil {
+		t.Skip("pdfinfo not installed")
+	}
+	pdf := []byte(tinyPDF)
+	if p, s, err := countSheets(ctx, pdf, "application/pdf", nil, 2, "two-sided-long-edge"); err != nil || p != 1 || s != 2 {
+		t.Errorf("1 page x2 duplex: %d pages %d sheets %v", p, s, err)
+	}
+	if _, _, err := countSheets(ctx, pdf, "application/pdf", [][2]int{{5, 9}}, 1, "one-sided"); err == nil {
+		t.Error("a range past the last page was accepted")
+	}
+}
+
+func TestCleanJobNameCutsBytesSafely(t *testing.T) {
+	name := strings.Repeat("印", 150) + ".pdf" // 3 bytes each
+	got := cleanJobName(name)
+	if len(got) > 200 || !utf8.ValidString(got) {
+		t.Errorf("len %d valid %v", len(got), utf8.ValidString(got))
+	}
+}
+
+// A cancel CUPS refuses (the job already printed) must not be logged as
+// cancelled.
+func TestCancelRefusedKeepsRealState(t *testing.T) {
+	fake := &fakeIPP{jobState: 9}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		req, _ := decodeIPPResponse(body)
+		if req.Status == ippOpCancelJob {
+			w.Write(ippReply(0x0507, ippString(ippTagText, "status-message", "job is already completed")))
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		fake.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	pp := &PaperPrinter{cfg: PaperConfig{CupsURL: srv.URL + "/printers/paper", PrinterURL: srv.URL + "/ipp/print"},
+		client: srv.Client(), db: nil}
+	job := &PaperJob{CupsJobID: 42, State: PaperPrinting}
+	pp.updateRow = func(*PaperJob, map[string]any) {}
+	if err := pp.Cancel(context.Background(), job, "Nav"); err == nil {
+		t.Fatal("refused cancel reported as done")
+	}
+	if job.State != PaperDone {
+		t.Errorf("state = %q, want done", job.State)
 	}
 }

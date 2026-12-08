@@ -42,7 +42,9 @@ FROM alpine:3.22.2 AS production
 # Timezone data, so TZ (e.g. Asia/Kolkata) actually resolves - without this
 # Go silently falls back to UTC and due dates shift by hours.
 # su-exec lets the entrypoint drop from root to the app user.
-RUN apk add --no-cache tzdata su-exec \
+# ghostscript and poppler-utils: the paper printer turns black-and-white
+# documents grey and draws page previews (paper_gray.go, paper_preview.go).
+RUN apk add --no-cache tzdata su-exec ghostscript poppler-utils \
     && addgroup -S app \
     && adduser -S -G app -H -h /app app
 

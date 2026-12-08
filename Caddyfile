@@ -32,14 +32,14 @@
         max_size 220MB
     }
     # Documents for the paper printer: 25 MB (paperMaxBytes in backend/paper.go)
-    @paper_upload path /api/paper/jobs
+    @paper_upload path /api/paper/jobs /api/paper/preview
     request_body @paper_upload {
         max_size 27MB
     }
     @api_other {
         path /api/*
         not path /api/printers/*/files
-        not path /api/paper/jobs
+        not path /api/paper/jobs /api/paper/preview
     }
     request_body @api_other {
         max_size 15MB

@@ -34,6 +34,13 @@
     let statusTimer;
     let jobsTimer;
 
+    // Preview: { loading } while drawing, then { pages, images } or { error }.
+    // PDFs are drawn by the server; photos are shown straight from the file.
+    let preview = null;
+    let previewSeq = 0;
+    let imageURL = '';
+    let bigPage = -1; // index of the page shown large, -1 for none
+
     $: loggedIn = !!user;
     $: canPrint = can(user, 'print_paper');
     $: canManage = can(user, 'manage_printers');
@@ -115,6 +122,7 @@
 
     onDestroy(() => {
         stopPolling();
+        if (imageURL) URL.revokeObjectURL(imageURL);
         if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
     });
 
@@ -130,6 +138,64 @@
         }
         file = f;
         pages = '';
+        showPreview(f);
+    }
+
+    function clearPreview() {
+        previewSeq++;
+        if (imageURL) URL.revokeObjectURL(imageURL);
+        imageURL = '';
+        preview = null;
+        bigPage = -1;
+    }
+
+    async function showPreview(f) {
+        clearPreview();
+        if (!(f.type === 'application/pdf' || /\.pdf$/i.test(f.name))) {
+            imageURL = URL.createObjectURL(f);
+            preview = { pages: 1, images: [imageURL] };
+            return;
+        }
+        const seq = previewSeq;
+        preview = { loading: true };
+        const form = new FormData();
+        form.append('file', f);
+        try {
+            const res = await api('/api/paper/preview', { method: 'POST', body: form });
+            const body = await res.json().catch(() => ({}));
+            if (seq !== previewSeq) return; // another file was chosen meanwhile
+            preview = res.ok
+                ? { pages: body.pages, images: body.images || [] }
+                : { error: body.error || 'No preview for this file - you can still print it', pages: body.pages || 0, images: [] };
+        } catch {
+            if (seq === previewSeq) preview = { error: 'Could not reach the server for a preview', images: [] };
+        }
+    }
+
+    // The pages a range like "1-3,5" picks, or null for all of them. Mirrors
+    // the server's check; anything it cannot read counts as all pages here
+    // and the server says what is wrong when you print.
+    function pickedPages(text, total) {
+        const t = (text || '').replace(/\s+/g, '');
+        if (!t || !total) return null;
+        if (!/^\d+(-\d+)?(,\d+(-\d+)?)*$/.test(t)) return null;
+        const picked = new Set();
+        for (const part of t.split(',')) {
+            const [a, b = a] = part.split('-').map(Number);
+            for (let p = a; p <= Math.min(b, total); p++) if (p >= 1) picked.add(p);
+        }
+        return picked;
+    }
+
+    $: picked = isPdf ? pickedPages(pages, preview?.pages) : null;
+    $: pageCount = preview?.pages ? (picked ? picked.size : preview.pages) : 0;
+    $: sheets = pageCount ? Math.ceil(pageCount / (sides === 'one-sided' ? 1 : 2)) * Math.max(1, Number(copies) || 1) : 0;
+
+    function onKey(e) {
+        if (bigPage < 0) return;
+        if (e.key === 'Escape') bigPage = -1;
+        else if (e.key === 'ArrowRight' && bigPage < preview.images.length - 1) bigPage++;
+        else if (e.key === 'ArrowLeft' && bigPage > 0) bigPage--;
     }
 
     function onDrop(e) {
@@ -156,6 +222,7 @@
                 file = null;
                 copies = 1;
                 pages = '';
+                clearPreview();
                 if (fileInput) fileInput.value = '';
                 await loadJobs();
                 scheduleJobs();
@@ -227,6 +294,8 @@
         return s === 'one-sided' ? '1-sided' : s === 'two-sided-short-edge' ? '2-sided, flip on short edge' : '2-sided';
     }
 </script>
+
+<svelte:window on:keydown={onKey} />
 
 <div class="page-header d-print-none mt-0 mb-3">
     <div class="row g-2 align-items-center">
@@ -337,6 +406,48 @@
                                 <span class="text-secondary small">- leave off for text; colour uses all four inks</span>
                             </span>
                         </label>
+
+                        {#if preview}
+                            <div class="mt-3">
+                                <div class="d-flex justify-content-between align-items-baseline mb-2">
+                                    <span class="small text-secondary">Preview{color ? '' : ', black and white'}</span>
+                                    {#if pageCount}
+                                        <span class="small">
+                                            <span class="tabular">{pageCount}</span> page{pageCount === 1 ? '' : 's'}{#if Number(copies) > 1}, <span class="tabular">{copies}</span> copies{/if}
+                                            = <strong class="tabular">{sheets}</strong> sheet{sheets === 1 ? '' : 's'} of A4
+                                        </span>
+                                    {/if}
+                                </div>
+                                {#if preview.loading}
+                                    <div class="text-secondary small">Drawing the pages...</div>
+                                {:else}
+                                    {#if preview.error}
+                                        <div class="text-secondary small mb-2">{preview.error}</div>
+                                    {/if}
+                                    {#if preview.images.length}
+                                        <div class="thumbs">
+                                            {#each preview.images as src, i (i)}
+                                                <button
+                                                    type="button"
+                                                    class="thumb"
+                                                    class:skipped={picked && !picked.has(i + 1)}
+                                                    on:click={() => (bigPage = i)}
+                                                    aria-label="Show page {i + 1} large"
+                                                >
+                                                    <img {src} alt="Page {i + 1}" class:gray={!color} loading="lazy" />
+                                                    <span class="tabular">{i + 1}</span>
+                                                </button>
+                                            {/each}
+                                        </div>
+                                        {#if preview.pages > preview.images.length}
+                                            <div class="small text-secondary mt-1">
+                                                Showing the first <span class="tabular">{preview.images.length}</span> of <span class="tabular">{preview.pages}</span> pages
+                                            </div>
+                                        {/if}
+                                    {/if}
+                                {/if}
+                            </div>
+                        {/if}
 
                         <div class="d-flex align-items-center gap-3 mt-3">
                             <button class="btn btn-primary" disabled={!file || sending || !status.queue_ready} on:click={send}>
@@ -458,7 +569,91 @@
     </div>
 {/if}
 
+{#if preview?.images && bigPage >= 0 && bigPage < preview.images.length}
+    <div
+        class="lightbox"
+        role="dialog"
+        tabindex="-1"
+        aria-modal="true"
+        aria-label="Page {bigPage + 1}"
+        on:click|self={() => (bigPage = -1)}
+        on:keydown={(e) => e.key === 'Escape' && (bigPage = -1)}
+    >
+        <div class="lightbox-body">
+            <img src={preview.images[bigPage]} alt="Page {bigPage + 1}" class:gray={!color} />
+            <div class="d-flex justify-content-between align-items-center mt-2 gap-2">
+                <button class="btn btn-sm" disabled={bigPage === 0} on:click={() => bigPage--}>Previous</button>
+                <span class="tabular small">Page {bigPage + 1} of {preview.pages}{picked && !picked.has(bigPage + 1) ? ' - not printed' : ''}</span>
+                <button class="btn btn-sm" disabled={bigPage >= preview.images.length - 1} on:click={() => bigPage++}>Next</button>
+                <button class="btn btn-sm" on:click={() => (bigPage = -1)} aria-label="Close"><IconX size={16} class="icon" /></button>
+            </div>
+        </div>
+    </div>
+{/if}
+
 <style>
+    .thumbs {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+        gap: 0.5rem;
+        max-height: 420px;
+        overflow-y: auto;
+    }
+
+    .thumb {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 0.2rem;
+        padding: 0.25rem;
+        border: 1px solid var(--tblr-border-color);
+        border-radius: var(--tblr-border-radius, 4px);
+        background: transparent;
+        cursor: zoom-in;
+        font-size: 0.75rem;
+        color: inherit;
+    }
+
+    .thumb img {
+        width: 100%;
+        background: #fff;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
+    }
+
+    .thumb.skipped {
+        opacity: 0.3;
+    }
+
+    .gray {
+        filter: grayscale(1);
+    }
+
+    .lightbox {
+        position: fixed;
+        inset: 0;
+        z-index: 1050;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 1rem;
+        background: rgba(0, 0, 0, 0.6);
+    }
+
+    .lightbox-body {
+        max-width: min(640px, 100%);
+        max-height: 100%;
+        overflow: auto;
+        padding: 0.75rem;
+        border-radius: var(--tblr-border-radius-lg, 8px);
+        background: var(--tblr-bg-surface);
+    }
+
+    .lightbox-body img {
+        display: block;
+        width: 100%;
+        background: #fff;
+    }
+
     .dropzone {
         display: flex;
         flex-direction: column;

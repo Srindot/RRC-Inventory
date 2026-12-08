@@ -32,6 +32,7 @@ const (
 	ippTagRange               byte = 0x33
 	ippTagBegCollection       byte = 0x34
 	ippTagEndCollection       byte = 0x37
+	ippTagText                byte = 0x41
 	ippTagName                byte = 0x42
 	ippTagKeyword             byte = 0x44
 	ippTagURI                 byte = 0x45

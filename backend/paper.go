@@ -15,6 +15,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -27,20 +28,28 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 
 const (
-	paperQueue        = "paper"
-	paperMaxBytes     = 25 << 20
-	paperMaxCopies    = 20
-	paperRateWindow   = 15 * time.Minute
-	paperRateJobs     = 10
-	paperPollEvery    = 8 * time.Second
-	paperStatusMaxAge = 10 * time.Second
-	paperMedia        = "iso_a4_210x297mm"
+	paperQueue      = "paper"
+	paperMaxBytes   = 25 << 20
+	paperMaxCopies  = 20
+	paperRateWindow = 15 * time.Minute
+	paperRateJobs   = 10
+	// Sheets of paper: per document, and per person per day. Staff who
+	// control printers are not limited.
+	paperMaxSheetsPerJob = 60
+	paperMaxSheetsPerDay = 120
+	// How long a submit may take once started, whether or not the browser
+	// is still waiting: a job CUPS has taken must always be recorded.
+	paperSubmitTimeout = 2 * time.Minute
+	paperPollEvery     = 8 * time.Second
+	paperStatusMaxAge  = 10 * time.Second
+	paperMedia         = "iso_a4_210x297mm"
 )
 
 // Job states as the site shows them.
@@ -52,23 +61,28 @@ const (
 	PaperCancelled = "cancelled"
 )
 
+var errPaperRate = errors.New("too many documents in a short time")
+
 // PaperJob is one document sent to the paper printer.
 type PaperJob struct {
-	ID        uint       `json:"id" gorm:"primaryKey"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt time.Time  `json:"-"`
-	UserID    uint       `json:"-" gorm:"index"`
-	UserName  string     `json:"user_name"`
-	FileName  string     `json:"file_name"`
-	Copies    int        `json:"copies"`
-	Color     bool       `json:"color"`
-	Sides     string     `json:"sides"`
-	Pages     string     `json:"pages"`
-	CupsJobID int        `json:"-" gorm:"index"`
-	State     string     `json:"state" gorm:"index"`
-	Detail    string     `json:"detail"`
-	Sheets    int        `json:"sheets"`
-	EndedAt   *time.Time `json:"ended_at"`
+	ID        uint      `json:"id" gorm:"primaryKey"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"-"`
+	UserID    uint      `json:"-" gorm:"index"`
+	UserName  string    `json:"user_name"`
+	FileName  string    `json:"file_name"`
+	Copies    int       `json:"copies"`
+	Color     bool      `json:"color"`
+	Sides     string    `json:"sides"`
+	Pages     string    `json:"pages"`
+	CupsJobID int       `json:"-" gorm:"index"`
+	State     string    `json:"state" gorm:"index"`
+	Detail    string    `json:"detail"`
+	Sheets    int       `json:"sheets"`
+	// Planned is the sheet count worked out before printing, used for the
+	// daily allowance
+	Planned int        `json:"planned"`
+	EndedAt *time.Time `json:"ended_at"`
 }
 
 // PaperConfig is the PAPER_PRINTER setting.
@@ -135,6 +149,17 @@ type PaperPrinter struct {
 
 	mu     sync.Mutex
 	status PaperStatus
+
+	// updateRow saves changes to a job row; tests replace it
+	updateRow func(job *PaperJob, updates map[string]any)
+}
+
+func (pp *PaperPrinter) saveJob(job *PaperJob, updates map[string]any) {
+	if pp.updateRow != nil {
+		pp.updateRow(job, updates)
+		return
+	}
+	pp.db.Model(job).Updates(updates)
 }
 
 func loadPaperPrinter(db *gorm.DB) *PaperPrinter {
@@ -319,8 +344,14 @@ func cleanJobName(name string) string {
 		}
 		return r
 	}, name)
-	if r := []rune(name); len(r) > 120 {
-		name = string(r[:120])
+	// IPP names are at most 255 bytes; cut at a character boundary well
+	// inside that, so a long CJK or emoji name cannot get the job refused.
+	if len(name) > 200 {
+		cut := 200
+		for cut > 0 && !utf8.RuneStart(name[cut]) {
+			cut--
+		}
+		name = name[:cut]
 	}
 	if name == "" || name == "." || name == "/" {
 		name = "document"
@@ -365,10 +396,94 @@ func (req *PaperRequest) validate(st PaperStatus) ([][2]int, string, error) {
 }
 
 // Submit hands a document to the queue and logs it.
-func (pp *PaperPrinter) Submit(ctx context.Context, me authUser, req PaperRequest) (PaperJob, error) {
+// userLocks serialises one person's submits, so the rate and sheet checks
+// and the job they let through cannot be raced by parallel uploads.
+var userLocks sync.Map // uint -> *sync.Mutex
+
+func lockUser(id uint) func() {
+	m, _ := userLocks.LoadOrStore(id, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// countSheets works out the pages a request prints and the sheets that
+// takes. PDFs are counted with poppler; a photo is one page.
+func countSheets(ctx context.Context, data []byte, format string, ranges [][2]int, copies int, sides string) (pages, sheets int, err error) {
+	total := 1
+	if format == "application/pdf" {
+		total, err = pdfPageCount(ctx, data)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	pages = total
+	if ranges != nil {
+		pages = 0
+		for _, r := range ranges {
+			if r[0] > total {
+				continue
+			}
+			pages += min(r[1], total) - r[0] + 1
+		}
+		if pages == 0 {
+			return 0, 0, fmt.Errorf("the document has %d page(s); none of the pages you chose are in it", total)
+		}
+	}
+	perCopy := pages
+	if sides != "one-sided" {
+		perCopy = (pages + 1) / 2
+	}
+	return pages, perCopy * copies, nil
+}
+
+// Submit hands a document to the queue and logs it. staff skips the rate and
+// sheet limits.
+func (pp *PaperPrinter) Submit(ctx context.Context, me authUser, staff bool, req PaperRequest) (PaperJob, error) {
+	// Once the document is on its way it is finished even if the browser
+	// goes away: otherwise CUPS could take a job the log never records, and
+	// the sender would retry and print it twice.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), paperSubmitTimeout)
+	defer cancel()
+
 	ranges, format, err := req.validate(pp.Status(ctx))
 	if err != nil {
 		return PaperJob{}, err
+	}
+
+	_, sheets, err := countSheets(ctx, req.Data, format, ranges, req.Copies, req.Sides)
+	if err != nil {
+		return PaperJob{}, err
+	}
+
+	unlock := lockUser(me.ID)
+	defer unlock()
+	if !staff {
+		var recent int64
+		pp.db.Model(&PaperJob{}).Where("user_id = ? AND created_at > ?", me.ID, time.Now().Add(-paperRateWindow)).Count(&recent)
+		if recent >= paperRateJobs {
+			return PaperJob{}, errPaperRate
+		}
+		if sheets > paperMaxSheetsPerJob {
+			return PaperJob{}, fmt.Errorf("that is %d sheets; one print can be at most %d - choose fewer pages or copies, or ask a staff member", sheets, paperMaxSheetsPerJob)
+		}
+		var today int64
+		pp.db.Model(&PaperJob{}).Where("user_id = ? AND created_at > ? AND state <> ?", me.ID, time.Now().Add(-24*time.Hour), PaperCancelled).
+			Select("COALESCE(SUM(planned), 0)").Scan(&today)
+		if int(today)+sheets > paperMaxSheetsPerDay {
+			return PaperJob{}, fmt.Errorf("that is %d sheets, and you have used %d of your %d for the last 24 hours - ask a staff member if you need more", sheets, today, paperMaxSheetsPerDay)
+		}
+	}
+
+	// Black and white has to be done here; see paper_gray.go.
+	document := req.Data
+	if !req.Color {
+		gray, grayFormat, err := toGrayscale(ctx, req.Data, format)
+		if err != nil {
+			log.Printf("paper: could not make %s grey (%v); sending it as it is", req.FileName, err)
+		} else {
+			document, format = gray, grayFormat
+		}
 	}
 
 	colorMode := "monochrome"
@@ -394,20 +509,25 @@ func (pp *PaperPrinter) Submit(ctx context.Context, me authUser, req PaperReques
 		ippString(ippTagName, "requesting-user-name", fmt.Sprintf("rrc-%d", me.ID)),
 		ippString(ippTagName, "job-name", req.FileName),
 		ippString(ippTagMimeType, "document-format", format),
-	}, job), bytes.NewReader(req.Data))
+	}, job), bytes.NewReader(document))
 	if err != nil {
 		log.Printf("paper: print job from %s failed: %v", me.Name, err)
 		return PaperJob{}, fmt.Errorf("the print queue did not take the job - try again, or tell a staff member if it keeps failing")
 	}
+	jobID := resp.num("job-id")
+	if jobID <= 0 {
+		log.Printf("paper: CUPS took %s from %s but gave no job id", req.FileName, me.Name)
+		return PaperJob{}, fmt.Errorf("the print queue answered oddly - check the printer before sending it again")
+	}
 
 	record := PaperJob{UserID: me.ID, UserName: me.Name, FileName: req.FileName, Copies: req.Copies,
 		Color: req.Color, Sides: req.Sides, Pages: strings.ReplaceAll(req.Pages, " ", ""),
-		CupsJobID: resp.num("job-id"), State: PaperQueued}
+		CupsJobID: jobID, State: PaperQueued, Planned: sheets}
 	if err := pp.db.Create(&record).Error; err != nil {
 		log.Printf("paper: job %d from %s printed but not logged: %v", record.CupsJobID, me.Name, err)
 	}
-	log.Printf("paper: %s sent %s (%d copies, %s, %s) as job %d",
-		me.Name, req.FileName, req.Copies, colorMode, req.Sides, record.CupsJobID)
+	log.Printf("paper: %s sent %s (%d copies, %s, %s, %d sheets) as job %d",
+		me.Name, req.FileName, req.Copies, colorMode, req.Sides, sheets, record.CupsJobID)
 	return record, nil
 }
 
@@ -426,12 +546,15 @@ func (pp *PaperPrinter) Cancel(ctx context.Context, job *PaperJob, by string) er
 		if !asIPPStatus(err, &se) {
 			return fmt.Errorf("the print queue could not be reached")
 		}
-		// Already gone or finished in CUPS: the poller will record how.
-		log.Printf("paper: cancel of job %d: %v", job.CupsJobID, err)
+		// CUPS would not cancel it - usually because it has just printed.
+		// Record what really happened instead of calling it cancelled.
+		log.Printf("paper: cancel of job %d refused: %v", job.CupsJobID, err)
+		pp.refreshJob(ctx, job)
+		return fmt.Errorf("too late to cancel - it has already gone to the printer")
 	}
 	now := time.Now()
 	job.State, job.EndedAt, job.Detail = PaperCancelled, &now, "Cancelled by "+by
-	pp.db.Model(job).Updates(map[string]any{"state": job.State, "ended_at": now, "detail": job.Detail})
+	pp.saveJob(job, map[string]any{"state": job.State, "ended_at": now, "detail": job.Detail})
 	log.Printf("paper: job %d (%s) cancelled by %s", job.CupsJobID, job.FileName, by)
 	return nil
 }
@@ -498,7 +621,13 @@ func (pp *PaperPrinter) pollOnce(ctx context.Context) {
 		return
 	}
 	for i := range open {
-		job := &open[i]
+		pp.refreshJob(ctx, &open[i])
+	}
+}
+
+// refreshJob brings one job's row in line with CUPS.
+func (pp *PaperPrinter) refreshJob(ctx context.Context, job *PaperJob) {
+	{
 		jobCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		resp, err := ippDo(jobCtx, pp.client, pp.cfg.CupsURL, encodeIPPRequest(ippOpGetJobAttributes, []ippAttr{
 			ippString(ippTagURI, "printer-uri", ippURI(pp.cfg.CupsURL)),
@@ -516,7 +645,7 @@ func (pp *PaperPrinter) pollOnce(ctx context.Context) {
 			if asIPPStatus(err, &se) && se.Status == ippStatusNotFound {
 				state, detail = PaperFailed, "The print queue lost this job (it was restarted)"
 			} else {
-				continue // CUPS unreachable: try again next round
+				return // CUPS unreachable: try again next round
 			}
 		} else {
 			state = paperJobState(resp.num("job-state"))
@@ -527,7 +656,11 @@ func (pp *PaperPrinter) pollOnce(ctx context.Context) {
 			}
 			reasons := friendlyReasons(resp.strs("job-state-reasons"))
 			if reasons == "" && state == PaperFailed {
-				reasons = resp.str("job-printer-state-message")
+				// CUPS's own plumbing messages ("Failed to connect to system
+				// bus") are not the printer's reason; leave those out.
+				if msg := resp.str("job-printer-state-message"); !strings.Contains(strings.ToLower(msg), "system bus") {
+					reasons = msg
+				}
 			}
 			if state == PaperQueued || state == PaperPrinting {
 				// While waiting, say on what - the printer's own reasons
@@ -541,7 +674,7 @@ func (pp *PaperPrinter) pollOnce(ctx context.Context) {
 			}
 		}
 		if state == "" {
-			continue
+			return
 		}
 		if state != job.State {
 			updates["state"] = state
@@ -555,10 +688,12 @@ func (pp *PaperPrinter) pollOnce(ctx context.Context) {
 			updates["ended_at"] = now
 		}
 		if len(updates) == 0 {
-			continue
+			return
 		}
-		pp.db.Model(job).Updates(updates)
-		if state == PaperFailed && job.State != PaperFailed {
+		previous := job.State
+		pp.saveJob(job, updates)
+		job.State, job.Detail = state, detail
+		if state == PaperFailed && previous != PaperFailed {
 			why := detail
 			if why == "" {
 				why = "the printer gave no reason"
@@ -610,17 +745,12 @@ func registerPaperRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionSto
 			c.JSON(403, gin.H{"error": "Your account is not allowed to print documents"})
 			return
 		}
-		if !me.can(PermManagePrinters) {
-			var recent int64
-			db.Model(&PaperJob{}).Where("user_id = ? AND created_at > ?", me.ID, time.Now().Add(-paperRateWindow)).Count(&recent)
-			if recent >= paperRateJobs {
-				c.JSON(429, gin.H{"error": "You have sent a lot of documents in a short time. Wait a few minutes and try again."})
-				return
-			}
-		}
-
 		header, err := c.FormFile("file")
 		if err != nil {
+			if bodyTooLarge(err) {
+				c.JSON(413, gin.H{"error": fmt.Sprintf("Files can be at most %d MB", paperMaxBytes>>20)})
+				return
+			}
 			c.JSON(400, gin.H{"error": "Choose a file to print"})
 			return
 		}
@@ -641,15 +771,59 @@ func registerPaperRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessionSto
 		}
 		copies, _ := strconv.Atoi(c.DefaultPostForm("copies", "1"))
 
-		job, err := pp.Submit(c.Request.Context(), me, PaperRequest{
+		job, err := pp.Submit(c.Request.Context(), me, me.can(PermManagePrinters), PaperRequest{
 			FileName: header.Filename, Data: data, Copies: copies,
 			Color: c.PostForm("color") == "true", Sides: c.PostForm("sides"), Pages: c.PostForm("pages"),
 		})
+		if errors.Is(err, errPaperRate) {
+			c.JSON(429, gin.H{"error": "You have sent a lot of documents in a short time. Wait a few minutes and try again."})
+			return
+		}
 		if err != nil {
 			c.JSON(400, gin.H{"error": err.Error()})
 			return
 		}
 		c.JSON(200, job)
+	})
+
+	// Pages of a PDF as pictures, before printing (paper_preview.go). Photos
+	// are previewed in the browser.
+	paper.POST("/preview", limitBody(paperMaxBytes+1<<20), func(c *gin.Context) {
+		me := currentUser(c)
+		if pp == nil || !me.can(PermPrintPaper) {
+			c.JSON(403, gin.H{"error": "Your account is not allowed to print documents"})
+			return
+		}
+		header, err := c.FormFile("file")
+		if err != nil || header.Size > paperMaxBytes {
+			c.JSON(400, gin.H{"error": "Choose a PDF of at most 25 MB"})
+			return
+		}
+		f, err := header.Open()
+		if err != nil {
+			c.JSON(400, gin.H{"error": "Could not read the file"})
+			return
+		}
+		data, err := io.ReadAll(io.LimitReader(f, paperMaxBytes+1))
+		f.Close()
+		if err != nil {
+			c.JSON(400, gin.H{"error": "Could not read the file"})
+			return
+		}
+		// One preview at a time per server: each runs poppler on a
+		// stranger's PDF, which can take a while and a lot of memory.
+		select {
+		case previewSlot <- struct{}{}:
+			defer func() { <-previewSlot }()
+		case <-c.Request.Context().Done():
+			return
+		}
+		preview, err := renderPreview(c.Request.Context(), data)
+		if err != nil {
+			c.JSON(422, gin.H{"error": err.Error(), "pages": preview.Pages})
+			return
+		}
+		c.JSON(200, preview)
 	})
 
 	paper.POST("/jobs/:id/cancel", func(c *gin.Context) {

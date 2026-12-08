@@ -68,6 +68,11 @@ services:
       PAPER_PRINTER_URI: ${PAPER_PRINTER_URI:-}
     expose:
       - "631"
+    volumes:
+      # Jobs and the job-id counter outlive a rebuild, so the site's log
+      # never points at a recycled job number.
+      - cups_spool:/var/spool/cups
+      - cups_cache:/var/cache/cups
 
   # SvelteKit Frontend
   frontend:
@@ -106,3 +111,5 @@ volumes:
   uploads_data:
   caddy_data:
   caddy_config:
+  cups_spool:
+  cups_cache:

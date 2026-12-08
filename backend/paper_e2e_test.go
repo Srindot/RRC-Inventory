@@ -48,7 +48,7 @@ func TestPaperEndToEnd(t *testing.T) {
 
 	me := authUser{User: User{Name: "Tester"}}
 	me.ID = 7
-	job, err := pp.Submit(ctx, me, PaperRequest{FileName: "test.pdf", Data: []byte(tinyPDF), Copies: 2,
+	job, err := pp.Submit(ctx, me, false, PaperRequest{FileName: "test.pdf", Data: []byte(tinyPDF), Copies: 2,
 		Sides: "two-sided-long-edge", Pages: "1"})
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +72,7 @@ func TestPaperEndToEnd(t *testing.T) {
 	t.Logf("printed: %+v", job)
 
 	// A second job, cancelled straight away
-	job2, err := pp.Submit(ctx, me, PaperRequest{FileName: "cancel.pdf", Data: []byte(tinyPDF)})
+	job2, err := pp.Submit(ctx, me, false, PaperRequest{FileName: "cancel.pdf", Data: []byte(tinyPDF)})
 	if err != nil {
 		t.Fatal(err)
 	}
