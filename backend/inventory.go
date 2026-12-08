@@ -515,6 +515,9 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 					return err
 				}
 			}
+			if block, _ := borrowCheck(tx, item, me, loggedIn); block != "" {
+				return httpError{409, block, nil}
+			}
 			if item.Tracked && !req.Accept {
 				return httpError{400, item.Name + " is a tracked item: tick that you take responsibility for it", nil}
 			}
