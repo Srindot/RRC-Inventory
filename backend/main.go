@@ -600,10 +600,14 @@ func main() {
 	if err := setupInventory(db); err != nil {
 		log.Fatalf("failed to set up inventory: %v", err)
 	}
+	if err := setupLabPeople(db); err != nil {
+		log.Fatalf("failed to set up purchases, announcements and presence: %v", err)
+	}
 	if err := backfillAssetTags(db); err != nil {
 		log.Fatalf("failed to give items asset tags: %v", err)
 	}
 	go runReminders(db)
+	go runLabPeopleLoop(db)
 
 	// Connect to the lab's 3D printers, if any are configured
 	printers := loadPrinterManager(db)
@@ -923,6 +927,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 		registerInventoryRoutes(api, db, sessions, requireLogin)
 		registerThreadRoutes(api, db, requireLogin)
 		registerDashboardRoutes(api, db, requireLogin)
+		registerLabPeopleRoutes(api, db, sessions, requireLogin)
 
 		admin := api.Group("/admin")
 		{
