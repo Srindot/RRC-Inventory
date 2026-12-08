@@ -267,7 +267,6 @@ export const PAGES = [
         color: 'green',
         section: 'labs',
         access: LOGGED_IN,
-        ready: false,
         keywords: ['presence', 'sign in', 'sign out', 'after hours', 'emergency contacts']
     },
     {
@@ -279,7 +278,6 @@ export const PAGES = [
         color: 'orange',
         section: 'labs',
         access: LOGGED_IN,
-        ready: false,
         keywords: ['news', 'notice', 'banner']
     },
 
@@ -327,7 +325,6 @@ export const PAGES = [
         color: 'pink',
         section: 'research',
         access: anyPerm('request_purchases', 'approve_purchases'),
-        ready: false,
         keywords: ['buy', 'order', 'grant', 'procurement']
     },
 

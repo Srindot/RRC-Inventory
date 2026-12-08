@@ -1,5 +1,6 @@
 <script>
     import PageHeader from '$lib/ui/PageHeader.svelte';
+    import EmergencyContactCard from '$lib/EmergencyContactCard.svelte';
     import { onMount } from 'svelte';
     import { api, clearSession, loginUrl, refreshUser } from '$lib/auth.js';
     import { hueFor } from '$lib/palette.js';
@@ -552,6 +553,8 @@
                 </div>
             </section>
         </div>
+
+        <div class="col-12 col-lg-6"><EmergencyContactCard /></div>
     </div>
 {:else}
     <div class="empty">
