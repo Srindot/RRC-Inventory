@@ -130,6 +130,52 @@ loan seven or more days overdue pauses that person's borrowing and booking
 until they answer. A missing item that turns up is marked found, which closes
 the loan.
 
+### Inventory catalogue
+
+**Inventory** (`/items`) is the catalogue: search by name, asset tag, serial
+number or category, and filter by category, location, status (working, needs
+repair, out of service, retired) and kind (equipment or consumable). Every
+item has its own page, `/items/42` or `/items/RRC-0042`, with its photo,
+details, location, who has it, documents (manuals and datasheets) and its full
+history. Quick jump and QR scans open it. Other features add cards to that
+page through `frontend/src/lib/items/sections.js`.
+
+Every item gets an **asset tag** (RRC-0001 upwards). Staff with *manage
+inventory* can type a different one to match a label already on the item
+(RRC-142 becomes RRC-0142; other short labels such as MECH-17 are kept); a
+tag is never used twice, not even after its item is deleted. They can also:
+
+- add, edit and **retire** items (with photo, manufacturer, model and serial
+  numbers, purchase cost and date, funding source, and for consumables the
+  unit, starting stock and reorder level);
+- keep the **locations** tree (`/locations`): labs hold rooms, rooms shelves,
+  shelves bins. Rename and move places, delete them once empty, and move
+  items between them. Moves are logged in each item's history;
+- attach **documents**: PDFs or pictures up to 10MB (checked by their
+  content, not their name) or links;
+- **print labels** (`/labels`): an A4 sheet of QR stickers (24, 14 or 40 per
+  sheet) for chosen items, a location, or everything not printed yet. Print
+  at actual size with no margins. Each item page prints its own label too;
+- **import and export** a CSV (`/items/import`). Choosing a file runs a dry
+  run: columns are matched to fields (change any that are wrong) and each row
+  says whether it adds an item, updates one, changes nothing or has an error.
+  Rows find their item by asset tag, then by name; empty cells change nothing;
+  locations are paths ("Main Lab > Room 2 > Shelf B") and are created when
+  missing. Importing then applies every row in one go, or nothing if any row
+  has an error (unless you choose to skip those rows). A template and an
+  export in the same columns are on the same page.
+
+**Scan a Tag** (`/scan`) reads a label with the camera, or takes a typed tag
+(142 is enough for RRC-0142), and offers to borrow, return or open the item.
+Labels encode `https://<site>/scan?tag=RRC-0142`, so a phone's own camera app
+opens the item too. The in-site camera needs HTTPS (see [HTTPS](#https));
+typing a tag always works.
+
+Retired and out-of-service items can't be borrowed; for an item that needs
+repair the borrow form warns first. The borrow form searches the catalogue by
+name or tag, and an item's page or a scan opens it with the item chosen. The
+rule lives in `borrowCheck` (`backend/catalogue_borrow.go`).
+
 ### Booking the Motion Capture Lab and Mech Lab robots
 
 `/mocap` and `/mechlab` show a week calendar for the mocap lab and for each
@@ -267,7 +313,7 @@ an item or send a print that needs a training.
   quantity, estimated cost each), why, an optional research thread you are a
   member of, the funding source or grant, and how urgent it is. Save it as a
   draft or send it for approval; you can withdraw it until it is decided.
-- Staff with *Approve purchases* approve or decline it (declining needs a
+- Profs and Lab Admins (*Approve purchases*) approve or decline it (declining needs a
   reason), mark it ordered (order reference, vendor, actual cost), record what
   arrives (part of a line at a time is fine) and close it. Every step is
   recorded with who did it and when; the requester is notified of each one and
@@ -309,8 +355,8 @@ you out of the first lab.
   and get the after-hours list and the history (who was in a lab at a given
   time, with CSV export).
 - Signing in after hours (`PRESENCE_AFTER_HOURS`, default `22:00-07:00`)
-  needs the name of the person with you or "I'm working alone"; staff are
-  notified about anyone working alone.
+  needs the name of the person with you or "I'm working alone". It is recorded
+  and shown on the after-hours list; nobody is notified.
 - Anyone who forgets is signed out after `PRESENCE_MAX_HOURS` (default 14),
   or at `PRESENCE_SIGN_OUT_AT` (e.g. `23:59`) if set, marked as automatic.
 - Staff print a QR code for each lab door (Door QR Codes tab); scanning it
@@ -497,7 +543,7 @@ All data is stored in Docker named volumes and survives `./stop.sh`,
 | Volume | Contents |
 |---|---|
 | `postgres_data` | Users, loans, bookings, threads and print history |
-| `uploads_data` | Item photos |
+| `uploads_data` | Item photos and documents |
 
 > **Warning:** `docker compose down -v` deletes these volumes. `./stop.sh`
 > uses plain `down`, which is safe.

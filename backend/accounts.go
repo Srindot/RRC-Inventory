@@ -133,7 +133,9 @@ var permRollouts = []struct {
 	// staff side; everyone who may borrow may sign in and ask for purchases.
 	{PermManageMaintenance, []string{PermManageInventory}},
 	{PermManageTraining, []string{PermManageInventory, PermApproveMechBookings}},
-	{PermApprovePurchases, []string{PermManageInventory}},
+	// Profs approve purchases for their threads and grants, alongside the
+	// staff who run the inventory (create_threads marks the Prof group).
+	{PermApprovePurchases, []string{PermManageInventory, PermCreateThreads}},
 	{PermPostAnnouncements, []string{PermManageInventory, PermManageUsers}},
 	{PermViewReports, []string{PermManageInventory, PermManageUsers}},
 	{PermRequestPurchases, []string{PermBorrowItems}},
@@ -197,9 +199,12 @@ var labAdminPerms = append(slices.Clone(studentPerms), PermAutoApprove, PermCrea
 
 // staffPerms are what nobody may give themselves by picking a group at
 // sign-up; a server admin moves people into groups that hold them.
+// approve_purchases is deliberately not here: the Prof group holds it, and
+// Prof stays a group people pick at sign-up (a staff member still approves
+// every sign-up, so check that a "Prof" sign-up really is one).
 var staffPerms = []string{PermApproveMechBookings, PermApproveLoans, PermManageInventory,
 	PermManagePrinters, PermManageBookings, PermManageUsers, PermApproveSignups,
-	PermManageMaintenance, PermManageTraining, PermApprovePurchases, PermPostAnnouncements, PermViewReports}
+	PermManageMaintenance, PermManageTraining, PermPostAnnouncements, PermViewReports}
 
 // defaultGroups are created on first start; after that the admin UI owns them.
 var defaultGroups = []struct {
@@ -208,7 +213,7 @@ var defaultGroups = []struct {
 }{
 	{"Student", studentPerms},
 	{"Intern", studentPerms},
-	{"Prof", append(slices.Clone(studentPerms), PermAutoApprove, PermCreateThreads)}, // run threads; don't sign off for others
+	{"Prof", append(slices.Clone(studentPerms), PermAutoApprove, PermCreateThreads, PermApprovePurchases)}, // run threads and approve purchases; don't sign off loans or bookings for others
 	{labAdminGroup, labAdminPerms},
 	{serverAdminGroup, allPerms},
 }

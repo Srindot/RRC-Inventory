@@ -408,8 +408,9 @@ func TestDBPresenceAfterHoursAndAutoSignOut(t *testing.T) {
 	if err != nil || !s.AfterHours || !s.WorkingAlone {
 		t.Fatalf("alone: %+v %v", s, err)
 	}
-	if n := lt.notes(maya.ID); len(n) != 1 || !strings.Contains(n[0], "alone") {
-		t.Fatalf("staff not told about someone alone: %v", n)
+	// Working alone is recorded, but staff are not notified about it.
+	if n := lt.notes(maya.ID); len(n) != 0 {
+		t.Fatalf("staff should not be notified about someone working alone: %v", n)
 	}
 
 	// Nobody is signed out before the deadline; at it both are, once.

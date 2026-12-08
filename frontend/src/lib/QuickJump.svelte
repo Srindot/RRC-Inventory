@@ -74,8 +74,7 @@
                 out.push({
                     type: 'item',
                     id: `qj-item-${it.ID}`,
-                    // Until items have their own page, the catalogue opens filtered to it
-                    href: `/items?q=${encodeURIComponent(it.name)}`,
+                    href: `/items/${it.ID}`,
                     label: it.name,
                     detail: [it.asset_tag, it.home_lab].filter(Boolean).join(' · '),
                     exact: byTag

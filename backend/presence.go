@@ -272,9 +272,6 @@ func signIn(db *gorm.DB, cfg presenceConfig, u User, in signInInput, now time.Ti
 	if err != nil {
 		return PresenceSession{}, false, err
 	}
-	if s.AfterHours && s.WorkingAlone {
-		notify(db, usersWithAnyPerm(db, presenceStaffPerms), fmt.Sprintf("%s signed in to %s after hours, working alone.", u.Name, s.Lab), "/presence?tab=after-hours")
-	}
 	return s, true, nil
 }
 

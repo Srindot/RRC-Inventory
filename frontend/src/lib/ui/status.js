@@ -64,6 +64,12 @@ export const STATUS = {
     not_done: ['bg-secondary-lt', 'Not done'],
     revoked: ['bg-secondary-lt', 'Revoked'],
 
+    // Catalogue import rows (/items/import)
+    import_create: ['bg-green-lt', 'New item'],
+    import_update: ['bg-blue-lt', 'Update'],
+    import_unchanged: ['bg-secondary-lt', 'No change'],
+    import_error: ['bg-red-lt', 'Error'],
+
     // Generic
     inactive: ['bg-secondary-lt', 'Inactive']
 };

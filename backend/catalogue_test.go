@@ -29,9 +29,18 @@ func TestFormatAssetTag(t *testing.T) {
 // The lab-management permissions exist, staff ones can't be picked at
 // sign-up, and students get only the self-service ones.
 func TestLabManagementPerms(t *testing.T) {
-	staff := []string{PermManageMaintenance, PermManageTraining, PermApprovePurchases, PermPostAnnouncements, PermViewReports}
+	staff := []string{PermManageMaintenance, PermManageTraining, PermPostAnnouncements, PermViewReports}
 	self := []string{PermRequestPurchases, PermSignPresence}
-	for _, p := range append(slices.Clone(staff), self...) {
+	// Profs approve purchases, and Prof stays a group people pick at sign-up.
+	if slices.Contains(staffPerms, PermApprovePurchases) || slices.Contains(studentPerms, PermApprovePurchases) || !slices.Contains(labAdminPerms, PermApprovePurchases) {
+		t.Error("approve_purchases: want Lab Admin and Prof, not students, and not a staff-only perm")
+	}
+	for _, g := range defaultGroups {
+		if g.Name == "Prof" && !slices.Contains(g.Perms, PermApprovePurchases) {
+			t.Error("the Prof group should approve purchases")
+		}
+	}
+	for _, p := range append(slices.Clone(staff), PermApprovePurchases, PermRequestPurchases, PermSignPresence) {
 		if !validPerm(p) {
 			t.Errorf("%s is not in allPerms", p)
 		}

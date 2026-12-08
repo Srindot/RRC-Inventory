@@ -66,6 +66,9 @@ func newLabTest(t *testing.T) *labTest {
 	if err := setupStock(db); err != nil {
 		t.Fatal(err)
 	}
+	if err := setupCatalogue(db); err != nil {
+		t.Fatal(err)
+	}
 	gin.SetMode(gin.TestMode)
 	sessions := newSessionStore(db)
 	lt := &labTest{t: t, db: db, sessions: sessions, groups: map[string]uint{},
