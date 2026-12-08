@@ -515,6 +515,9 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 					return err
 				}
 			}
+			if item.Kind == ItemKindConsumable {
+				return httpError{400, item.Name + " is a consumable: take it on the Consumables page instead of borrowing it.", nil}
+			}
 			if item.Tracked && !req.Accept {
 				return httpError{400, item.Name + " is a tracked item: tick that you take responsibility for it", nil}
 			}

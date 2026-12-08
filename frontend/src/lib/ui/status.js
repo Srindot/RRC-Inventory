@@ -37,6 +37,15 @@ export const STATUS = {
     low_stock: ['bg-orange-lt', 'Low stock'],
     out_of_stock: ['bg-red-lt', 'Out of stock'],
 
+    // Stock-takes and their lines
+    open: ['bg-blue-lt', 'In progress'],
+    applied: ['bg-green-lt', 'Applied'],
+    found: ['bg-green-lt', 'Found'],
+    unexpected: ['bg-orange-lt', 'Belongs elsewhere'],
+    on_loan: ['bg-blue-lt', 'On loan'],
+    counted: ['bg-green-lt', 'Counted'],
+    moved: ['bg-blue-lt', 'Moved here'],
+
     // Purchase requests
     requested: ['bg-warning-lt', 'Requested'],
     ordered: ['bg-blue-lt', 'Ordered'],

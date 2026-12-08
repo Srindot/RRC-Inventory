@@ -600,6 +600,9 @@ func main() {
 	if err := setupInventory(db); err != nil {
 		log.Fatalf("failed to set up inventory: %v", err)
 	}
+	if err := setupStock(db); err != nil {
+		log.Fatalf("failed to set up consumables and stock-takes: %v", err)
+	}
 	if err := backfillAssetTags(db); err != nil {
 		log.Fatalf("failed to give items asset tags: %v", err)
 	}
@@ -923,6 +926,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 		registerInventoryRoutes(api, db, sessions, requireLogin)
 		registerThreadRoutes(api, db, requireLogin)
 		registerDashboardRoutes(api, db, requireLogin)
+		registerStockRoutes(api, db, requireLogin) // consumables and stock-takes (stock.go, stocktake.go)
 
 		admin := api.Group("/admin")
 		{
