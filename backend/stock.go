@@ -72,10 +72,6 @@ func unitOf(n int, unit string) string {
 }
 
 // rupees formats paise as "₹1234.50".
-func rupees(paise int64) string {
-	return fmt.Sprintf("₹%d.%02d", paise/100, paise%100)
-}
-
 var errNotConsumable = httpError{404, "That consumable no longer exists", nil}
 
 // changeStock locks a consumable's row, works out its new level with

@@ -51,6 +51,10 @@ export const STATUS = {
     ordered: ['bg-blue-lt', 'Ordered'],
     received: ['bg-green-lt', 'Received'],
     cancelled: ['bg-secondary-lt', 'Cancelled'],
+    draft: ['bg-secondary-lt', 'Draft'],
+    submitted: ['bg-warning-lt', 'Waiting for approval'],
+    partially_received: ['bg-orange-lt', 'Partly received'],
+    closed: ['bg-secondary-lt', 'Closed'],
 
     // Training and service dates
     current: ['bg-green-lt', 'Current'],

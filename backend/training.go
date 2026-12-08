@@ -319,8 +319,8 @@ func sendTrainingReminders(db *gorm.DB, now time.Time) {
 
 // --- ROUTES ---
 
-// parseDay reads a "2006-01-02" date in the lab's timezone; "" is today.
-func parseDay(s string) (time.Time, error) {
+// parseDayOrToday reads a "2006-01-02" date in the lab's timezone; "" is today.
+func parseDayOrToday(s string) (time.Time, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		y, m, d := time.Now().Date()
@@ -557,7 +557,7 @@ func registerTrainingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.
 			c.JSON(404, gin.H{"error": "Training not found"})
 			return
 		}
-		completed, err := parseDay(req.CompletedOn)
+		completed, err := parseDayOrToday(req.CompletedOn)
 		if err != nil || completed.After(time.Now()) {
 			c.JSON(400, gin.H{"error": "Give the date it was completed, today or earlier."})
 			return

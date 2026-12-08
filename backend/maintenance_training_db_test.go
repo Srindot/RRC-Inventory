@@ -115,7 +115,7 @@ func TestDBScheduleMovesOnAndRemindsOnce(t *testing.T) {
 		t.Fatalf("record: %d %v", code, body)
 	}
 	lt.db.First(&s, s.ID)
-	today, _ := parseDay("")
+	today, _ := parseDayOrToday("")
 	if !s.NextDueOn.Equal(today.AddDate(0, 6, 0)) || s.NotifiedAt != nil {
 		t.Fatalf("after doing it: next due %s, notified %v", s.NextDueOn, s.NotifiedAt)
 	}

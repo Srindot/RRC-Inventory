@@ -517,7 +517,7 @@ func registerMaintenanceRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin g
 			c.JSON(400, gin.H{"error": err.Error()})
 			return
 		}
-		done, err := parseDay(req.DoneOn)
+		done, err := parseDayOrToday(req.DoneOn)
 		if err != nil || done.After(time.Now()) {
 			c.JSON(400, gin.H{"error": "Give the date the work was done, today or earlier."})
 			return
@@ -646,10 +646,10 @@ func registerMaintenanceRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin g
 			return time.Time{}, errors.New("Keep the notes under 2000 characters.")
 		}
 		if strings.TrimSpace(req.NextDueOn) == "" {
-			today, _ := parseDay("")
+			today, _ := parseDayOrToday("")
 			return nextDue(today, req.IntervalValue, req.IntervalUnit), nil
 		}
-		due, err := parseDay(req.NextDueOn)
+		due, err := parseDayOrToday(req.NextDueOn)
 		if err != nil {
 			return time.Time{}, errors.New("Give the next due date as a date.")
 		}

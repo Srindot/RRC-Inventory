@@ -45,6 +45,16 @@ services:
       PRINTERS: ${PRINTERS:-}
       # The paper printer, as Name|host. Leave unset to hide the page.
       PAPER_PRINTER: ${PAPER_PRINTER:-}
+      # Email for announcements only; unset sends nothing (see .env.example).
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      # Who's In: after-hours window and automatic sign-out.
+      PRESENCE_AFTER_HOURS: ${PRESENCE_AFTER_HOURS:-}
+      PRESENCE_MAX_HOURS: ${PRESENCE_MAX_HOURS:-}
+      PRESENCE_SIGN_OUT_AT: ${PRESENCE_SIGN_OUT_AT:-}
     # Reached through Caddy, not published directly.
     expose:
       - "8080"

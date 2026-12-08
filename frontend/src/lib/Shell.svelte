@@ -10,6 +10,7 @@
     import { api, clearSession, getUser, loginUrl, refreshUser } from '$lib/auth.js';
     import { ADMIN, canSee, currentPage, navSections } from '$lib/nav.js';
     import NotificationBell from '$lib/NotificationBell.svelte';
+    import AnnouncementBanner from '$lib/AnnouncementBanner.svelte';
     import QuickJump from '$lib/QuickJump.svelte';
     import Toast from '$lib/ui/Toast.svelte';
     import IconMenu from '@tabler/icons-svelte-runes/icons/menu-2';
@@ -264,6 +265,7 @@
     <div class="page-wrapper">
         <div class="page-body">
             <div class="container-xl">
+                {#if user}<AnnouncementBanner />{/if}
                 <slot />
             </div>
         </div>

@@ -259,9 +259,71 @@ Staff who run the area (Manage bookings, Manage printers, Manage inventory)
 and training managers are not held back. Without an account you can't borrow
 an item or send a print that needs a training.
 
+### Purchase requests
+
+`/purchases` is for anyone with *Request purchases* (students by default).
+
+- A request lists one or more things to buy (description, link, vendor,
+  quantity, estimated cost each), why, an optional research thread you are a
+  member of, the funding source or grant, and how urgent it is. Save it as a
+  draft or send it for approval; you can withdraw it until it is decided.
+- Staff with *Approve purchases* approve or decline it (declining needs a
+  reason), mark it ordered (order reference, vendor, actual cost), record what
+  arrives (part of a line at a time is fine) and close it. Every step is
+  recorded with who did it and when; the requester is notified of each one and
+  approvers of each new request. Nobody approves their own request unless they
+  are the only approver.
+- When something arrives: a line linked to a consumable raises its stock and
+  logs a restock on the item; a line for new equipment adds one item per unit
+  (each with its own asset tag) and a line for a new consumable adds one
+  stocked item, with cost, purchase date and funding source filled in.
+- Staff see all requests with filters (status, thread, funding source), a CSV
+  export, and spending per research thread and per funding source.
+
+### Announcements
+
+`/announcements` lists current and past announcements for everyone logged in.
+Staff with *Post announcements* post them with a title, plain text, a level
+(info, warning, urgent), an optional lab, start and end times, and a pin.
+
+- While it runs, an announcement is a banner at the top of every page. Each
+  person can close it (remembered on their account), except an urgent one,
+  which stays until it ends.
+- When it starts, everyone with an active account gets a notification, and an
+  email if email is set up (below).
+
+Email is optional and used only for announcements. Set `SMTP_HOST`,
+`SMTP_PORT` (default 587), `SMTP_USER`, `SMTP_PASS` and `SMTP_FROM` in `.env`;
+the server must offer STARTTLS. Emails go out in the background, one a second.
+Without `SMTP_HOST` nothing is emailed.
+
+### Who's In
+
+`/presence` shows who is in each lab. Anyone with *Sign in and out of the lab*
+signs in to a lab on arrival and out on leaving; signing in elsewhere signs
+you out of the first lab.
+
+- Logged-out visitors see only how many people are in each lab; names need an
+  account. Staff (manage users, manage inventory or view reports) also see
+  after-hours buddies and personal emergency contacts, can sign someone out,
+  and get the after-hours list and the history (who was in a lab at a given
+  time, with CSV export).
+- Signing in after hours (`PRESENCE_AFTER_HOURS`, default `22:00-07:00`)
+  needs the name of the person with you or "I'm working alone"; staff are
+  notified about anyone working alone.
+- Anyone who forgets is signed out after `PRESENCE_MAX_HOURS` (default 14),
+  or at `PRESENCE_SIGN_OUT_AT` (e.g. `23:59`) if set, marked as automatic.
+- Staff print a QR code for each lab door (Door QR Codes tab); scanning it
+  opens a one-tap sign in or out for that lab.
+- The emergency contact list on the page is kept by staff. Everyone can add
+  their own emergency contact on Your Account; only staff see it.
+
+The labs are the top-level lab locations in the inventory, or Main Lab, Mech
+Lab, MoCap Lab and Control Lab until those exist.
+
 ### Notifications
 
-There is no email. Sign-ups, access requests, approvals, hand-over requests,
+The only email is announcements (above). Sign-ups, access requests, approvals, hand-over requests,
 overdue reminders, no-show reports, monthly checks and finished or failed
 prints all appear under the notification bell in the site header. The bell
 checks for new ones every minute while the page is open, and marks read only
