@@ -45,7 +45,7 @@
         { href: '/?view=return', label: 'Return', icon: IconReturn, active: path === '/' && view === 'return' },
         { href: '/items', label: 'Inventory', icon: IconItems, active: path.startsWith('/items') },
         { href: '/printers', label: '3D Printers', icon: IconPrinter, active: path.startsWith('/printers') },
-        { href: '/paper', label: 'Paper printer', icon: IconFileText, active: path.startsWith('/paper') },
+        { href: '/paper', label: 'Paper Printer', icon: IconFileText, active: path.startsWith('/paper') },
         { href: '/mocap', label: 'MoCap Lab', icon: IconVideo, active: path.startsWith('/mocap') },
         { href: '/mechlab', label: 'Mech Lab', icon: IconRobot, active: path.startsWith('/mechlab') },
         ...(user

@@ -301,7 +301,7 @@
     <div class="row g-2 align-items-center">
         <div class="col">
             <div class="page-pretitle">Lab equipment</div>
-            <h2 class="page-title">Paper printer</h2>
+            <h2 class="page-title">Paper Printer</h2>
             <div class="text-secondary mt-1">
                 Print documents on {status?.name || "the lab's printer"}{status?.model ? ` (${status.model})` : ''}
             </div>

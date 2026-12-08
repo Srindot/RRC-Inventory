@@ -159,7 +159,7 @@
         { view: 'borrow', href: '/?view=borrow', title: 'Borrow', sub: 'Take equipment from the lab', icon: IconBorrow, color: 'pink' },
         { view: 'return', href: '/?view=return', title: 'Return', sub: 'Give equipment back', icon: IconReturn, color: 'azure' },
         { href: '/printers', title: '3D Printers', sub: 'See which printers are free', img: '/P1S.png', color: 'yellow' },
-        { href: '/paper', title: 'Paper printer', sub: 'Print documents in the lab', icon: IconFileText, color: 'cyan' },
+        { href: '/paper', title: 'Paper Printer', sub: 'Print documents in the lab', icon: IconFileText, color: 'cyan' },
         { href: '/mocap', title: 'MoCap Lab', sub: 'Book a slot, see the calendar', icon: IconVideo, color: 'purple' },
         { href: '/mechlab', title: 'Mech Lab', sub: 'Book a robot', icon: IconRobot, color: 'red' },
         { href: '/items', title: "What's in the Lab", sub: 'Who has what, report a problem', icon: IconItems, color: 'teal' },
