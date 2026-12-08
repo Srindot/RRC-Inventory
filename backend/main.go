@@ -610,6 +610,7 @@ func main() {
 
 	// Connect to the lab's 3D printers, if any are configured
 	printers := loadPrinterManager(db)
+	startMaintenanceAndTraining(db, printers) // maintenance.go, training.go
 	sessions := newSessionStore(db)
 	router := newRouter(db, printers, sessions, newLoginLimiter())
 
@@ -772,6 +773,10 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				c.JSON(403, gin.H{"error": "Your account is not allowed to send print files"})
 				return
 			}
+			if code, msg := printTrainingCheck(db, me, loggedIn, "send 3D prints"); msg != "" {
+				c.JSON(code, gin.H{"error": msg})
+				return
+			}
 			admin := loggedIn && me.can(PermManagePrinters)
 			if !admin {
 				key, now := "ip:"+c.ClientIP(), time.Now()
@@ -927,6 +932,8 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 		registerThreadRoutes(api, db, requireLogin)
 		registerDashboardRoutes(api, db, requireLogin)
 		registerStockRoutes(api, db, requireLogin) // consumables and stock-takes (stock.go, stocktake.go)
+		registerMaintenanceRoutes(api, db, requireLogin, printers)
+		registerTrainingRoutes(api, db, requireLogin)
 
 		admin := api.Group("/admin")
 		{
@@ -1171,6 +1178,10 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				}
 
 				me := currentUser(c)
+				if code, msg := printTrainingCheck(db, me, true, "start 3D prints"); msg != "" {
+					c.JSON(code, gin.H{"error": msg})
+					return
+				}
 				if err := printers.StartPrint(c.Param("id"), req, me.Name); err != nil {
 					c.JSON(400, gin.H{"error": err.Error()})
 					return

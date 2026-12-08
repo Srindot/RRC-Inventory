@@ -54,6 +54,9 @@ func newLabTest(t *testing.T) *labTest {
 		&Resource{}, &Notification{}, &Thread{}, &ThreadMember{}, &ThreadResource{}, &PermRollout{}, &Location{}, &ItemEvent{}); err != nil {
 		t.Fatal(err)
 	}
+	if err := migrateMaintenanceAndTraining(db); err != nil {
+		t.Fatal(err)
+	}
 	if err := setupInventory(db); err != nil {
 		t.Fatal(err)
 	}

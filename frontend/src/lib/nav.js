@@ -30,6 +30,7 @@ import IconSpeakerphone from '@tabler/icons-svelte-runes/icons/speakerphone';
 import IconFlask from '@tabler/icons-svelte-runes/icons/flask';
 import IconDashboard from '@tabler/icons-svelte-runes/icons/layout-dashboard';
 import IconCertificate from '@tabler/icons-svelte-runes/icons/certificate';
+import IconTool from '@tabler/icons-svelte-runes/icons/tool';
 import IconCart from '@tabler/icons-svelte-runes/icons/shopping-cart';
 import IconChart from '@tabler/icons-svelte-runes/icons/chart-bar';
 import IconShield from '@tabler/icons-svelte-runes/icons/shield-lock';
@@ -195,6 +196,17 @@ export const PAGES = [
         access: perm('manage_inventory'),
         keywords: ['count', 'audit', 'stocktake', 'shelf']
     },
+    {
+        key: 'maintenance',
+        href: '/maintenance',
+        label: 'Maintenance',
+        description: 'Repairs, servicing and what is due',
+        icon: IconTool,
+        color: 'orange',
+        section: 'equipment',
+        access: perm('manage_maintenance'),
+        keywords: ['repair', 'broken', 'needs repair', 'out of service', 'service', 'calibration', 'inspection', 'schedule']
+    },
 
     // Printing
     {
@@ -313,8 +325,7 @@ export const PAGES = [
         color: 'blue',
         section: 'research',
         access: LOGGED_IN,
-        ready: false,
-        keywords: ['induction', 'certificate', 'safety', 'expiry']
+        keywords: ['induction', 'certificate', 'safety', 'expiry', 'training record']
     },
     {
         key: 'purchases',
