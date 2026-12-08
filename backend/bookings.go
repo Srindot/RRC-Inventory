@@ -34,6 +34,8 @@ type Resource struct {
 	MaxHours          int    `json:"max_hours"`           // longest single booking; 0 means 12
 	MaxFutureBookings int    `json:"max_future_bookings"` // per user; 0 means no limit
 	Active            bool   `json:"active" gorm:"default:true"`
+	// RequiredTrainingID is the training needed to book it (training.go).
+	RequiredTrainingID *uint `json:"required_training_id" gorm:"index"`
 }
 
 // Notification is an in-app message, shown under the bell.
@@ -422,6 +424,10 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 			}
 			if reason := userBlock(db, me.ID, now); reason != "" {
 				c.JSON(403, gin.H{"error": reason})
+				return
+			}
+			if err := trainingGate(db, me, res.RequiredTrainingID, PermManageBookings); err != nil {
+				c.JSON(403, gin.H{"error": trainingMessage(err, "book this")})
 				return
 			}
 		}

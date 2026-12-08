@@ -232,6 +232,7 @@ const (
 	EventMoved         = "moved"
 	EventCounted       = "counted" // a stock-take
 	EventRepaired      = "repaired"
+	EventServiced      = "serviced" // maintenance other than a repair: service, calibration, inspection
 	EventStatusChanged = "status_changed"
 	EventRestocked     = "restocked"
 	EventTaken         = "taken"

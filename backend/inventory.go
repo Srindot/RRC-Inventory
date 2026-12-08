@@ -518,6 +518,11 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			if item.Tracked && !req.Accept {
 				return httpError{400, item.Name + " is a tracked item: tick that you take responsibility for it", nil}
 			}
+			if reason, err := borrowTrainingCheck(tx, me, loggedIn, item); err != nil {
+				return err
+			} else if reason != "" {
+				return httpError{403, reason, nil}
+			}
 			if item.TotalQuantity > 0 && !req.ConfirmOver {
 				var out int64
 				tx.Model(&Loan{}).Where("item_id = ? AND status IN ?", item.ID, []string{LoanActive, LoanPending}).
