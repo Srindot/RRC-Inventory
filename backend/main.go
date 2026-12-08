@@ -534,7 +534,7 @@ func main() {
 	}
 	if err := db.AutoMigrate(&Item{}, &Loan{}, &Admin{}, &Booking{}, &PrinterCredential{}, &PrintJob{}, &PrintUpload{},
 		&User{}, &Group{}, &GroupPermission{}, &UserPermission{}, &Session{},
-		&Resource{}, &Notification{}, &Thread{}, &ThreadMember{}, &ThreadResource{}, &PermRollout{}); err != nil {
+		&Resource{}, &Notification{}, &Thread{}, &ThreadMember{}, &ThreadResource{}, &PermRollout{}, &PaperJob{}); err != nil {
 		log.Fatalf("database migration failed: %v", err)
 	}
 
@@ -575,7 +575,11 @@ func main() {
 
 	// Connect to the lab's 3D printers, if any are configured
 	printers := loadPrinterManager(db)
-	router := newRouter(db, printers, newSessionStore(db), newLoginLimiter())
+	sessions := newSessionStore(db)
+	router := newRouter(db, printers, sessions, newLoginLimiter())
+
+	// The paper printer, if PAPER_PRINTER is set (paper.go)
+	registerPaperRoutes(router.Group("/api"), db, sessions, loadPaperPrinter(db))
 
 	// --- START SERVER ---
 	// Only the header read is timed: a whole-request or write timeout would
@@ -601,6 +605,9 @@ func quietRequest(c *gin.Context) bool {
 		return false
 	}
 	path := c.Request.URL.Path
+	if path == "/api/paper" || path == "/api/paper/jobs" {
+		return true
+	}
 	return path == "/api/printers" || (strings.HasPrefix(path, "/api/printers/") && strings.HasSuffix(path, "/snapshot"))
 }
 

@@ -14,6 +14,7 @@
     import IconDashboard from '@tabler/icons-svelte-runes/icons/layout-dashboard';
     import IconThreads from '@tabler/icons-svelte-runes/icons/flask';
     import IconPrinter from '@tabler/icons-svelte-runes/icons/printer';
+    import IconFileText from '@tabler/icons-svelte-runes/icons/file-text';
     import IconBox from '@tabler/icons-svelte-runes/icons/box';
     import IconArrowRight from '@tabler/icons-svelte-runes/icons/arrow-right';
     import IconAlert from '@tabler/icons-svelte-runes/icons/alert-triangle';
@@ -158,6 +159,7 @@
         { view: 'borrow', href: '/?view=borrow', title: 'Borrow', sub: 'Take equipment from the lab', icon: IconBorrow, color: 'pink' },
         { view: 'return', href: '/?view=return', title: 'Return', sub: 'Give equipment back', icon: IconReturn, color: 'azure' },
         { href: '/printers', title: '3D Printers', sub: 'See which printers are free', img: '/P1S.png', color: 'yellow' },
+        { href: '/paper', title: 'Paper printer', sub: 'Print documents in the lab', icon: IconFileText, color: 'cyan' },
         { href: '/mocap', title: 'MoCap Lab', sub: 'Book a slot, see the calendar', icon: IconVideo, color: 'purple' },
         { href: '/mechlab', title: 'Mech Lab', sub: 'Book a robot', icon: IconRobot, color: 'red' },
         { href: '/items', title: "What's in the Lab", sub: 'Who has what, report a problem', icon: IconItems, color: 'teal' },

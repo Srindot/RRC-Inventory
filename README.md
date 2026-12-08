@@ -261,7 +261,12 @@ PRINTERS=Name|host|serial|accesscode,Name2|host2|serial2|accesscode2
 ```
 
 Enable **LAN Only Mode** on each printer and read the access code from its
-screen. `tools/printer_discover.py` prints the name, IP and serial of every
+screen. On firmware 01.10 and later also turn on **Developer Mode** (Settings →
+LAN Only Mode on the printer screen). Without it the printer refuses every
+command from the site (start, pause, stop, light) and raises HMS
+`0500_0500_0001_0007`, "MQTT command verification failed". The site then shows
+that error instead of claiming the command worked. Status, camera and file
+transfers work either way. `tools/printer_discover.py` prints the name, IP and serial of every
 printer on the network. If `PRINTERS` is unset, the printer page is hidden. The
 server must be able to reach the printers' network. Access codes are
 credentials: keep them in `.env`, never in the repository.
@@ -281,6 +286,39 @@ shows an **Access code changed** warning and an admin can paste the new code
 into the page. The printer reconnects without a restart, and the new code is
 stored in the database, overriding `PRINTERS` - until someone edits that
 printer's code in `PRINTERS`, which then wins on the next restart.
+
+## Paper printer
+
+The **Paper printer** page sends documents to the lab's Brother DCP-T730DW.
+Log in, drop a PDF, PNG or JPEG (up to 25 MB), choose copies, colour, sides
+(two-sided only if the printer can) and, for a PDF, which pages, then press
+Print. Word documents and slides must be saved as PDF first. The page shows
+whether the printer is ready, any paper, ink or cover problems, ink levels and
+how many documents are waiting. Below that is your print history, where you
+can cancel a document that has not printed yet. If a print fails (paper jam,
+out of paper), you get a notification.
+
+Printing needs an account with *print documents* (every group that can send 3D
+prints gets it). Each account can send 10 documents per 15 minutes; staff with
+*control printers* have no limit, can see everyone's prints and can cancel any
+of them.
+
+Documents go through a CUPS container (`cups/`). It converts them using the
+printer's driverless IPP Everywhere support, so no Brother driver is needed.
+
+### Configuration
+
+Connect the printer to a network the server can reach (the 3D printers' Wi-Fi
+works), and give it a fixed address with a DHCP reservation on the router.
+Then set it in `.env`:
+
+```
+PAPER_PRINTER=Lab paper printer|192.168.2.110
+```
+
+and restart. `./logs.sh cups` shows `queue paper ready` once CUPS has reached
+the printer. Until then it retries every 30 s, and the page shows the printer
+as offline. If `PAPER_PRINTER` is unset, the page says no printer is set up.
 
 ## HTTPS
 

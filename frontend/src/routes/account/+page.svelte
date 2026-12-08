@@ -51,6 +51,7 @@
         auto_approve: [IconBolt, 'Own bookings and loans need no sign-off'],
         create_threads: [IconFlask, 'Create research threads'],
         upload_prints: [IconPrinter, 'Send prints to the 3D printers'],
+        print_paper: [IconPrinter, 'Print documents on the paper printer'],
         manage_inventory: [IconTools, 'Manage the inventory'],
         manage_printers: [IconPrinter, 'Manage the printers'],
         manage_bookings: [IconCalendar, 'Manage bookings and robots'],

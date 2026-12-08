@@ -38,6 +38,7 @@ const (
 	PermAutoApprove         = "auto_approve" // own bookings and loans need no sign-off
 	PermCreateThreads       = "create_threads"
 	PermUploadPrints        = "upload_prints"
+	PermPrintPaper          = "print_paper" // send documents to the paper printer
 	PermManageInventory     = "manage_inventory"
 	PermManagePrinters      = "manage_printers"
 	PermManageBookings      = "manage_bookings"
@@ -46,7 +47,7 @@ const (
 )
 
 var allPerms = []string{
-	PermBorrowItems, PermBookMocap, PermBookMech, PermApproveMechBookings, PermApproveLoans, PermAutoApprove, PermCreateThreads, PermUploadPrints,
+	PermBorrowItems, PermBookMocap, PermBookMech, PermApproveMechBookings, PermApproveLoans, PermAutoApprove, PermCreateThreads, PermUploadPrints, PermPrintPaper,
 	PermManageInventory, PermManagePrinters, PermManageBookings, PermManageUsers, PermApproveSignups,
 }
 
@@ -115,6 +116,8 @@ var permRollouts = []struct {
 }{
 	// Lab Admins (and Server Admins) approve sign-ups.
 	{PermApproveSignups, []string{PermManageUsers, PermApproveLoans}},
+	// Whoever may send 3D prints may print documents.
+	{PermPrintPaper, []string{PermUploadPrints}},
 }
 
 func rollOutPerms(db *gorm.DB) error {
@@ -164,7 +167,7 @@ const serverAdminGroup = "Server Admin"
 // super admins land here too. Profs do not sign off.
 const labAdminGroup = "Lab Admin"
 
-var studentPerms = []string{PermBorrowItems, PermBookMocap, PermBookMech, PermUploadPrints}
+var studentPerms = []string{PermBorrowItems, PermBookMocap, PermBookMech, PermUploadPrints, PermPrintPaper}
 
 var labAdminPerms = append(slices.Clone(studentPerms), PermAutoApprove, PermCreateThreads,
 	PermApproveMechBookings, PermApproveLoans, PermManageInventory, PermManagePrinters, PermManageBookings,

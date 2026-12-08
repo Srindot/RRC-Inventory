@@ -43,6 +43,8 @@ services:
       # 3D printers, as Name|host|serial|accesscode entries separated by commas.
       # Leave unset to hide the printer page.
       PRINTERS: ${PRINTERS:-}
+      # The paper printer, as Name|host. Leave unset to hide the page.
+      PAPER_PRINTER: ${PAPER_PRINTER:-}
     # Reached through Caddy, not published directly.
     expose:
       - "8080"
@@ -52,6 +54,20 @@ services:
       - uploads_data:/app/uploads
     depends_on:
       - db
+
+  # Print queue for the paper printer: turns PDFs and photos into what the
+  # printer accepts (driverless IPP Everywhere). Only the backend talks to it.
+  cups:
+    build:
+      context: ./cups
+    restart: always
+    logging: *default-logging
+    environment:
+      PAPER_PRINTER: ${PAPER_PRINTER:-}
+      # Only if the printer's IPP address is not ipp://<host>:631/ipp/print
+      PAPER_PRINTER_URI: ${PAPER_PRINTER_URI:-}
+    expose:
+      - "631"
 
   # SvelteKit Frontend
   frontend:

@@ -189,6 +189,7 @@
         create_threads: 'Create research threads',
         auto_approve: 'Own bookings and loans need no sign-off',
         upload_prints: 'Send files to printers',
+        print_paper: 'Print documents (paper)',
         manage_inventory: 'Manage inventory and loans',
         manage_printers: 'Control printers',
         manage_bookings: 'Manage all bookings',

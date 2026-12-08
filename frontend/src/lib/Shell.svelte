@@ -16,6 +16,7 @@
     import IconReturn from '@tabler/icons-svelte-runes/icons/package-import';
     import IconItems from '@tabler/icons-svelte-runes/icons/list-search';
     import IconPrinter from '@tabler/icons-svelte-runes/icons/printer';
+    import IconFileText from '@tabler/icons-svelte-runes/icons/file-text';
     import IconVideo from '@tabler/icons-svelte-runes/icons/video';
     import IconRobot from '@tabler/icons-svelte-runes/icons/robot';
     import IconDashboard from '@tabler/icons-svelte-runes/icons/layout-dashboard';
@@ -44,6 +45,7 @@
         { href: '/?view=return', label: 'Return', icon: IconReturn, active: path === '/' && view === 'return' },
         { href: '/items', label: 'Inventory', icon: IconItems, active: path.startsWith('/items') },
         { href: '/printers', label: '3D Printers', icon: IconPrinter, active: path.startsWith('/printers') },
+        { href: '/paper', label: 'Paper printer', icon: IconFileText, active: path.startsWith('/paper') },
         { href: '/mocap', label: 'MoCap Lab', icon: IconVideo, active: path.startsWith('/mocap') },
         { href: '/mechlab', label: 'Mech Lab', icon: IconRobot, active: path.startsWith('/mechlab') },
         ...(user
