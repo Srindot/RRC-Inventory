@@ -45,8 +45,13 @@ export function sendPrintFile(printer, file, onProgress = () => {}, { overwrite 
                     if (!response.ok) return;
                     const p = await response.json();
                     if (p.active && p.total > 0) {
-                        const part = p.sent / p.total;
-                        report(UPLOAD_SHARE + part * (100 - UPLOAD_SHARE - 2), `Copying to ${printer.name}... ${Math.round(part * 100)}%`);
+                        const part = Math.min(1, p.sent / p.total);
+                        // Once every byte is out, the printer still has to
+                        // finish writing and the server checks the size
+                        const label = part >= 1
+                            ? `Checking the file on ${printer.name}...`
+                            : `Copying to ${printer.name}... ${Math.round(part * 100)}%`;
+                        report(UPLOAD_SHARE + part * (100 - UPLOAD_SHARE - 2), label);
                     }
                 } catch {
                     // a missed poll is fine; the next one catches up

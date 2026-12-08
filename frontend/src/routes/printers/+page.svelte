@@ -83,6 +83,12 @@
     // The sender's word that they have looked and the plate is empty. A P1S
     // cannot tell, and FINISH usually means the last part is still on it.
     let startPlateClear = false;
+    // What the chosen file says about its plates (from the printer's copy):
+    // { key: 'printerId/file', loading, error, plates: [{ index, filaments }],
+    //   filamentCount: filaments the project defines, 0 if unknown }
+    let plateInfo = { key: '', loading: false, error: '', plates: [], filamentCount: 0 };
+    // Filament id -> flat AMS tray as a string, or '-1' for not used
+    let startMapping = {};
 
     const BED_TYPES = [
         { value: 'textured_plate', label: 'Textured PEI' },
@@ -130,6 +136,32 @@
 
     // The printer whose start-print dialog is open
     $: startPrinter = printers.find((p) => p.id === startFor);
+
+    // Read the chosen file's plates once per file, for the plate list and the
+    // per-filament AMS mapping
+    $: if (startPrinter && startFile && /\.3mf$/i.test(startFile) && plateInfo.key !== `${startPrinter.id}/${startFile}`) {
+        queuePlates(startPrinter, startFile);
+    }
+    // Closing the dialog abandons a read still under way
+    $: if (!startFor) cancelPlates();
+    $: knownPlates = plateInfo.key === `${startFor}/${startFile}` ? plateInfo.plates : [];
+    $: plateFilaments = knownPlates.find((p) => p.index === Number(startPlate))?.filaments || [];
+    $: mappingMode = startSpool !== 'external' && plateFilaments.length > 0;
+    // Filaments the plate uses with no slot chosen, or whose slot is no longer
+    // loaded (the AMS data refreshes while the dialog is open). Start waits
+    // until there are none.
+    $: mappingProblems = mappingMode && startPrinter
+        ? plateFilaments
+              .filter((f) => !amsChoices(startPrinter).some((c) => String(c.index) === startMapping[f.id]))
+              .map((f) =>
+                  startMapping[f.id]
+                      ? `Filament ${f.id} (${f.type || 'filament'}) is set to a slot that is now empty - choose another`
+                      : `Choose a slot for filament ${f.id} (${f.type || 'filament'})`
+              )
+        : [];
+    // Printing a multi-filament plate from one external spool prints every
+    // part in that one filament
+    $: externalMulti = startSpool === 'external' && plateFilaments.length > 1;
 
     // No account is needed to send a file; an account without the upload
     // permission is the only thing refused
@@ -534,6 +566,122 @@
         return choices;
     }
 
+    // Reading a file's plates downloads it from the printer, which ties up one
+    // of its two file sessions: wait for the choice to settle, and abandon a
+    // read nobody wants any more.
+    let platesTimer;
+    let platesAbort;
+    function queuePlates(printer, file) {
+        clearTimeout(platesTimer);
+        platesAbort?.abort();
+        plateInfo = { key: `${printer.id}/${file}`, loading: true, error: '', plates: [], filamentCount: 0 };
+        platesTimer = setTimeout(() => loadPlates(printer, file), 400);
+    }
+
+    function cancelPlates() {
+        clearTimeout(platesTimer);
+        platesAbort?.abort();
+        platesAbort = null;
+    }
+
+    async function loadPlates(printer, file) {
+        const key = `${printer.id}/${file}`;
+        platesAbort?.abort();
+        const abort = new AbortController();
+        platesAbort = abort;
+        plateInfo = { key, loading: true, error: '', plates: [], filamentCount: 0 };
+        let next;
+        try {
+            const res = await api(`/api/admin/printers/${printer.id}/files/${encodeURIComponent(file)}/plates`, { signal: abort.signal });
+            const body = await res.json().catch(() => ({}));
+            next = res.ok
+                ? { key, loading: false, error: '', plates: body.plates || [], filamentCount: body.filament_count || 0 }
+                : { key, loading: false, error: body.error || 'Could not read the file', plates: [], filamentCount: 0 };
+        } catch (e) {
+            if (abort.signal.aborted) return;
+            next = { key, loading: false, error: 'Could not reach the server', plates: [], filamentCount: 0 };
+        }
+        if (abort.signal.aborted) return;
+        if (plateInfo.key !== key) return; // another file was chosen meanwhile
+        plateInfo = next;
+        if (next.plates.length && !next.plates.some((p) => p.index === Number(startPlate))) {
+            startPlate = next.plates[0].index;
+        }
+        startMapping = {}; // a different file numbers its filaments afresh
+        defaultMapping(printer);
+    }
+
+    function rgb(hex) {
+        const m = /^#?([0-9a-f]{6})/i.exec(hex || '');
+        if (!m) return null;
+        const n = parseInt(m[1], 16);
+        return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    }
+
+    // The loaded slot that best matches a filament: same material first, then
+    // the nearest colour; the slot feeding now breaks ties.
+    function bestSlot(printer, filament) {
+        const want = rgb(filament.color);
+        let best = null;
+        let bestScore = -Infinity;
+        const active = activeTray(printer);
+        for (const choice of amsChoices(printer)) {
+            let score = 0;
+            if (filament.type && (choice.label || '').toUpperCase() === filament.type.toUpperCase()) score += 1000;
+            const have = rgb(choice.color);
+            if (want && have) score -= Math.hypot(want[0] - have[0], want[1] - have[1], want[2] - have[2]);
+            else score -= 500;
+            if (choice.index === active) score += 1;
+            if (score > bestScore) {
+                bestScore = score;
+                best = choice;
+            }
+        }
+        return best;
+    }
+
+    function activeTray(printer) {
+        for (const unit of printer.ams || []) {
+            for (const slot of unit.slots || []) {
+                if (slot.active) return unit.id * 4 + (slot.slot - 1);
+            }
+        }
+        return -1;
+    }
+
+    // Fill the mapping for every filament the file uses, keeping choices
+    // already made
+    function defaultMapping(printer) {
+        const next = {};
+        for (const plate of plateInfo.plates) {
+            for (const f of plate.filaments) {
+                if (next[f.id] !== undefined) continue;
+                const best = bestSlot(printer, f);
+                next[f.id] = startMapping[f.id] ?? (best ? String(best.index) : '');
+            }
+        }
+        startMapping = next;
+    }
+
+    // ams_mapping as Bambu Studio sends it: one entry per filament the project
+    // defines (or up to the highest id used, if longer or the count is
+    // unknown), -1 for those this plate does not use
+    function buildMapping() {
+        let longest = plateInfo.key === `${startFor}/${startFile}` ? plateInfo.filamentCount : 0;
+        for (const plate of knownPlates) for (const f of plate.filaments) longest = Math.max(longest, f.id);
+        const mapping = Array(longest).fill(-1);
+        for (const f of plateFilaments) {
+            const v = startMapping[f.id];
+            mapping[f.id - 1] = v === undefined || v === '' ? -1 : Number(v);
+        }
+        return mapping;
+    }
+
+    function trayText(printer, tray) {
+        const c = amsChoices(printer).find((x) => x.index === tray);
+        return c ? `AMS ${c.unit} slot ${c.slot} — ${c.label}` : `AMS tray ${tray}`;
+    }
+
     function toggleStart(printer) {
         if (startFor === printer.id) {
             startFor = '';
@@ -546,6 +694,8 @@
         startFlow = false;
         startTimelapse = false;
         startPlateClear = false;
+        plateInfo = { key: '', loading: false, error: '', plates: [], filamentCount: 0 };
+        startMapping = {};
         // The first loaded AMS slot, or the external spool with no AMS fitted
         const slots = amsChoices(printer);
         startSpool = slots.length > 0 ? String(slots[0].index) : 'external';
@@ -570,17 +720,38 @@
         const bed = BED_TYPES.find((b) => b.value === startBed)?.label || startBed;
         const useAMS = startSpool !== 'external';
         const slot = useAMS ? Number(startSpool) : 0;
-        const chosen = amsChoices(printer).find((c) => c.index === slot);
-        let spool = 'the external spool';
-        if (useAMS) {
-            spool = chosen ? `AMS ${chosen.unit} slot ${chosen.slot} — ${chosen.label}` : `AMS tray ${slot}`;
+        let mapping = [];
+        const filamentLines = [];
+        if (mappingMode) {
+            mapping = buildMapping();
+            if (!mapping.some((t) => t >= 0)) {
+                showError('Choose an AMS slot for at least one filament, or print from the external spool', 6000);
+                return;
+            }
+            for (const f of plateFilaments) {
+                const tray = Number(startMapping[f.id] ?? -1);
+                filamentLines.push(
+                    `Filament ${f.id} (${f.type || 'unknown'}${f.used_g ? `, ${f.used_g.toFixed(1)} g` : ''}): ` +
+                        (tray >= 0 ? trayText(printer, tray) : 'not used')
+                );
+            }
+        }
+        const spool = !useAMS ? 'the external spool' : trayText(printer, slot);
+        if (mappingProblems.length) {
+            showError(mappingProblems[0], 6000);
+            return;
+        }
+        if (externalMulti) {
+            filamentLines.push(
+                `This plate uses ${plateFilaments.length} filaments, but everything will print from the external spool in one filament.`
+            );
         }
 
         const ok = await ask({
             title: `Start ${startFile} on ${printer.name}?`,
             lines: [
-                `Plate: ${bed}`,
-                `Filament: ${spool}`,
+                `Plate: ${bed}${knownPlates.length > 1 ? ` (plate ${startPlate} of the file)` : ''}`,
+                ...(mappingMode ? filamentLines : [`Filament: ${spool}`, ...filamentLines]),
                 'The printer will start moving. Check the plate is clear and the right one is fitted before continuing.'
             ],
             ok: 'Start print',
@@ -601,6 +772,7 @@
                     bed_type: startBed,
                     use_ams: useAMS,
                     ams_slot: slot,
+                    ams_mapping: useAMS ? mapping : [],
                     bed_levelling: startLevel,
                     flow_cali: startFlow,
                     timelapse: startTimelapse,
@@ -1396,10 +1568,62 @@
                         </div>
                         <div class="col-sm-4">
                             <label class="form-label" for="start-plate">Plate number</label>
-                            <input id="start-plate" class="form-control" type="number" min="1" max="64" bind:value={startPlate} />
+                            {#if knownPlates.length > 0}
+                                <select id="start-plate" class="form-select" bind:value={startPlate}>
+                                    {#each knownPlates as plate (plate.index)}
+                                        <option value={plate.index}>Plate {plate.index}</option>
+                                    {/each}
+                                </select>
+                            {:else}
+                                <input id="start-plate" class="form-control" type="number" min="1" max="64" bind:value={startPlate} />
+                            {/if}
                         </div>
                     </div>
 
+                    {#if startFile && plateInfo.key === `${printer.id}/${startFile}` && plateInfo.loading}
+                        <div class="text-secondary small mb-3">Reading the file...</div>
+                    {:else if startFile && plateInfo.key === `${printer.id}/${startFile}` && plateInfo.error}
+                        <div class="text-warning small mb-2">
+                            Could not read which filaments this file uses ({plateInfo.error}). Pick one slot below; it feeds filament 1.
+                        </div>
+                    {/if}
+
+                    {#if mappingMode}
+                        <div class="mb-3">
+                            <div class="form-label">Filaments</div>
+                            {#each plateFilaments as f (f.id)}
+                                <div class="d-flex align-items-center gap-2 mb-2">
+                                    <span class="swatch flex-shrink-0" style="background: {f.color || 'var(--ctp-surface1)'}" title={f.color}></span>
+                                    <span class="text-nowrap small" style="min-width: 8.5rem">
+                                        {f.id}. {f.type || 'Filament'}{#if f.used_g}<span class="text-secondary tabular"> · {f.used_g.toFixed(1)} g</span>{/if}
+                                    </span>
+                                    <select class="form-select form-select-sm" aria-label="AMS slot for filament {f.id}" bind:value={startMapping[f.id]}>
+                                        {#each amsChoices(printer) as choice}
+                                            <option value={String(choice.index)}>
+                                                AMS {choice.unit} slot {choice.slot} — {choice.label}{choice.remain >= 0 ? ` (${choice.remain}%)` : ''}
+                                            </option>
+                                        {/each}
+                                        {#if !amsChoices(printer).some((c) => String(c.index) === startMapping[f.id])}
+                                            <option value={startMapping[f.id] || ''} disabled>
+                                                {startMapping[f.id] ? `AMS ${Math.floor(Number(startMapping[f.id]) / 4) + 1} slot ${(Number(startMapping[f.id]) % 4) + 1} (now empty)` : 'Choose a slot'}
+                                            </option>
+                                        {/if}
+                                    </select>
+                                </div>
+                            {/each}
+                            {#each mappingProblems as problem}
+                                <div class="text-warning small">{problem}</div>
+                            {/each}
+                            <button type="button" class="btn btn-sm btn-link px-0" on:click={() => (startSpool = 'external')}>
+                                Print from the external spool instead
+                            </button>
+                        </div>
+                    {:else}
+                    {#if externalMulti}
+                        <div class="alert alert-warning py-2 small mb-2">
+                            Plate {startPlate} uses {plateFilaments.length} filaments. From the external spool every part prints in that one filament.
+                        </div>
+                    {/if}
                     <div class="mb-3">
                         <label class="form-label" for="start-spool">Filament</label>
                         <select id="start-spool" class="form-select" bind:value={startSpool}>
@@ -1428,6 +1652,7 @@
                             </div>
                         {/if}
                     </div>
+                    {/if}
 
                     <div class="mb-3">
                         <label class="form-check form-switch">
@@ -1473,7 +1698,7 @@
                         type="button"
                         class="btn btn-primary"
                         on:click={() => startPrint(printer)}
-                        disabled={!!busy[printer.id] || !startFile || !startPlateClear}
+                        disabled={!!busy[printer.id] || !startFile || !startPlateClear || mappingProblems.length > 0}
                     >
                         <IconPlay size={18} class="icon" />
                         {busy[printer.id] === 'print' ? 'Starting...' : 'Start print'}

@@ -13,6 +13,7 @@ package main
 // toolhead into somebody else's finished print.
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -227,6 +228,9 @@ func (c *idleConn) SetWriteDeadline(t time.Time) error {
 	return c.Conn.SetWriteDeadline(t)
 }
 
+// ftpSendBuffer is the socket send buffer for printer FTP connections.
+const ftpSendBuffer = 256 * 1024
+
 // ftpDialFunc opens every connection of a session - control and data - with
 // the idle watchdog underneath.
 //
@@ -247,6 +251,16 @@ func (p *printer) ftpDialFunc() func(network, address string) (net.Conn, error) 
 		raw, err := dialer.Dial(network, address)
 		if err != nil {
 			return nil, err
+		}
+		// A small send buffer keeps the progress count honest: with the
+		// default, the kernel swallows a several-MB file at once, the count
+		// jumps to 100% and the bar then sits there while the bytes crawl
+		// over Wi-Fi to the printer. Progress now leads delivery by roughly
+		// twice ftpSendBuffer (the kernel doubles the value asked for), a
+		// fraction of a typical file, and the printer writes to its card far
+		// slower than this buffer allows, so it costs no speed.
+		if tcp, ok := raw.(*net.TCPConn); ok {
+			_ = tcp.SetWriteBuffer(ftpSendBuffer)
 		}
 		conn := net.Conn(&idleConn{Conn: raw, idle: idle})
 		if !plaintext {
@@ -281,6 +295,10 @@ func (p *printer) ftpSlots() chan struct{} {
 // FTP sessions, and Bambu Studio or Handy may hold one; letting every browser
 // open its own makes the printer start refusing logins to all of them.
 func (p *printer) acquireFTP() (func(), error) {
+	return p.acquireFTPContext(context.Background())
+}
+
+func (p *printer) acquireFTPContext(ctx context.Context) (func(), error) {
 	slots := p.ftpSlots()
 	timer := time.NewTimer(ftpSlotWait)
 	defer timer.Stop()
@@ -291,15 +309,78 @@ func (p *printer) acquireFTP() (func(), error) {
 		return func() { once.Do(func() { <-slots }) }, nil
 	case <-timer.C:
 		return nil, fmt.Errorf("the printer is busy with other file transfers - try again in a moment")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// connTracker remembers every connection a session opens, so a cancelled
+// request can close them all - a blocked read on the data connection only
+// ends when its socket does.
+type connTracker struct {
+	mu     sync.Mutex
+	conns  []net.Conn
+	closed bool
+}
+
+func (t *connTracker) add(c net.Conn) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		c.Close()
+		return
+	}
+	t.conns = append(t.conns, c)
+}
+
+func (t *connTracker) closeAll() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closed = true
+	for _, c := range t.conns {
+		c.Close()
 	}
 }
 
 // connectFTP opens an authenticated FTP session with the printer. The caller
 // must Close it, which also frees the slot for the next request.
 func (p *printer) connectFTP() (*ftpSession, error) {
-	release, err := p.acquireFTP()
+	return p.connectFTPContext(context.Background())
+}
+
+// connectFTPContext is connectFTP for a request that can be abandoned: when
+// ctx ends, every connection of the session is closed, so whatever it is
+// doing fails at once and the slot is given back on Close.
+func (p *printer) connectFTPContext(ctx context.Context) (*ftpSession, error) {
+	acquired, err := p.acquireFTPContext(ctx)
 	if err != nil {
 		return nil, err
+	}
+
+	tracker := &connTracker{}
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	stop := func() { stopOnce.Do(func() { close(done) }) }
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				tracker.closeAll()
+			case <-done:
+			}
+		}()
+	}
+	release := func() {
+		stop()
+		acquired()
+	}
+	dial := p.ftpDialFunc()
+	dialTracked := func(network, address string) (net.Conn, error) {
+		c, err := dial(network, address)
+		if err == nil {
+			tracker.add(c)
+		}
+		return c, err
 	}
 
 	shut := p.ftpShut
@@ -308,7 +389,7 @@ func (p *printer) connectFTP() (*ftpSession, error) {
 	}
 
 	options := []ftp.DialOption{
-		ftp.DialWithDialFunc(p.ftpDialFunc()),
+		ftp.DialWithDialFunc(dialTracked),
 		// Without this an upload that outlives the printer's control-connection
 		// idle timeout blocks forever instead of failing.
 		ftp.DialWithShutTimeout(shut),
@@ -448,8 +529,10 @@ func (p *printer) sendFile(name string, contents io.Reader, expected int64, over
 	p.uploadMu.Lock()
 	defer p.uploadMu.Unlock()
 
-	// Whatever happens, the listing may have changed
+	// Whatever happens, the listing may have changed, and so may what a
+	// file of this name holds
 	defer p.invalidateFiles()
+	defer forgetPlates(p.cfg.ID, name)
 
 	partial, err := p.uploadFile(name, contents, expected, overwrite)
 	if partial {
@@ -740,6 +823,7 @@ func (p *printer) DeleteFile(name string) error {
 	}
 
 	defer p.invalidateFiles()
+	defer forgetPlates(p.cfg.ID, wanted)
 
 	conn, err := p.connectFTP()
 	if err != nil {
@@ -893,6 +977,7 @@ func (p *printer) DeleteAllFiles() (int, error) {
 	}
 
 	defer p.invalidateFiles()
+	defer forgetPlates(p.cfg.ID, "")
 
 	conn, err := p.connectFTP()
 	if err != nil {
@@ -939,4 +1024,71 @@ func (m *PrinterManager) DeleteAllFiles(id, adminName string) (int, error) {
 		log.Printf("printer %s: %d files cleared by %s", p.cfg.Name, deleted, adminName)
 	}
 	return deleted, err
+}
+
+// errSkipDownload, returned by downloadFile's check, ends it without
+// transferring anything (the caller already has what it needs).
+var errSkipDownload = errors.New("download skipped")
+
+// downloadFile copies one printable file from the printer into w, refusing
+// files larger than limit. The name must match the printer's listing exactly,
+// as with DeleteFile, so nothing outside the directory can be named. check,
+// when given, sees the listing entry first and can return errSkipDownload.
+//
+// When ctx ends the transfer is abandoned at once: its connections are closed
+// and the FTP slot freed.
+func (p *printer) downloadFile(ctx context.Context, name string, limit int64, check func(*ftp.Entry) error, w io.Writer) (*ftp.Entry, error) {
+	wanted, err := plainFileName(name)
+	if err != nil {
+		return nil, err
+	}
+
+	conn, err := p.connectFTPContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	entries, err := conn.List("")
+	if err != nil {
+		return nil, fmt.Errorf("could not list the printer's files: %w", err)
+	}
+	var found *ftp.Entry
+	for _, entry := range entries {
+		if printableEntry(entry) && entry.Name == wanted {
+			found = entry
+			break
+		}
+	}
+	if found == nil {
+		return nil, fmt.Errorf("%s is not on the printer", wanted)
+	}
+	if int64(found.Size) > limit {
+		return found, fmt.Errorf("%s is too large to read (%d MB)", wanted, found.Size>>20)
+	}
+	if check != nil {
+		if err := check(found); err != nil {
+			return found, err
+		}
+	}
+
+	res, err := conn.Retr(found.Name)
+	if err != nil {
+		return found, fmt.Errorf("could not read %s from the printer: %w", wanted, err)
+	}
+	n, copyErr := io.Copy(w, io.LimitReader(res, limit+1))
+	closeErr := res.Close()
+	if ctx.Err() != nil {
+		return found, ctx.Err()
+	}
+	if copyErr != nil {
+		return found, fmt.Errorf("reading %s from the printer failed: %w", wanted, copyErr)
+	}
+	if n > limit {
+		return found, fmt.Errorf("%s is too large to read", wanted)
+	}
+	if closeErr != nil {
+		return found, fmt.Errorf("reading %s from the printer failed: %w", wanted, closeErr)
+	}
+	return found, nil
 }

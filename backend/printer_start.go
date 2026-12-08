@@ -57,6 +57,11 @@ type StartRequest struct {
 	// across units: unit 1 holds 0-3, unit 2 holds 4-7. Only read when UseAMS
 	// is set.
 	AMSSlot int `json:"ams_slot"`
+	// AMSMapping maps each of the file's filaments to an AMS tray: index i is
+	// filament id i+1 (as slice_info.config numbers them), the value a global
+	// tray (unit*4 + slot) or -1 for a filament this plate does not use. When
+	// empty, the single AMSSlot above feeds filament 1 (the old behaviour).
+	AMSMapping []int `json:"ams_mapping"`
 	// BedLevelling is worth leaving on: it is the recovery for a marginal bed
 	// probe, which is the fault this lab keeps hitting.
 	BedLevelling bool `json:"bed_levelling"`
@@ -84,10 +89,45 @@ type projectFileCommand struct {
 	Timelapse     bool   `json:"timelapse"`
 	UseAMS        bool   `json:"use_ams"`
 	AMSMapping    []int  `json:"ams_mapping"`
-	ProfileID     string `json:"profile_id"`
-	ProjectID     string `json:"project_id"`
-	SubtaskID     string `json:"subtask_id"`
-	TaskID        string `json:"task_id"`
+	// The same mapping as unit and slot, which newer firmware reads; left
+	// out when the AMS is not used.
+	AMSMapping2 []amsTray `json:"ams_mapping2,omitempty"`
+	ProfileID   string    `json:"profile_id"`
+	ProjectID   string    `json:"project_id"`
+	SubtaskID   string    `json:"subtask_id"`
+	TaskID      string    `json:"task_id"`
+}
+
+// amsTray is one ams_mapping2 entry. An unused filament is 255/255.
+type amsTray struct {
+	AmsID  int `json:"ams_id"`
+	SlotID int `json:"slot_id"`
+}
+
+// maxAMSMapping is the most filaments a mapping may cover.
+const maxAMSMapping = 32
+
+// amsMappings builds ams_mapping and ams_mapping2 for a request.
+func amsMappings(req StartRequest) ([]int, []amsTray) {
+	if !req.UseAMS {
+		return []int{}, nil
+	}
+	mapping := req.AMSMapping
+	if len(mapping) == 0 {
+		mapping = []int{req.AMSSlot}
+	}
+	out := make([]int, len(mapping))
+	trays := make([]amsTray, len(mapping))
+	for i, tray := range mapping {
+		out[i] = tray
+		if tray < 0 {
+			out[i] = -1
+			trays[i] = amsTray{AmsID: 255, SlotID: 255}
+		} else {
+			trays[i] = amsTray{AmsID: tray / 4, SlotID: tray % 4}
+		}
+	}
+	return out, trays
 }
 
 // projectFilePayload builds the MQTT command that starts a print.
@@ -104,10 +144,7 @@ type projectFileCommand struct {
 //
 // Split out from publishing so it can be asserted in tests without a printer.
 func projectFilePayload(sequence int, req StartRequest) string {
-	amsMapping := []int{}
-	if req.UseAMS {
-		amsMapping = []int{req.AMSSlot}
-	}
+	amsMapping, amsMapping2 := amsMappings(req)
 
 	subtask := strings.TrimSuffix(req.FileName, ".gcode.3mf")
 	subtask = strings.TrimSuffix(subtask, ".3mf")
@@ -129,6 +166,7 @@ func projectFilePayload(sequence int, req StartRequest) string {
 		Timelapse:     req.Timelapse,
 		UseAMS:        req.UseAMS,
 		AMSMapping:    amsMapping,
+		AMSMapping2:   amsMapping2,
 		ProfileID:     "0",
 		ProjectID:     "0",
 		SubtaskID:     "0",
@@ -190,8 +228,28 @@ func validateStart(req *StartRequest) error {
 		return fmt.Errorf("unknown plate type %q", req.BedType)
 	}
 
-	if req.UseAMS && (req.AMSSlot < 0 || req.AMSSlot > 15) {
-		return fmt.Errorf("AMS slot %d is not valid", req.AMSSlot)
+	if !req.UseAMS {
+		req.AMSMapping = nil
+	} else if len(req.AMSMapping) == 0 {
+		if req.AMSSlot < 0 || req.AMSSlot > 15 {
+			return fmt.Errorf("AMS slot %d is not valid", req.AMSSlot)
+		}
+	} else {
+		if len(req.AMSMapping) > maxAMSMapping {
+			return fmt.Errorf("the AMS mapping covers too many filaments")
+		}
+		mapped := false
+		for i, tray := range req.AMSMapping {
+			if tray < -1 || tray > 15 {
+				return fmt.Errorf("filament %d is mapped to AMS slot %d, which is not valid", i+1, tray)
+			}
+			if tray >= 0 {
+				mapped = true
+			}
+		}
+		if !mapped {
+			return fmt.Errorf("map at least one filament to an AMS slot, or print from the external spool")
+		}
 	}
 	return nil
 }
@@ -235,15 +293,18 @@ func (p *printer) startPrint(req StartRequest, adminName string) error {
 	if err != nil {
 		return fmt.Errorf("could not check the printer's files: %w", err)
 	}
-	found := false
-	for _, f := range files {
-		if f.Name == req.FileName {
-			found = true
+	var found *PrinterFile
+	for i := range files {
+		if files[i].Name == req.FileName {
+			found = &files[i]
 			break
 		}
 	}
-	if !found {
+	if found == nil {
 		return fmt.Errorf("%s is not on the printer - send it first", req.FileName)
+	}
+	if err := p.checkAMSMapping(req, found.Size); err != nil {
+		return err
 	}
 
 	sequence := p.nextSequence()
@@ -253,8 +314,72 @@ func (p *printer) startPrint(req StartRequest, adminName string) error {
 	started = true
 
 	p.recordAction("start", adminName)
-	log.Printf("printer %s: start %s (plate %d, bed %s, ams %v slot %d) requested by %s",
-		p.cfg.Name, req.FileName, req.Plate, req.BedType, req.UseAMS, req.AMSSlot, adminName)
+	mapping, _ := amsMappings(req)
+	log.Printf("printer %s: start %s (plate %d, bed %s, ams %v mapping %v) requested by %s",
+		p.cfg.Name, req.FileName, req.Plate, req.BedType, req.UseAMS, mapping, adminName)
+	return nil
+}
+
+// checkAMSMapping refuses a mapping that would leave a filament unfed or
+// point at a tray that is not there: every filament the plate uses (when the
+// file has been read, see Plates) must map to a tray, and every tray must be
+// a loaded slot in an AMS the printer reports right now.
+func (p *printer) checkAMSMapping(req StartRequest, size uint64) error {
+	if !req.UseAMS {
+		return nil
+	}
+	mapping, _ := amsMappings(req)
+
+	if info, ok := cachedPlatesFor(p.cfg.ID, req.FileName, size); ok && len(info.Plates) > 0 {
+		var plate *PlateInfo
+		for i := range info.Plates {
+			if info.Plates[i].Index == req.Plate {
+				plate = &info.Plates[i]
+				break
+			}
+		}
+		if plate == nil {
+			return fmt.Errorf("%s has no plate %d", req.FileName, req.Plate)
+		}
+		for _, f := range plate.Filaments {
+			if f.ID > len(mapping) || mapping[f.ID-1] < 0 {
+				kind := f.Type
+				if kind == "" {
+					kind = "filament"
+				}
+				return fmt.Errorf("filament %d (%s) is used on plate %d but not mapped to an AMS slot", f.ID, kind, req.Plate)
+			}
+		}
+	}
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for i, tray := range mapping {
+		if tray < 0 {
+			continue
+		}
+		unitID, slotNo := tray/4, tray%4+1
+		var unit *AMSUnit
+		for u := range p.amsUnits {
+			if p.amsUnits[u].ID == unitID {
+				unit = &p.amsUnits[u]
+				break
+			}
+		}
+		if unit == nil {
+			return fmt.Errorf("filament %d is mapped to AMS %d, which the printer does not report", i+1, unitID+1)
+		}
+		loaded := false
+		for _, slot := range unit.Slots {
+			if slot.Slot == slotNo && !slot.Empty {
+				loaded = true
+				break
+			}
+		}
+		if !loaded {
+			return fmt.Errorf("filament %d is mapped to AMS %d slot %d, which is empty", i+1, unitID+1, slotNo)
+		}
+	}
 	return nil
 }
 

@@ -41,10 +41,15 @@ type fakePrinterFTP struct {
 	stallStor bool
 	released  chan struct{}
 
+	// stallRetr sends the first bytes of a RETR and then nothing, like a
+	// printer whose link has died mid-download.
+	stallRetr bool
+
 	mu      sync.Mutex
 	files   map[string][]byte
 	deletes []string
 	logins  int
+	retrs   int
 }
 
 func newFakePrinterFTP(t *testing.T) *fakePrinterFTP {
@@ -166,6 +171,9 @@ func (f *fakePrinterFTP) serve(conn net.Conn) {
 		case "LIST":
 			f.handleList(dataListener, write)
 			dataListener = nil
+		case "RETR":
+			f.handleRetr(arg, dataListener, write)
+			dataListener = nil
 		case "SIZE":
 			if f.refuseSize {
 				write("502 not implemented")
@@ -260,4 +268,42 @@ func (f *fakePrinterFTP) handleList(dataListener net.Listener, write func(string
 
 	dataConn.Close()
 	write("226 listing done")
+}
+
+func (f *fakePrinterFTP) handleRetr(name string, dataListener net.Listener, write func(string, ...any)) {
+	if dataListener == nil {
+		write("425 no data connection")
+		return
+	}
+	defer dataListener.Close()
+
+	f.mu.Lock()
+	body, ok := f.files[name]
+	f.retrs++
+	f.mu.Unlock()
+	if !ok {
+		write("550 not found")
+		return
+	}
+	write("150 sending")
+	dataConn, err := dataListener.Accept()
+	if err != nil {
+		return
+	}
+	if f.stallRetr {
+		dataConn.Write(body[:len(body)/2])
+		<-f.released
+		dataConn.Close()
+		return
+	}
+	dataConn.Write(body)
+	dataConn.Close()
+	write("226 transfer complete")
+}
+
+// retrCount is how many files have been downloaded.
+func (f *fakePrinterFTP) retrCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.retrs
 }

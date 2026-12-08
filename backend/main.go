@@ -1135,6 +1135,18 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 				c.JSON(200, gin.H{"message": "Print started"})
 			})
 
+			// Which filaments each plate of a sliced file uses, so the start
+			// dialog can map them to AMS slots. Reads the file off the printer
+			// (once; later asks are answered from memory).
+			admin.GET("/printers/:id/files/:name/plates", managePrinters, func(c *gin.Context) {
+				plates, err := printers.Plates(c.Request.Context(), c.Param("id"), c.Param("name"))
+				if err != nil {
+					c.JSON(400, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(200, plates)
+			})
+
 			// Tidy up old plates - deleting other people's files is an
 			// admin job, uploading is not.
 			admin.DELETE("/printers/:id/files/:name", managePrinters, func(c *gin.Context) {
