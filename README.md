@@ -179,6 +179,36 @@ which robot.
 
 Lab admins can edit or deactivate any thread.
 
+### Consumables
+
+Consumables (screws, tape, filament) are taken, not borrowed: `/consumables`
+lists each one with its stock level, unit, location and reorder level, marked
+in stock, low or out.
+
+- Anyone who can borrow takes some, optionally for one of their research
+  threads and with a purpose. Consumables can't go through the borrow form.
+- Inventory managers restock (with an optional cost and note), write stock off
+  with a reason, or set the level to what they counted.
+- Every change is saved atomically, can never take the level below zero, and
+  is recorded in the item's history with who made it.
+- When an item drops to or below its reorder level, inventory managers get one
+  notification. They are told again only after it has been restocked above the
+  level and runs low again. A reorder level of 0 turns alerts off.
+- **Needs reordering** (inventory managers) lists the low items with a
+  suggested quantity (back to twice the reorder level), and downloads as CSV.
+
+### Stock-takes
+
+Inventory managers count a location, including everything inside it, at
+`/stocktake`. The page lists what should be there; scan labels with the camera
+(or type the tags), tick items off and enter counts for consumables. Items
+out on loan are not expected on the shelf, and anything scanned that belongs
+elsewhere is shown as such. Progress is saved as you go, so a stock-take can
+be carried on from another device. Finishing shows a summary and applies it
+once: counts become stock levels (keeping anything taken since the count),
+chosen items found here are moved here, and chosen equipment not found is
+marked missing. Past stock-takes and their results stay listed.
+
 ### Dashboard
 
 `/dashboard` is available to everyone logged in.

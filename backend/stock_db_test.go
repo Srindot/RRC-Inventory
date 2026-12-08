@@ -241,6 +241,14 @@ func TestDBStockTakeApply(t *testing.T) {
 		t.Fatalf("borrow: %d %v", code, body)
 	}
 
+	locReq := httptest.NewRequest("GET", "/api/stocktakes/locations", nil)
+	locReq.Header.Set("Authorization", "Bearer "+staff)
+	locRec := httptest.NewRecorder()
+	lt.router.ServeHTTP(locRec, locReq)
+	if locRec.Code != 200 || !strings.Contains(locRec.Body.String(), "Main Lab › Shelf B") {
+		t.Fatalf("locations: %d %s", locRec.Code, locRec.Body.String())
+	}
+
 	code, body := lt.do("POST", "/api/stocktakes", staff, map[string]any{"location_id": lab.ID})
 	if code != 200 {
 		t.Fatalf("start: %d %v", code, body)

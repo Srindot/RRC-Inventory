@@ -170,7 +170,6 @@ export const PAGES = [
         color: 'lime',
         section: 'equipment',
         access: LOGGED_IN,
-        ready: false,
         keywords: ['stock', 'supplies', 'restock', 'reorder', 'low stock']
     },
     {
@@ -194,7 +193,6 @@ export const PAGES = [
         color: 'green',
         section: 'equipment',
         access: perm('manage_inventory'),
-        ready: false,
         keywords: ['count', 'audit', 'stocktake', 'shelf']
     },
 

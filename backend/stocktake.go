@@ -22,6 +22,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -229,6 +230,28 @@ func registerStockTakeRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin
 			n := byID[t.ID]
 			out = append(out, row{t, n[0], n[1]})
 		}
+		c.JSON(200, out)
+	})
+
+	// The locations to choose from, by full path.
+	st.GET("/locations", func(c *gin.Context) {
+		var locs []Location
+		if err := db.Find(&locs).Error; err != nil {
+			c.JSON(500, gin.H{"error": "Could not load the locations."})
+			return
+		}
+		paths, _ := locationPaths(db)
+		type row struct {
+			ID       uint   `json:"id"`
+			ParentID *uint  `json:"parent_id"`
+			Kind     string `json:"kind"`
+			Path     string `json:"path"`
+		}
+		out := make([]row, 0, len(locs))
+		for _, l := range locs {
+			out = append(out, row{l.ID, l.ParentID, l.Kind, paths[l.ID]})
+		}
+		slices.SortFunc(out, func(a, b row) int { return strings.Compare(a.Path, b.Path) })
 		c.JSON(200, out)
 	})
 
