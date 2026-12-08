@@ -237,12 +237,30 @@ so a phone's own camera app opens it); `tagFromScan(text)` reads a tag back
 from that link or a bare tag; `normaliseTag('rrc-142')` gives `RRC-0142`;
 `qrSvg(text)` and `qrDataUrl(text)` draw a code for labels.
 
+### Items: `lib/items/`
+
+For anything that shows or picks catalogue items:
+
+- `ItemPicker.svelte`: search box that picks an item by name, asset tag,
+  serial number or category. `bind:value` is the picked item, `bind:text`
+  what is typed (so a form can still take a name that is not listed);
+  `filter` limits the choice (e.g. only consumables).
+- `LocationSelect.svelte`: a select of the location tree (`bind:value` is a
+  location ID, 0 for none).
+- `ItemForm.svelte`: the Add Item / Edit Item dialog.
+- `sections.js`: add a card (`ITEM_CARDS`) or a details line (`ITEM_FACTS`)
+  to the item page, `/items/[ref]`, without editing the page.
+- `catalogue.js`: `itemHref`, `photoUrl`, `formatRupees`, `EVENT_LABELS` for
+  history lines, and `call()` for JSON requests with readable errors.
+
+Link to an item with `itemHref(item)` (`/items/42`); `/items/RRC-0042` works
+too. Borrowing a known item is `/?view=borrow&item=42`.
+
 ### Search
 
 Quick jump (`lib/QuickJump.svelte`, Ctrl+K, Cmd+K or `/`) searches nav.js and
 the items from `GET /api/items`. A new page is found once it is in nav.js
-with good `keywords`. Items open `/items?q=<name>` until items get their own
-page; change the `href` in `matchItems` when they do.
+with good `keywords`. Items open their page, `/items/<id>`.
 
 ## Backend conventions
 

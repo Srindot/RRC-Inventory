@@ -19,6 +19,9 @@ import IconItems from '@tabler/icons-svelte-runes/icons/list-search';
 import IconBasket from '@tabler/icons-svelte-runes/icons/basket';
 import IconQrcode from '@tabler/icons-svelte-runes/icons/qrcode';
 import IconClipboardCheck from '@tabler/icons-svelte-runes/icons/clipboard-check';
+import IconSitemap from '@tabler/icons-svelte-runes/icons/sitemap';
+import IconTag from '@tabler/icons-svelte-runes/icons/tag';
+import IconFileUpload from '@tabler/icons-svelte-runes/icons/file-upload';
 import IconPrinter from '@tabler/icons-svelte-runes/icons/printer';
 import IconFileText from '@tabler/icons-svelte-runes/icons/file-text';
 import IconBook from '@tabler/icons-svelte-runes/icons/book';
@@ -182,8 +185,43 @@ export const PAGES = [
         color: 'blue',
         section: 'equipment',
         access: PUBLIC,
-        ready: false,
         keywords: ['qr', 'code', 'camera', 'asset tag', 'label']
+    },
+    {
+        key: 'locations',
+        href: '/locations',
+        label: 'Locations',
+        description: 'Labs, rooms, shelves and bins, and what is in them',
+        icon: IconSitemap,
+        color: 'teal',
+        section: 'equipment',
+        access: perm('manage_inventory'),
+        tile: false,
+        keywords: ['shelf', 'room', 'bin', 'where', 'move items']
+    },
+    {
+        key: 'labels',
+        href: '/labels',
+        label: 'Print Labels',
+        description: 'QR labels with asset tags, on an A4 sheet',
+        icon: IconTag,
+        color: 'blue',
+        section: 'equipment',
+        access: perm('manage_inventory'),
+        tile: false,
+        keywords: ['qr', 'sticker', 'asset tag', 'print']
+    },
+    {
+        key: 'catalogue-import',
+        href: '/items/import',
+        label: 'Import Items',
+        description: 'Add or update items from a spreadsheet, or export them',
+        icon: IconFileUpload,
+        color: 'teal',
+        section: 'equipment',
+        access: perm('manage_inventory'),
+        tile: false,
+        keywords: ['csv', 'spreadsheet', 'excel', 'export', 'bulk']
     },
     {
         key: 'stocktake',

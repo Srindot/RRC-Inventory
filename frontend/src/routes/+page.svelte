@@ -7,6 +7,7 @@
     import { AREA } from '$lib/palette.js';
     import { navSections, pageByKey } from '$lib/nav.js';
     import PageHeader from '$lib/ui/PageHeader.svelte';
+    import StatusBadge from '$lib/ui/StatusBadge.svelte';
     import IconBorrow from '@tabler/icons-svelte-runes/icons/package-export';
     import IconReturn from '@tabler/icons-svelte-runes/icons/package-import';
     import IconVideo from '@tabler/icons-svelte-runes/icons/video';
@@ -24,6 +25,8 @@
     import IconCircleCheck from '@tabler/icons-svelte-runes/icons/circle-check';
     import IconExchange from '@tabler/icons-svelte-runes/icons/arrows-exchange';
     import { handoverRequest } from '$lib/handover.js';
+    import ItemPicker from '$lib/items/ItemPicker.svelte';
+    import { CATALOGUE_API, UNBORROWABLE } from '$lib/items/catalogue.js';
     import IconSearch from '@tabler/icons-svelte-runes/icons/search';
     import IconX from '@tabler/icons-svelte-runes/icons/x';
     import IconInbox from '@tabler/icons-svelte-runes/icons/inbox';
@@ -53,7 +56,7 @@
     // /?borrow=<item> comes from the catalogue page's Borrow button.
     // (url.search can't be read while prerendering, hence the browser check.)
     $: params = browser ? $page.url.searchParams : new URLSearchParams();
-    $: urlView = VIEWS.includes(params.get('view')) ? params.get('view') : params.has('borrow') ? 'borrow' : 'home';
+    $: urlView = VIEWS.includes(params.get('view')) ? params.get('view') : params.has('borrow') || params.has('item') ? 'borrow' : 'home';
     $: currentView = $page.state.view || urlView;
 
     onMount(async () => {
@@ -64,6 +67,8 @@
         ready = true;
         const wanted = new URLSearchParams(location.search).get('borrow');
         if (wanted !== null) borrowForm.item_name = wanted;
+        // /?view=borrow&item=<id or asset tag> comes from an item's page or a scan
+        wantedItem = new URLSearchParams(location.search).get('item') || '';
     });
 
     onDestroy(() => {
@@ -283,8 +288,22 @@
 
     // Same rule as the server: case, spaces and punctuation don't matter
     const itemKey = (name) => (name || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-    // The catalogue item the typed name matches, if any; otherwise it's new
-    $: selectedItem = items.find((i) => itemKey(i.name) === itemKey(borrowForm.item_name) && itemKey(i.name) !== '');
+    // The catalogue item picked from the list, or the one the typed name
+    // matches; otherwise it's a new item
+    let pickedItem = null;
+    let wantedItem = '';
+    $: selectedItem = pickedItem || items.find((i) => itemKey(i.name) === itemKey(borrowForm.item_name) && itemKey(i.name) !== '');
+    // Retired and out-of-service items can't be borrowed; the server says so too (catalogue_borrow.go)
+    $: unborrowable = !!(selectedItem && UNBORROWABLE.includes(selectedItem.status));
+    $: if (wantedItem && items.length) preselect(wantedItem);
+
+    function preselect(ref) {
+        wantedItem = '';
+        const it = items.find((i) => String(i.ID) === ref || i.asset_tag === ref.toUpperCase());
+        if (!it) return;
+        pickedItem = it;
+        borrowForm.item_name = it.name;
+    }
     $: holders = selectedItem ? selectedItem.out.filter((l) => l.status === 'active') : [];
     $: waiting = selectedItem ? selectedItem.out.filter((l) => l.status === 'pending') : [];
     // How many the lab should have free, when someone has counted them.
@@ -426,7 +445,7 @@
     // Load items for borrowing
     async function loadItems() {
         try {
-            const response = await fetch('/api/items');
+            const response = await fetch(`${CATALOGUE_API}/items`);
             if (response.ok) {
                 items = await response.json();
             } else {
@@ -499,6 +518,7 @@
                 clearPhoto();
                 // Keep the name and phone for next time
                 borrowForm = newBorrowForm(borrowForm);
+                pickedItem = null;
                 goHome();
                 showMessage(result.message || 'Item borrowed successfully!', 'success');
             } else if (response.status === 409 && result.confirm_over) {
@@ -944,29 +964,21 @@
 
                     <div class="mb-3">
                         <label class="form-label required" for="item">Item</label>
-                        <div class="input-icon">
-                            <span class="input-icon-addon"><IconSearch size={18} class="icon" /></span>
-                            <input
-                                type="text"
-                                id="item"
-                                class="form-control"
-                                list="catalogue"
-                                bind:value={borrowForm.item_name}
-                                required
-                                autocomplete="off"
-                                placeholder="Start typing, e.g. RealSense"
-                            />
-                        </div>
-                        <datalist id="catalogue">
-                            {#each items as item (item.ID)}
-                                <option value={item.name}>{item.home_lab}{item.out.length ? ` · ${item.out.length} out` : ''}</option>
-                            {/each}
-                        </datalist>
+                        <ItemPicker
+                            id="item"
+                            {items}
+                            bind:value={pickedItem}
+                            bind:text={borrowForm.item_name}
+                            required
+                            placeholder="Name or asset tag, e.g. RealSense or RRC-0142"
+                        />
 
                         {#if selectedItem}
                             <div class="mt-2 p-3 rounded border well">
                                 <div class="d-flex flex-wrap gap-2">
-                                    <span class="badge bg-secondary-lt"><IconPin size={14} class="icon me-1" />{selectedItem.home_lab || 'Lab not set'}</span>
+                                    {#if selectedItem.asset_tag}<span class="badge bg-secondary-lt font-monospace">{selectedItem.asset_tag}</span>{/if}
+                                    <span class="badge bg-secondary-lt"><IconPin size={14} class="icon me-1" />{selectedItem.location_path || selectedItem.home_lab || 'Lab not set'}</span>
+                                    {#if selectedItem.status && selectedItem.status !== 'working'}<StatusBadge status={selectedItem.status} />{/if}
                                     {#if freeCount !== null}
                                         <span
                                             class="badge"
@@ -987,6 +999,21 @@
                                     <div class="form-hint mt-2">{selectedItem.notes}</div>
                                 {/if}
                             </div>
+                            {#if unborrowable}
+                                <div class="alert alert-danger mt-2 mb-0" role="note">
+                                    <div class="d-flex gap-2">
+                                        <IconBan size={20} class="icon alert-icon flex-shrink-0" />
+                                        <div>{selectedItem.name} is {selectedItem.status === 'retired' ? 'retired' : 'out of service'} and can't be borrowed.</div>
+                                    </div>
+                                </div>
+                            {:else if selectedItem.status === 'needs_repair'}
+                                <div class="alert alert-warning mt-2 mb-0" role="note">
+                                    <div class="d-flex gap-2">
+                                        <IconAlert size={20} class="icon alert-icon flex-shrink-0" />
+                                        <div>Needs repair. Check it works for what you need before you take it.</div>
+                                    </div>
+                                </div>
+                            {/if}
                             {#if selectedItem.issue}
                                 <div class="alert alert-warning mt-2 mb-0" role="note">
                                     <div class="d-flex gap-2">
@@ -1025,9 +1052,9 @@
                                 </label>
                             {/if}
                         {:else if itemKey(borrowForm.item_name)}
-                            <div class="form-hint"><IconSparkles size={14} class="icon me-1" />New item. It'll be added to the catalogue.</div>
+                            <div class="form-hint"><IconSparkles size={14} class="icon me-1" />Not in the list: it'll be added to the catalogue as a new item.</div>
                         {:else}
-                            <div class="form-hint">Pick from the list, or type a new item's name to add it.</div>
+                            <div class="form-hint">Search by name or asset tag. Not in the list? Type its name to add it.</div>
                         {/if}
                     </div>
 
@@ -1158,7 +1185,7 @@
                     </div>
                 </div>
                 <div class="card-footer d-flex justify-content-end">
-                    <button type="submit" class="btn btn-primary w-100 w-md-auto" disabled={isSubmitting}>
+                    <button type="submit" class="btn btn-primary w-100 w-md-auto" disabled={isSubmitting || unborrowable}>
                         {#if isSubmitting}<span class="spinner-border spinner-border-sm me-2" role="status"></span>{/if}
                         {isSubmitting ? 'Processing...' : loginToRequest ? 'Log in to request' : needsApproval ? 'Request to borrow' : 'Borrow item'}
                     </button>

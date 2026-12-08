@@ -1,14 +1,23 @@
 <script>
-    // What's in the lab: every item, who has it right now, and any reported
-    // problem. People keep it accurate as they go - handing gear on, flagging
-    // issues - so nobody has to run a stocktake.
+    // The catalogue: every item, where it lives, its status, who has it right
+    // now and any reported problem. Search by name, asset tag, serial number
+    // or category; filter by category, location, status and kind. Each item
+    // opens its own page (/items/[ref]). Inventory managers add items and
+    // reach the locations, labels and import pages from here.
     import { onMount } from 'svelte';
     import { browser } from '$app/environment';
+    import { goto } from '$app/navigation';
     import { page } from '$app/stores';
     import { api, can, getUser, loginUrl, refreshUser } from '$lib/auth.js';
     import { handoverRequest } from '$lib/handover.js';
-    import { LAB } from '$lib/palette.js';
+    import { normaliseTag } from '$lib/qr.js';
+    import { toast } from '$lib/toast.js';
     import PageHeader from '$lib/ui/PageHeader.svelte';
+    import EmptyState from '$lib/ui/EmptyState.svelte';
+    import StatusBadge from '$lib/ui/StatusBadge.svelte';
+    import ItemForm from '$lib/items/ItemForm.svelte';
+    import LocationSelect from '$lib/items/LocationSelect.svelte';
+    import { CATALOGUE_API, ITEM_STATUSES, KINDS, call, itemHref, itemKey, outCount } from '$lib/items/catalogue.js';
     import IconBorrow from '@tabler/icons-svelte-runes/icons/package-export';
     import IconOut from '@tabler/icons-svelte-runes/icons/arrow-up-right';
     import IconHourglass from '@tabler/icons-svelte-runes/icons/hourglass';
@@ -22,46 +31,91 @@
     import IconHome from '@tabler/icons-svelte-runes/icons/home';
     import IconHand from '@tabler/icons-svelte-runes/icons/hand-stop';
     import IconHandoff from '@tabler/icons-svelte-runes/icons/arrows-exchange';
+    import IconPlus from '@tabler/icons-svelte-runes/icons/plus';
+    import IconPin from '@tabler/icons-svelte-runes/icons/map-pin';
+    import IconQrcode from '@tabler/icons-svelte-runes/icons/qrcode';
+    import IconUpload from '@tabler/icons-svelte-runes/icons/file-upload';
+    import IconSitemap from '@tabler/icons-svelte-runes/icons/sitemap';
 
     let user = null;
     let items = [];
+    let locations = [];
     let pendingLoans = [];
     let query = '';
-    let labFilter = ''; // '' = every lab
+    let category = '';
+    let locationId = 0;
+    let status = 'in_use'; // in_use (everything but retired), '' (all) or a status
+    let kind = '';
     let show_ = 'all'; // all | free | out | issues
     let loading = true;
-    let message = '';
-    let messageType = '';
     let issueFor = null;
     let issueText = '';
+    let adding = false;
 
-    const activeOf = (i) => i.out.filter((l) => l.status === 'active');
-    const outOf = (i) => activeOf(i).reduce((n, l) => n + (l.quantity_borrowed || 0), 0);
-    const freeOf = (i) => (i.total_quantity ? Math.max(i.total_quantity - outOf(i), 0) : outOf(i) ? 0 : 1);
+    $: manager = can(user, 'manage_inventory');
+    $: categories = [...new Set(items.map((i) => i.category).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    $: insideLocation = locationId ? within(locationId) : null;
 
-    $: labs = [...new Set(items.map((i) => i.home_lab).filter(Boolean))].sort();
-    $: counts = {
-        all: items.length,
-        free: items.filter((i) => freeOf(i) > 0).length,
-        out: items.filter((i) => outOf(i) > 0).length,
-        issues: items.filter((i) => i.issue).length
-    };
-    $: shown = items.filter((i) => {
-        const q = query.trim().toLowerCase();
-        if (labFilter && i.home_lab !== labFilter) return false;
-        if (show_ === 'free' && freeOf(i) === 0) return false;
-        if (show_ === 'out' && outOf(i) === 0) return false;
-        if (show_ === 'issues' && !i.issue) return false;
-        return !q || (i.name || '').toLowerCase().includes(q) || (i.home_lab || '').toLowerCase().includes(q) ||
-               (i.asset_tag || '').toLowerCase().includes(q) ||
-               (i.notes || '').toLowerCase().includes(q) ||
-               i.out.some((l) => (l.borrower_name || '').toLowerCase().includes(q));
+    const freeOf = (i) => (i.total_quantity ? Math.max(i.total_quantity - outCount(i), 0) : outCount(i) ? 0 : 1);
+
+    // A location and everything inside it
+    function within(id) {
+        const set = new Set([Number(id)]);
+        let grew = true;
+        while (grew) {
+            grew = false;
+            for (const l of locations) if (l.parent_id && set.has(l.parent_id) && !set.has(l.ID)) (set.add(l.ID), (grew = true));
+        }
+        return set;
+    }
+
+    function matchesQuery(i, q) {
+        if (!q) return true;
+        const tag = normaliseTag(q);
+        if (tag && i.asset_tag === tag) return true;
+        const lower = q.toLowerCase();
+        const key = itemKey(q);
+        return (
+            [i.name, i.asset_tag, i.serial_number, i.category, i.manufacturer, i.model_number, i.location_path, i.home_lab, i.notes]
+                .some((f) => (f || '').toLowerCase().includes(lower)) ||
+            (key && itemKey(i.name).includes(key)) ||
+            i.out.some((l) => (l.borrower_name || '').toLowerCase().includes(lower))
+        );
+    }
+
+    // Everything but the free / out / problems toggle, so its counts follow the other filters
+    $: base = items.filter((i) => {
+        if (category && i.category !== category) return false;
+        if (kind && i.kind !== kind) return false;
+        if (status === 'in_use' ? i.status === 'retired' : status && i.status !== status) return false;
+        if (insideLocation && !insideLocation.has(i.location_id)) return false;
+        return matchesQuery(i, query.trim());
     });
-    $: filtered = query.trim() || labFilter || show_ !== 'all';
+    $: counts = {
+        all: base.length,
+        free: base.filter((i) => freeOf(i) > 0).length,
+        out: base.filter((i) => outCount(i) > 0).length,
+        issues: base.filter((i) => i.issue || i.status === 'needs_repair' || i.status === 'out_of_service').length
+    };
+    $: shown = base.filter((i) => {
+        if (show_ === 'free') return freeOf(i) > 0;
+        if (show_ === 'out') return outCount(i) > 0;
+        if (show_ === 'issues') return i.issue || i.status === 'needs_repair' || i.status === 'out_of_service';
+        return true;
+    });
+    $: filtered = query.trim() || category || locationId || status !== 'in_use' || kind || show_ !== 'all';
 
-    // /items?q=<text> opens the list already searched (quick jump links here)
-    $: urlQuery = browser ? $page.url.searchParams.get('q') : null;
-    $: if (urlQuery !== null) query = urlQuery;
+    // /items?q=…&category=…&location=…&status=…&kind=… opens the list already filtered
+    let readUrl = false;
+    $: if (browser && !readUrl) {
+        const p = $page.url.searchParams;
+        query = p.get('q') ?? '';
+        category = p.get('category') ?? '';
+        locationId = Number(p.get('location')) || 0;
+        status = p.get('status') ?? 'in_use';
+        kind = p.get('kind') ?? '';
+        readUrl = true;
+    }
 
     onMount(async () => {
         user = getUser();
@@ -72,15 +126,11 @@
 
     async function load() {
         loading = true;
-        try {
-            const response = await fetch('/api/items');
-            if (response.ok) items = await response.json();
-            else show('Could not load the catalogue', 'error');
-        } catch {
-            show('Could not reach the server', 'error');
-        } finally {
-            loading = false;
-        }
+        const [itemsRes, locRes] = await Promise.all([call(`${CATALOGUE_API}/items`), call(`${CATALOGUE_API}/locations`)]);
+        if (itemsRes.ok) items = itemsRes.data;
+        else toast.error('Could not load the catalogue. Please refresh the page.');
+        if (locRes.ok) locations = locRes.data;
+        loading = false;
     }
 
     async function loadPending() {
@@ -93,22 +143,15 @@
             location.href = loginUrl();
             return;
         }
-        try {
-            const response = await api(path, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body || {})
-            });
-            if (response.status === 401) {
-                location.href = loginUrl();
-                return;
-            }
-            const result = await response.json().catch(() => ({}));
-            show(result.message || result.error || `HTTP ${response.status}`, response.ok ? 'success' : 'error');
-            if (response.ok) after?.();
-        } catch {
-            show('Network error. Please try again.', 'error');
+        const { ok, status: code, data } = await call(path, { json: body || {} });
+        if (code === 401) {
+            location.href = loginUrl();
+            return;
         }
+        if (ok) {
+            toast.success(data.message || 'Saved');
+            after?.();
+        } else toast.error(data.error);
     }
 
     function takeOver(item, loan) {
@@ -136,43 +179,49 @@
 
     function clearFilters() {
         query = '';
-        labFilter = '';
+        category = '';
+        locationId = 0;
+        status = 'in_use';
+        kind = '';
         show_ = 'all';
     }
 
-    function show(text, type) {
-        message = text;
-        messageType = type;
-        setTimeout(() => (message = ''), 6000);
-    }
-
     const since = (d) => new Date(d).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+    const borrowable = (item) => !['retired', 'out_of_service'].includes(item.status);
 </script>
 
 <svelte:head><title>Inventory · RRC</title></svelte:head>
 
-{#snippet labDot(lab)}
-    <span class="status-dot flex-shrink-0" style="background: {LAB[lab] || 'var(--tblr-tertiary-color)'}"></span>
-{/snippet}
-
 {#snippet availability(item)}
-    {@const outCount = outOf(item)}
-    {@const free = Math.max((item.total_quantity || 0) - outCount, 0)}
-    {#if item.total_quantity}
+    {@const out = outCount(item)}
+    {#if item.kind === 'consumable'}
+        <span class="badge text-nowrap {item.reorder_level && item.stock_level <= item.reorder_level ? 'bg-orange-lt' : 'bg-secondary-lt'}">
+            {item.stock_level} {item.unit || 'in stock'}
+        </span>
+    {:else if item.total_quantity}
+        {@const free = Math.max(item.total_quantity - out, 0)}
         <span class="badge text-nowrap {free > 0 ? 'bg-success-lt' : 'bg-danger-lt'}">{free} of {item.total_quantity} free</span>
     {:else}
-        <span class="badge text-nowrap {outCount ? 'bg-danger-lt' : 'bg-success-lt'}">{outCount ? `${outCount} out` : 'In the lab'}</span>
+        <span class="badge text-nowrap {out ? 'bg-danger-lt' : 'bg-success-lt'}">{out ? `${out} out` : 'In the lab'}</span>
     {/if}
 {/snippet}
 
-{#snippet tags(item)}
-    {#if item.tracked || item.lab_only || item.needs_approval}
-        <div class="d-flex flex-wrap gap-1 mt-1">
-            {#if item.tracked}<span class="badge bg-primary-lt"><IconLock size={12} class="icon me-1" />Tracked</span>{/if}
-            {#if item.lab_only}<span class="badge bg-warning-lt"><IconHome size={12} class="icon me-1" />Lab only</span>{/if}
-            {#if item.needs_approval}<span class="badge bg-pink-lt"><IconHand size={12} class="icon me-1" />Needs approval</span>{/if}
-        </div>
-    {/if}
+{#snippet where(item)}
+    <div class="d-flex align-items-center gap-1 small text-secondary mt-1 text-break">
+        <IconPin size={14} class="icon flex-shrink-0" />{item.location_path || item.home_lab || 'Location not set'}
+    </div>
+{/snippet}
+
+{#snippet title(item)}
+    <a class="fw-medium text-break text-reset" href={itemHref(item)}>{item.name}</a>
+    <div class="d-flex flex-wrap align-items-center gap-1 mt-1">
+        {#if item.asset_tag}<span class="badge bg-secondary-lt font-monospace">{item.asset_tag}</span>{/if}
+        {#if item.category}<span class="badge bg-azure-lt">{item.category}</span>{/if}
+        {#if item.status && item.status !== 'working'}<StatusBadge status={item.status} />{/if}
+        {#if item.tracked}<span class="badge bg-primary-lt"><IconLock size={12} class="icon me-1" />Tracked</span>{/if}
+        {#if item.lab_only}<span class="badge bg-warning-lt"><IconHome size={12} class="icon me-1" />Lab only</span>{/if}
+        {#if item.needs_approval}<span class="badge bg-pink-lt"><IconHand size={12} class="icon me-1" />Needs approval</span>{/if}
+    </div>
 {/snippet}
 
 {#snippet issueBlock(item)}
@@ -203,8 +252,8 @@
                 <div class="d-flex flex-wrap align-items-center gap-1">
                     <strong>{loan.borrower_name || 'Someone'}</strong>
                     {#if loan.quantity_borrowed > 1}<span class="tabular text-secondary">({loan.quantity_borrowed})</span>{/if}
-                    {#if loan.status === 'pending'}<span class="badge bg-warning-lt">Pending</span>{/if}
-                    {#if loan.overdue}<span class="badge bg-danger">Overdue{loan.days_overdue ? ` ${loan.days_overdue}d` : ''}</span>{/if}
+                    {#if loan.status === 'pending'}<StatusBadge status="pending" />{/if}
+                    {#if loan.overdue}<StatusBadge status="overdue" label="Overdue{loan.days_overdue ? ` ${loan.days_overdue}d` : ''}" />{/if}
                 </div>
                 <div class="small text-secondary tabular">since {since(loan.CreatedAt)}, due {loan.expected_return_date}</div>
             </div>
@@ -235,9 +284,11 @@
         </form>
     {:else}
         <div class="btn-list flex-nowrap justify-content-md-end">
-            <a class="btn btn-primary" href="/?borrow={encodeURIComponent(item.name)}">
-                <IconBorrow size={18} class="icon" /> Borrow
-            </a>
+            {#if borrowable(item) && item.kind !== 'consumable'}
+                <a class="btn btn-primary" href="/?view=borrow&item={item.ID}">
+                    <IconBorrow size={18} class="icon" /> Borrow
+                </a>
+            {/if}
             <button class="btn btn-outline-secondary" type="button" on:click={() => { issueFor = item.ID; issueText = ''; }}>
                 <IconFlag size={18} class="icon" /> Report a problem
             </button>
@@ -245,20 +296,29 @@
     {/if}
 {/snippet}
 
-<PageHeader page="inventory" subtitle="Every item in the lab, who has it right now, and any reported problem.">
-    <a slot="actions" class="btn btn-primary w-100" href="/?view=borrow">
-        <IconBorrow size={18} class="icon" /> Borrow something
-    </a>
+<PageHeader page="inventory" subtitle="Every item in the lab, where it lives, who has it right now and any reported problem." actionsClass="col-12 col-md-auto ms-auto">
+    <div slot="actions" class="btn-list">
+        {#if manager}
+            <button class="btn btn-primary flex-fill" type="button" on:click={() => (adding = true)}>
+                <IconPlus size={18} class="icon" /> Add item
+            </button>
+            <a class="btn flex-fill" href="/locations"><IconSitemap size={18} class="icon" /> Locations</a>
+            <a class="btn flex-fill" href="/labels"><IconQrcode size={18} class="icon" /> Labels</a>
+            <a class="btn flex-fill" href="/items/import"><IconUpload size={18} class="icon" /> Import</a>
+        {:else}
+            <a class="btn btn-primary w-100" href="/?view=borrow">
+                <IconBorrow size={18} class="icon" /> Borrow something
+            </a>
+        {/if}
+    </div>
 </PageHeader>
-
-{#if message}<div class="toast-msg {messageType}" role="status">{message}</div>{/if}
 
 {#if pendingLoans.length}
     <section class="card mb-3">
         <div class="card-status-top bg-warning"></div>
         <div class="card-header">
             <h3 class="card-title d-flex align-items-center gap-2">
-                <IconHourglass size={18} class="icon text-warning" /> Waiting for your approval
+                <IconHourglass size={18} class="icon text-warning" /> Waiting for Your Approval
             </h3>
             <div class="card-actions"><span class="badge bg-warning-lt">{pendingLoans.length}</span></div>
         </div>
@@ -297,7 +357,7 @@
                 type="search"
                 class="form-control"
                 bind:value={query}
-                placeholder="Search items, labs, notes or people"
+                placeholder="Search names, asset tags, serial numbers, categories or people"
                 aria-label="Search"
             />
             {#if query}
@@ -306,69 +366,64 @@
                 </button>
             {/if}
         </div>
-        <div class="d-flex flex-wrap gap-2">
-            <div class="filter-scroll">
-                <div class="nav nav-segmented" role="group" aria-label="Show">
-                    <button class="nav-link" class:active={show_ === 'all'} aria-pressed={show_ === 'all'} type="button" on:click={() => (show_ = 'all')}>
-                        All <span class="badge bg-secondary-lt ms-1 tabular">{counts.all}</span>
-                    </button>
-                    <button class="nav-link" class:active={show_ === 'free'} aria-pressed={show_ === 'free'} type="button" on:click={() => (show_ = 'free')}>
-                        <IconCheck size={16} class="icon me-1 text-success" />Available <span class="badge bg-secondary-lt ms-1 tabular">{counts.free}</span>
-                    </button>
-                    <button class="nav-link" class:active={show_ === 'out'} aria-pressed={show_ === 'out'} type="button" on:click={() => (show_ = 'out')}>
-                        <IconOut size={16} class="icon me-1 text-info" />Borrowed <span class="badge bg-secondary-lt ms-1 tabular">{counts.out}</span>
-                    </button>
-                    <button class="nav-link" class:active={show_ === 'issues'} aria-pressed={show_ === 'issues'} type="button" on:click={() => (show_ = 'issues')}>
-                        <IconAlert size={16} class="icon me-1 text-warning" />Problems <span class="badge bg-secondary-lt ms-1 tabular">{counts.issues}</span>
-                    </button>
-                </div>
+        <div class="row g-2">
+            <div class="col-6 col-lg-3">
+                <label class="visually-hidden" for="f-category">Category</label>
+                <select id="f-category" class="form-select" bind:value={category}>
+                    <option value="">Every category</option>
+                    {#each categories as c}<option value={c}>{c}</option>{/each}
+                </select>
             </div>
-            {#if labs.length > 1}
-                <div class="filter-scroll">
-                    <div class="nav nav-segmented" role="group" aria-label="Lab">
-                        <button class="nav-link" class:active={labFilter === ''} aria-pressed={labFilter === ''} type="button" on:click={() => (labFilter = '')}>Every lab</button>
-                        {#each labs as lab}
-                            <button
-                                class="nav-link gap-2"
-                                class:active={labFilter === lab}
-                                aria-pressed={labFilter === lab}
-                                type="button"
-                                on:click={() => (labFilter = labFilter === lab ? '' : lab)}
-                            >
-                                {@render labDot(lab)}{lab}
-                            </button>
-                        {/each}
-                    </div>
-                </div>
-            {/if}
+            <div class="col-6 col-lg-3">
+                <label class="visually-hidden" for="f-location">Location</label>
+                <LocationSelect id="f-location" bind:value={locationId} {locations} none="Every location" />
+            </div>
+            <div class="col-6 col-lg-3">
+                <label class="visually-hidden" for="f-status">Status</label>
+                <select id="f-status" class="form-select" bind:value={status}>
+                    <option value="in_use">In use (not retired)</option>
+                    <option value="">Every status</option>
+                    {#each ITEM_STATUSES as s}<option value={s.value}>{s.label}</option>{/each}
+                </select>
+            </div>
+            <div class="col-6 col-lg-3">
+                <label class="visually-hidden" for="f-kind">Kind</label>
+                <select id="f-kind" class="form-select" bind:value={kind}>
+                    <option value="">Equipment and consumables</option>
+                    {#each KINDS as k}<option value={k.value}>{k.label}</option>{/each}
+                </select>
+            </div>
+        </div>
+        <div class="filter-scroll">
+            <div class="nav nav-segmented" role="group" aria-label="Show">
+                <button class="nav-link" class:active={show_ === 'all'} aria-pressed={show_ === 'all'} type="button" on:click={() => (show_ = 'all')}>
+                    All <span class="badge bg-secondary-lt ms-1 tabular">{counts.all}</span>
+                </button>
+                <button class="nav-link" class:active={show_ === 'free'} aria-pressed={show_ === 'free'} type="button" on:click={() => (show_ = 'free')}>
+                    <IconCheck size={16} class="icon me-1 text-success" />Available <span class="badge bg-secondary-lt ms-1 tabular">{counts.free}</span>
+                </button>
+                <button class="nav-link" class:active={show_ === 'out'} aria-pressed={show_ === 'out'} type="button" on:click={() => (show_ = 'out')}>
+                    <IconOut size={16} class="icon me-1 text-info" />Borrowed <span class="badge bg-secondary-lt ms-1 tabular">{counts.out}</span>
+                </button>
+                <button class="nav-link" class:active={show_ === 'issues'} aria-pressed={show_ === 'issues'} type="button" on:click={() => (show_ = 'issues')}>
+                    <IconAlert size={16} class="icon me-1 text-warning" />Problems <span class="badge bg-secondary-lt ms-1 tabular">{counts.issues}</span>
+                </button>
+            </div>
         </div>
     </div>
 
     {#if loading}
         <div class="card-body text-secondary">Loading…</div>
     {:else if items.length === 0}
-        <div class="card-body">
-            <div class="empty">
-                <div class="empty-icon"><IconBox size={48} class="icon" /></div>
-                <p class="empty-title">Nothing yet</p>
-                <p class="empty-subtitle text-secondary">Items appear here as people borrow them.</p>
-            </div>
-        </div>
+        <EmptyState icon={IconBox} title="No items yet" subtitle="Items appear here as people borrow them or staff add them." />
     {:else if shown.length === 0}
-        <div class="card-body">
-            <div class="empty">
-                <div class="empty-icon"><IconSearch size={48} class="icon" /></div>
-                <p class="empty-title">No items match</p>
-                <p class="empty-subtitle text-secondary">Try another search or filter.</p>
-                <div class="empty-action">
-                    <button class="btn btn-outline-primary" type="button" on:click={clearFilters}>Clear filters</button>
-                </div>
-            </div>
-        </div>
+        <EmptyState icon={IconSearch} title="No items found" subtitle="Try different search terms or clear the filters.">
+            <button slot="action" class="btn btn-outline-primary" type="button" on:click={clearFilters}>Clear filters</button>
+        </EmptyState>
     {:else}
         {#if filtered}
             <div class="card-body border-bottom py-2 small text-secondary">
-                Showing {shown.length} of {items.length} items ·
+                Showing <span class="tabular">{shown.length}</span> of <span class="tabular">{items.length}</span> items ·
                 <button class="btn btn-link btn-sm p-0 align-baseline" type="button" on:click={clearFilters}>Clear filters</button>
             </div>
         {/if}
@@ -388,12 +443,8 @@
                     {#each shown as item (item.ID)}
                         <tr class="align-top">
                             <td class="item-col">
-                                <div class="fw-medium text-break">{item.name}</div>
-                                <div class="d-flex align-items-center gap-2 small text-secondary mt-1">
-                                    {@render labDot(item.home_lab)}{item.home_lab || 'Lab unknown'}
-                                </div>
-                                {@render tags(item)}
-                                {#if item.notes}<div class="small text-secondary mt-1 text-break">{item.notes}</div>{/if}
+                                {@render title(item)}
+                                {@render where(item)}
                                 {@render issueBlock(item)}
                             </td>
                             <td>{@render availability(item)}</td>
@@ -423,14 +474,10 @@
             {#each shown as item (item.ID)}
                 <div class="list-group-item">
                     <div class="d-flex align-items-start justify-content-between gap-2">
-                        <div class="fw-medium text-break">{item.name}</div>
+                        <div class="min-w-0">{@render title(item)}</div>
                         {@render availability(item)}
                     </div>
-                    <div class="d-flex align-items-center gap-2 small text-secondary mt-1">
-                        {@render labDot(item.home_lab)}{item.home_lab || 'Lab unknown'}
-                    </div>
-                    {@render tags(item)}
-                    {#if item.notes}<div class="small text-secondary mt-1 text-break">{item.notes}</div>{/if}
+                    {@render where(item)}
                     {@render issueBlock(item)}
                     {#if item.out.length}
                         <div class="subheader mt-3 mb-1">Who has it</div>
@@ -443,8 +490,11 @@
     {/if}
 </div>
 
+{#if manager}
+    <ItemForm bind:open={adding} {locations} {categories} on:saved={(e) => goto(itemHref(e.detail))} />
+{/if}
+
 <style>
-    /* Segmented filters scroll sideways on narrow phones instead of the page */
     .filter-scroll {
         max-width: 100%;
         overflow-x: auto;
@@ -473,7 +523,10 @@
         min-width: 12rem;
     }
 
-    /* On phones the two buttons share the row */
+    .min-w-0 {
+        min-width: 0;
+    }
+
     .phone-actions :global(.btn-list) {
         flex-wrap: wrap !important;
     }
