@@ -193,6 +193,42 @@ Lab admins can edit or deactivate any thread.
 - **Lab usage** (Lab and Server Admins) shows robot and thread hours over the
   last four weeks, the most borrowed items over 90 days, and no-shows.
 
+### Maintenance
+
+`/maintenance` is for staff with **Manage maintenance** (Lab Admins by
+default).
+
+- **Equipment status**: an item is working, needs repair, out of service or
+  retired. Changing it needs a reason and goes in the item's history. A
+  problem someone reported can be turned into "needs repair" in one click.
+- **Maintenance records**: repairs, servicing, calibration and inspections,
+  with the date, who did it, the cost and notes. Logging a repair can put a
+  broken item back to working (and clears its reported problem).
+- **Schedules**: recurring tasks such as "calibrate every 6 months". Logging
+  the work against a schedule moves its next due date on. When a task falls
+  due, the item's custodian is told (or, if it has none, everyone with
+  Manage maintenance); it is repeated weekly while overdue.
+- The 3D printers get records and schedules too, on the same page.
+
+### Training
+
+`/training` shows everyone their own training records: current, expiring
+soon, expired or not done, and what each training is needed for. People are
+reminded 14 days before a training expires.
+
+Staff with **Manage training** add trainings (valid for some months, or for
+good), record completions for many people at once, revoke records, see who
+is expiring and export the records as CSV. They also choose what needs a
+training, and the server enforces it with a message naming the training:
+
+- booking the MoCap Lab or a Mech Lab robot,
+- sending or starting a 3D print (one training for all printing),
+- borrowing an item (set on the item; inventory managers can set it too).
+
+Staff who run the area (Manage bookings, Manage printers, Manage inventory)
+and training managers are not held back. Without an account you can't borrow
+an item or send a print that needs a training.
+
 ### Notifications
 
 There is no email. Sign-ups, access requests, approvals, hand-over requests,

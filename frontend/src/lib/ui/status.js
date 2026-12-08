@@ -48,6 +48,8 @@ export const STATUS = {
     expiring: ['bg-yellow-lt', 'Expiring soon'],
     due: ['bg-yellow-lt', 'Due soon'],
     expired: ['bg-red-lt', 'Expired'],
+    not_done: ['bg-secondary-lt', 'Not done'],
+    revoked: ['bg-secondary-lt', 'Revoked'],
 
     // Generic
     inactive: ['bg-secondary-lt', 'Inactive']
