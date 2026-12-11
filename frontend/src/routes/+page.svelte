@@ -26,7 +26,7 @@
     import IconExchange from '@tabler/icons-svelte-runes/icons/arrows-exchange';
     import { handoverRequest } from '$lib/handover.js';
     import ItemPicker from '$lib/items/ItemPicker.svelte';
-    import { CATALOGUE_API, UNBORROWABLE } from '$lib/items/catalogue.js';
+    import { CATALOGUE_API, LABS, UNBORROWABLE, call } from '$lib/items/catalogue.js';
     import IconSearch from '@tabler/icons-svelte-runes/icons/search';
     import IconX from '@tabler/icons-svelte-runes/icons/x';
     import IconInbox from '@tabler/icons-svelte-runes/icons/inbox';
@@ -292,9 +292,31 @@
     // matches; otherwise it's a new item
     let pickedItem = null;
     let wantedItem = '';
-    $: selectedItem = pickedItem || items.find((i) => itemKey(i.name) === itemKey(borrowForm.item_name) && itemKey(i.name) !== '');
+    $: typedMatch = items.find((i) => itemKey(i.name) === itemKey(borrowForm.item_name) && itemKey(i.name) !== '');
+    // Consumables are taken on the Consumables page, not borrowed
+    $: typedConsumable = !pickedItem && typedMatch?.kind === 'consumable' ? typedMatch : null;
+    $: selectedItem = pickedItem || (typedConsumable ? null : typedMatch);
     // Retired and out-of-service items can't be borrowed; the server says so too (catalogue_borrow.go)
     $: unborrowable = !!(selectedItem && UNBORROWABLE.includes(selectedItem.status));
+    // The server's borrow check for this person (training, status), shown
+    // before they submit. Same rules as POST /api/borrow.
+    let borrowCheck = { key: '', id: 0, blocked: '' };
+    $: checkBorrow(selectedItem?.ID || 0, user?.id || 0);
+    async function checkBorrow(id, who) {
+        const key = `${id}:${who}`;
+        if (borrowCheck.key === key) return;
+        borrowCheck = { key, id, blocked: '' };
+        if (!id) return;
+        const { ok, data } = await call(`${CATALOGUE_API}/items/${id}?by=id`);
+        if (ok && borrowCheck.key === key) borrowCheck = { key, id, blocked: data.borrow?.blocked || '' };
+    }
+    $: blockedHere = selectedItem && borrowCheck.id === selectedItem.ID ? borrowCheck.blocked : '';
+    // Something not in the catalogue: a staff member checks it first, so
+    // a logged-in borrower sends a request and without an account it can't
+    // be added (inventory.go, POST /api/borrow).
+    $: newItem = !selectedItem && !typedConsumable && itemKey(borrowForm.item_name) !== '';
+    $: newNeedsLogin = newItem && !user;
+    $: newIsRequest = newItem && !!user && !can(user, 'manage_inventory');
     $: if (wantedItem && items.length) preselect(wantedItem);
 
     function preselect(ref) {
@@ -306,12 +328,9 @@
     }
     $: holders = selectedItem ? selectedItem.out.filter((l) => l.status === 'active') : [];
     $: waiting = selectedItem ? selectedItem.out.filter((l) => l.status === 'pending') : [];
-    // How many the lab should have free, when someone has counted them.
-    // Same sum as the server: active and pending loans both hold stock.
-    $: freeCount =
-        selectedItem && selectedItem.total_quantity > 0
-            ? Math.max(0, selectedItem.total_quantity - selectedItem.out.reduce((n, l) => n + (l.quantity_borrowed || 0), 0))
-            : null;
+    // How many the lab should have free, when someone has counted them:
+    // worked out by the server (active loans and requests both hold stock).
+    $: freeCount = selectedItem && selectedItem.total_quantity > 0 ? (selectedItem.free ?? null) : null;
     $: needsApproval = !!(selectedItem && selectedItem.needs_approval && !can(user, 'auto_approve'));
     // Without an account such an item can't be requested at all
     $: loginToRequest = needsApproval && !user;
@@ -329,12 +348,8 @@
     // Common purposes, so most people never have to type one
     const purposePresets = ['Project work', 'Course assignment', 'Research', 'Testing'];
 
-    // Lab locations
-    const labLocations = [
-        { value: 'Main Lab', label: 'Main Lab' },
-        { value: 'Mech Lab', label: 'Mech Lab' },
-        { value: 'Control Lab', label: 'Control Lab' }
-    ];
+    // Lab locations (one list for the site: lib/items/catalogue.js)
+    const labLocations = LABS.map((l) => ({ value: l, label: l }));
 
     // Optional photo of the item as it left the lab. The server sniffs the
     // real type and caps the size too; these checks just answer sooner.
@@ -445,7 +460,7 @@
     // Load items for borrowing
     async function loadItems() {
         try {
-            const response = await fetch(`${CATALOGUE_API}/items`);
+            const response = await api(`${CATALOGUE_API}/items`);
             if (response.ok) {
                 items = await response.json();
             } else {
@@ -484,7 +499,7 @@
 
     // Submit a borrow. Who is borrowing comes from the account.
     async function submitBorrow(confirmOver = false) {
-        if (loginToRequest) {
+        if (loginToRequest || newNeedsLogin) {
             location.href = loginUrl();
             return;
         }
@@ -969,11 +984,19 @@
                             {items}
                             bind:value={pickedItem}
                             bind:text={borrowForm.item_name}
+                            filter={(i) => i.kind !== 'consumable'}
                             required
                             placeholder="Name or asset tag, e.g. RealSense or RRC-0142"
                         />
 
-                        {#if selectedItem}
+                        {#if typedConsumable}
+                            <div class="alert alert-info mt-2 mb-0" role="note">
+                                <div class="d-flex gap-2">
+                                    <IconInfo size={20} class="icon alert-icon flex-shrink-0" />
+                                    <div>{typedConsumable.name} is a consumable: it's taken, not borrowed. <a href="/consumables">Take it on the Consumables page</a>.</div>
+                                </div>
+                            </div>
+                        {:else if selectedItem}
                             <div class="mt-2 p-3 rounded border well">
                                 <div class="d-flex flex-wrap gap-2">
                                     {#if selectedItem.asset_tag}<span class="badge bg-secondary-lt font-monospace">{selectedItem.asset_tag}</span>{/if}
@@ -999,7 +1022,14 @@
                                     <div class="form-hint mt-2">{selectedItem.notes}</div>
                                 {/if}
                             </div>
-                            {#if unborrowable}
+                            {#if blockedHere}
+                                <div class="alert alert-danger mt-2 mb-0" role="note">
+                                    <div class="d-flex gap-2">
+                                        <IconBan size={20} class="icon alert-icon flex-shrink-0" />
+                                        <div>{blockedHere}</div>
+                                    </div>
+                                </div>
+                            {:else if unborrowable}
                                 <div class="alert alert-danger mt-2 mb-0" role="note">
                                     <div class="d-flex gap-2">
                                         <IconBan size={20} class="icon alert-icon flex-shrink-0" />
@@ -1051,15 +1081,24 @@
                                     <span class="form-check-label">I take responsibility for this {selectedItem.name} until I return it or hand it on.</span>
                                 </label>
                             {/if}
-                        {:else if itemKey(borrowForm.item_name)}
+                        {:else if newNeedsLogin}
+                            <div class="alert alert-danger mt-2 mb-0" role="note">
+                                <div class="d-flex gap-2">
+                                    <IconLock size={20} class="icon alert-icon flex-shrink-0" />
+                                    <div>Not in the list. <a href={loginUrl()}>Log in</a> to ask for something new, or pick an item from the list.</div>
+                                </div>
+                            </div>
+                        {:else if newIsRequest}
+                            <div class="form-hint"><IconSparkles size={14} class="icon me-1" />Not in the list: it'll be added to the catalogue, and a staff member checks it before you take it. You'll get a notification.</div>
+                        {:else if newItem}
                             <div class="form-hint"><IconSparkles size={14} class="icon me-1" />Not in the list: it'll be added to the catalogue as a new item.</div>
                         {:else}
-                            <div class="form-hint">Search by name or asset tag. Not in the list? Type its name to add it.</div>
+                            <div class="form-hint">Search by name or asset tag. Consumables are on the <a href="/consumables">Consumables page</a>.</div>
                         {/if}
                     </div>
 
                     <div class="row g-3 mb-3">
-                        {#if !selectedItem && itemKey(borrowForm.item_name)}
+                        {#if newItem && !newNeedsLogin}
                             <div class="col-12 col-md-8">
                                 <label class="form-label required" for="lab">Lab location</label>
                                 <select id="lab" class="form-select" bind:value={borrowForm.lab_location} required>
@@ -1185,9 +1224,9 @@
                     </div>
                 </div>
                 <div class="card-footer d-flex justify-content-end">
-                    <button type="submit" class="btn btn-primary w-100 w-md-auto" disabled={isSubmitting || unborrowable}>
+                    <button type="submit" class="btn btn-primary w-100 w-md-auto" disabled={isSubmitting || unborrowable || !!blockedHere || !!typedConsumable}>
                         {#if isSubmitting}<span class="spinner-border spinner-border-sm me-2" role="status"></span>{/if}
-                        {isSubmitting ? 'Processing...' : loginToRequest ? 'Log in to request' : needsApproval ? 'Request to borrow' : 'Borrow item'}
+                        {isSubmitting ? 'Processing...' : loginToRequest || newNeedsLogin ? 'Log in to request' : needsApproval || newIsRequest ? 'Request to borrow' : 'Borrow item'}
                     </button>
                 </div>
             </form>

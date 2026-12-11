@@ -12,6 +12,9 @@ import (
 	"gorm.io/gorm"
 )
 
+// locationMoveLockKey (with 0) serialises moving locations.
+const locationMoveLockKey = 7_311_041
+
 // locationView is a location as the locations page lists it.
 type locationView struct {
 	Location
@@ -142,6 +145,16 @@ func checkLocation(db *gorm.DB, self uint, in *locationInput) (*Location, error)
 	return parent, nil
 }
 
+// namesKnownLab is whether name is one of knownLabs, ignoring case.
+func namesKnownLab(db *gorm.DB, name string) bool {
+	for _, l := range knownLabs(db) {
+		if strings.EqualFold(l, name) {
+			return true
+		}
+	}
+	return false
+}
+
 func containsUint(list []uint, v uint) bool {
 	for _, x := range list {
 		if x == v {
@@ -188,6 +201,11 @@ func ensureLocationPath(tx *gorm.DB, path string) (uint, []string, error) {
 			in := locationInput{Name: name}
 			if parent != nil {
 				in.ParentID = int64(parent.ID)
+			} else if !namesKnownLab(tx, name) {
+				// A new top-level place from a spreadsheet is a room
+				// unless it names a lab: labs feed Who's In and the lab
+				// lists, so only the "Add a lab" button makes new ones.
+				in.Kind = LocationRoom
 			}
 			if _, err := checkLocation(tx, 0, &in); err != nil {
 				return 0, nil, err
@@ -267,10 +285,15 @@ func registerLocationRoutes(cat, manage *gin.RouterGroup, db *gorm.DB) {
 		}
 		id, ok := paramID(c, "id")
 		if !ok {
-			c.JSON(404, gin.H{"error": "Location not found"})
+			c.JSON(404, gin.H{"error": "Location not found."})
 			return
 		}
 		err := db.Transaction(func(tx *gorm.DB) error {
+			// Moves take turns, so two moves at once (A into B, B into A)
+			// can't each pass the loop check and make a cycle together.
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(?::int, 0)", locationMoveLockKey).Error; err != nil {
+				return err
+			}
 			var loc Location
 			if err := tx.First(&loc, "id = ?", id).Error; err != nil {
 				return err
@@ -298,7 +321,7 @@ func registerLocationRoutes(cat, manage *gin.RouterGroup, db *gorm.DB) {
 	manage.DELETE("/locations/:id", func(c *gin.Context) {
 		id, ok := paramID(c, "id")
 		if !ok {
-			c.JSON(404, gin.H{"error": "Location not found"})
+			c.JSON(404, gin.H{"error": "Location not found."})
 			return
 		}
 		err := db.Transaction(func(tx *gorm.DB) error {
@@ -312,6 +335,19 @@ func registerLocationRoutes(cat, manage *gin.RouterGroup, db *gorm.DB) {
 			if children > 0 || items > 0 {
 				return inputError(fmt.Sprintf("%s still holds %s and %s. Move them out first.",
 					loc.Name, plural(items, "item"), plural(children, "location")))
+			}
+			inside, err := locationAndInside(tx, loc.ID)
+			if err != nil {
+				return err
+			}
+			// A stock-take in progress would put its items back here when
+			// it is applied. stocktake.go owns the table; read it directly.
+			var counting int64
+			if err := tx.Table("stock_takes").Where("location_id IN ? AND status = ? AND deleted_at IS NULL", inside, "open").Count(&counting).Error; err != nil {
+				return err
+			}
+			if counting > 0 {
+				return inputErrorf("A stock-take of %s is still open. Finish or cancel it first.", loc.Name)
 			}
 			return tx.Delete(&loc).Error
 		})

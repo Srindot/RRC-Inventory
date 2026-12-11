@@ -45,6 +45,8 @@ services:
       PRINTERS: ${PRINTERS:-}
       # The paper printer, as Name|host. Leave unset to hide the page.
       PAPER_PRINTER: ${PAPER_PRINTER:-}
+      # The site's public address (https://lab.example.org), put on QR labels.
+      SITE_URL: ${SITE_URL:-}
       # Email for announcements only; unset sends nothing (see .env.example).
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-}

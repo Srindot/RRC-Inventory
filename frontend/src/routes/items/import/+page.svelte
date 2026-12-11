@@ -28,6 +28,9 @@
     let skipErrors = false;
     let show_ = 'changes'; // changes | error | all
     let done = null; // summary of an applied import
+    // The columns were changed since the last dry run. Changing them doesn't
+    // run it again (a big file takes a while): "Check again" does.
+    let stale = false;
 
     $: manager = can(user, 'manage_inventory');
     $: summary = result?.summary || {};
@@ -59,6 +62,7 @@
         result = null;
         mapping = [];
         done = null;
+        stale = false;
         if (!file) return;
         if (file.size > 2 * 1024 * 1024) {
             toast.error('That file is too large. Import files can be up to 2MB.');
@@ -73,6 +77,7 @@
         checking = true;
         const { ok, data } = await send(false);
         checking = false;
+        stale = false;
         if (!ok) {
             toast.error(data.error);
             return;
@@ -163,7 +168,7 @@
             <div class="card-header">
                 <h2 class="card-title">Columns</h2>
                 <div class="card-actions">
-                    <button class="btn btn-sm" type="button" on:click={check} disabled={checking || usedTwice.length > 0}>{checking ? 'Checking…' : 'Check again'}</button>
+                    <button class="btn btn-sm" class:btn-primary={stale} type="button" on:click={check} disabled={checking || usedTwice.length > 0}>{checking ? 'Checking…' : 'Check again'}</button>
                 </div>
             </div>
             <div class="table-responsive">
@@ -174,7 +179,7 @@
                             <tr>
                                 <td class="fw-medium">{header || `Column ${i + 1}`}</td>
                                 <td class="field-col">
-                                    <select class="form-select form-select-sm" class:is-invalid={usedTwice.includes(mapping[i])} bind:value={mapping[i]} on:change={check} aria-label="Field for {header}">
+                                    <select class="form-select form-select-sm" class:is-invalid={usedTwice.includes(mapping[i])} bind:value={mapping[i]} on:change={() => (stale = true)} aria-label="Field for {header}">
                                         <option value="">Ignore</option>
                                         {#each result.fields as f}<option value={f.key}>{f.label}</option>{/each}
                                     </select>
@@ -187,7 +192,11 @@
                     </tbody>
                 </table>
             </div>
-            {#if usedTwice.length}<div class="card-footer text-danger small">Each field can be picked for one column only.</div>{/if}
+            {#if usedTwice.length}
+                <div class="card-footer text-danger small">Each field can be picked for one column only.</div>
+            {:else if stale}
+                <div class="card-footer small">You changed the columns. Check again to see what will change before you import.</div>
+            {/if}
         </div>
 
         <div class="card">
@@ -237,13 +246,13 @@
                     {#if summary.error}
                         <label class="form-check mb-0">
                             <input class="form-check-input" type="checkbox" bind:checked={skipErrors} />
-                            <span class="form-check-label">Skip the <span class="tabular">{summary.error}</span> rows with errors</span>
+                            <span class="form-check-label">Skip the <span class="tabular">{summary.error}</span> {summary.error === 1 ? 'row' : 'rows'} with errors</span>
                         </label>
                     {/if}
                     <button
                         class="btn btn-primary ms-auto"
                         type="button"
-                        disabled={applying || checking || !changes || (summary.error > 0 && !skipErrors) || usedTwice.length > 0}
+                        disabled={applying || checking || stale || !changes || (summary.error > 0 && !skipErrors) || usedTwice.length > 0}
                         on:click={apply}
                     >
                         {applying ? 'Importing…' : `Import ${changes} ${changes === 1 ? 'change' : 'changes'}`}

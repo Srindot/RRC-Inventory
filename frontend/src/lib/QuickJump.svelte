@@ -10,7 +10,7 @@
     import { tick } from 'svelte';
     import { goto } from '$app/navigation';
     import { visiblePages, sectionByKey } from '$lib/nav.js';
-    import { normaliseTag } from '$lib/qr.js';
+    import { cleanTag } from '$lib/qr.js';
     import IconSearch from '@tabler/icons-svelte-runes/icons/search';
     import IconBox from '@tabler/icons-svelte-runes/icons/box';
     import IconCornerDownLeft from '@tabler/icons-svelte-runes/icons/corner-down-left';
@@ -64,7 +64,7 @@
     $: activeId = results[active]?.id;
 
     function matchItems(text) {
-        const tag = normaliseTag(text);
+        const tag = cleanTag(text); // RRC-0142, or an older label's MECH-17
         const key = fold(text);
         if (!key) return [];
         const out = [];

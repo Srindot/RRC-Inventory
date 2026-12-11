@@ -7,7 +7,7 @@
     import { goto } from '$app/navigation';
     import { page } from '$app/stores';
     import { getUser, loginUrl, refreshUser } from '$lib/auth.js';
-    import { normaliseTag, tagFromScan } from '$lib/qr.js';
+    import { cleanTag, normaliseTag, tagFromScan } from '$lib/qr.js';
     import { toast } from '$lib/toast.js';
     import QrScanner from '$lib/QrScanner.svelte';
     import PageHeader from '$lib/ui/PageHeader.svelte';
@@ -47,7 +47,7 @@
     });
 
     async function open(raw, force = false) {
-        const t = normaliseTag(raw) || String(raw || '').trim().toUpperCase();
+        const t = cleanTag(raw) || String(raw || '').trim().toUpperCase();
         if (t === tag && !force) return;
         tag = t;
         detail = null;
@@ -55,7 +55,11 @@
         if (!t) return;
         scanning = false;
         looking = true;
-        const { ok, status, data } = await call(`${CATALOGUE_API}/items/${encodeURIComponent(t)}`);
+        // By tag only (never an item ID), with ?tag= so tags holding a "/"
+        // work. Just a number: an older label's number first, then RRC-<n>.
+        const byTag = (x) => call(`${CATALOGUE_API}/items/tag?tag=${encodeURIComponent(x)}`);
+        let { ok, status, data } = await byTag(t);
+        if (!ok && status === 404 && /^\d+$/.test(t)) ({ ok, status, data } = await byTag(normaliseTag(`RRC-${t}`)));
         looking = false;
         if (t !== tag) return; // another scan came in meanwhile
         if (ok) detail = data;
@@ -80,8 +84,8 @@
 
     function submitTyped() {
         const raw = typed.trim();
-        // Just the number from the label: 142 is RRC-0142
-        const t = normaliseTag(/^\d+$/.test(raw) ? `RRC-${raw}` : raw) || raw.toUpperCase();
+        // Just the number from the label works too: 142 opens RRC-0142
+        const t = cleanTag(raw) || raw.toUpperCase();
         if (!t) return;
         typed = '';
         show(t);
@@ -109,7 +113,7 @@
     const availability = (it) => {
         if (it.kind === 'consumable') return `${it.stock_level} ${it.unit || 'in stock'}`;
         const out = outCount(it);
-        if (it.total_quantity) return `${Math.max(it.total_quantity - out, 0)} of ${it.total_quantity} free`;
+        if (it.total_quantity) return `${it.free ?? Math.max(it.total_quantity - out, 0)} of ${it.total_quantity} free`;
         return out ? `${out} out` : 'In the lab';
     };
 </script>

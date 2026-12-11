@@ -61,6 +61,21 @@ type ItemDocument struct {
 	SizeBytes    int64     `json:"size_bytes,omitempty"`
 	AddedBy      string    `json:"added_by"`
 	CreatedAt    time.Time `json:"created_at"`
+	// StaffOnly documents (invoices, quotes, warranty papers) are listed and
+	// opened only by inventory staff. Files start staff-only, links don't.
+	StaffOnly bool `json:"staff_only" gorm:"not null"`
+}
+
+// docStaffOnly reads the staff_only choice from a form, or the default for
+// a document of kind.
+func docStaffOnly(value, kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "true", "1", "on", "yes":
+		return true
+	case "false", "0", "off", "no":
+		return false
+	}
+	return kind == DocFile
 }
 
 // sniffItemDocument checks an upload is a PDF or a picture by its first bytes
@@ -121,18 +136,21 @@ func checkLink(raw string) (string, error) {
 	return u.String(), nil
 }
 
-func registerDocumentRoutes(cat, manage *gin.RouterGroup, db *gorm.DB) {
+// registerDocumentRoutes adds the document routes. user needs a login:
+// opening a file takes an account, and a staff-only one manage_inventory.
+func registerDocumentRoutes(user, manage *gin.RouterGroup, db *gorm.DB) {
 	// Open or download a document file.
-	cat.GET("/documents/:id", func(c *gin.Context) {
+	user.GET("/documents/:id", func(c *gin.Context) {
 		id, ok := paramID(c, "id")
 		var doc ItemDocument
-		if !ok || db.First(&doc, "id = ? AND kind = ?", id, DocFile).Error != nil {
-			c.JSON(404, gin.H{"error": "Document not found"})
+		if !ok || db.First(&doc, "id = ? AND kind = ?", id, DocFile).Error != nil ||
+			(doc.StaffOnly && !currentUser(c).can(PermManageInventory)) {
+			c.JSON(404, gin.H{"error": "Document not found."})
 			return
 		}
 		name := baseName(doc.StoredName)
 		if name == "" {
-			c.JSON(404, gin.H{"error": "Document not found"})
+			c.JSON(404, gin.H{"error": "Document not found."})
 			return
 		}
 		c.Header("X-Content-Type-Options", "nosniff")
@@ -194,13 +212,15 @@ func registerDocumentRoutes(cat, manage *gin.RouterGroup, db *gorm.DB) {
 			if v := form.Value["title"]; len(v) > 0 {
 				doc.Title = v[0]
 			}
+			doc.StaffOnly = docStaffOnly(c.PostForm("staff_only"), DocFile)
 			if doc.Title == "" {
 				doc.Title = strings.TrimSuffix(doc.OriginalName, ext)
 			}
 		} else {
 			var req struct {
-				Title string `json:"title"`
-				URL   string `json:"url"`
+				Title     string `json:"title"`
+				URL       string `json:"url"`
+				StaffOnly *bool  `json:"staff_only"`
 			}
 			if err := c.ShouldBindJSON(&req); err != nil {
 				c.JSON(400, gin.H{"error": "Could not read the form. Please try again."})
@@ -211,6 +231,7 @@ func registerDocumentRoutes(cat, manage *gin.RouterGroup, db *gorm.DB) {
 				return
 			}
 			doc.Kind, doc.URL, doc.Title = DocLink, link, req.Title
+			doc.StaffOnly = req.StaffOnly != nil && *req.StaffOnly
 			if strings.TrimSpace(doc.Title) == "" {
 				doc.Title = link
 			}
@@ -237,11 +258,43 @@ func registerDocumentRoutes(cat, manage *gin.RouterGroup, db *gorm.DB) {
 		c.JSON(200, gin.H{"message": "Attached " + doc.Title, "document": doc})
 	})
 
+	// Who may see a document: {"staff_only": true|false}.
+	manage.PUT("/documents/:id", func(c *gin.Context) {
+		var req struct {
+			StaffOnly *bool `json:"staff_only"`
+		}
+		id, ok := paramID(c, "id")
+		if err := c.ShouldBindJSON(&req); err != nil || req.StaffOnly == nil {
+			c.JSON(400, gin.H{"error": "Could not read the form. Please try again."})
+			return
+		}
+		var doc ItemDocument
+		if !ok || db.First(&doc, "id = ?", id).Error != nil {
+			c.JSON(404, gin.H{"error": "Document not found."})
+			return
+		}
+		me := currentUser(c)
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Model(&ItemDocument{}).Where("id = ?", doc.ID).Update("staff_only", *req.StaffOnly).Error; err != nil {
+				return err
+			}
+			who := "everyone logged in"
+			if *req.StaffOnly {
+				who = "staff only"
+			}
+			return logItemEvent(tx, doc.ItemID, actorFor(me), EventEdited, fmt.Sprintf("Document %s: %s", doc.Title, who), 0)
+		})
+		if catalogueError(c, "change document", err) {
+			return
+		}
+		c.JSON(200, gin.H{"message": "Saved"})
+	})
+
 	manage.DELETE("/documents/:id", func(c *gin.Context) {
 		id, ok := paramID(c, "id")
 		var doc ItemDocument
 		if !ok || db.First(&doc, "id = ?", id).Error != nil {
-			c.JSON(404, gin.H{"error": "Document not found"})
+			c.JSON(404, gin.H{"error": "Document not found."})
 			return
 		}
 		me := currentUser(c)

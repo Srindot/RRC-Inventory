@@ -21,6 +21,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // LabelPrint records when an item's QR label was last printed, so the labels
@@ -33,8 +34,16 @@ type LabelPrint struct {
 
 // setupCatalogue creates the catalogue's own tables and the documents folder.
 func setupCatalogue(db *gorm.DB) error {
-	if err := db.AutoMigrate(&ItemDocument{}, &LabelPrint{}); err != nil {
+	hadStaffOnly := db.Migrator().HasTable(&ItemDocument{}) && db.Migrator().HasColumn(&ItemDocument{}, "staff_only")
+	if err := db.AutoMigrate(&ItemDocument{}, &LabelPrint{}, &TagAlias{}); err != nil {
 		return err
+	}
+	if !hadStaffOnly {
+		// Files uploaded before documents could be staff-only may be
+		// invoices or quotes: keep them to staff until someone opens them up.
+		if err := db.Model(&ItemDocument{}).Where("kind = ?", DocFile).Update("staff_only", true).Error; err != nil {
+			return err
+		}
 	}
 	if err := os.MkdirAll(docDir, 0o755); err != nil {
 		log.Printf("Warning: could not create %s: %v", docDir, err)
@@ -46,12 +55,15 @@ func setupCatalogue(db *gorm.DB) error {
 
 var (
 	rrcTagPattern   = regexp.MustCompile(`^RRC-?(\d{1,12})$`)
+	rrcLikePattern  = regexp.MustCompile(`^RRC-?\d+$`)
 	otherTagPattern = regexp.MustCompile(`^[A-Z0-9][A-Z0-9._/-]{0,31}$`)
 )
 
-// normaliseAssetTag tidies a tag typed in by hand, the way lib/qr.js does:
-// "rrc-142" and "RRC0142" are "RRC-0142". Other labels the lab already has
-// ("MECH-17") are kept, upper-cased, if they are short and plain.
+// normaliseAssetTag tidies a tag typed in or scanned, the way lib/qr.js
+// does: "rrc-142" and "RRC0142" are "RRC-0142". Other labels the lab already
+// has ("MECH-17") are kept, upper-cased, if they are short and plain. It
+// accepts every tag that may already be on an item, so it serves lookups;
+// checkNewAssetTag adds the rules for a tag being given to an item.
 func normaliseAssetTag(s string) (string, error) {
 	s = strings.ToUpper(strings.TrimSpace(s))
 	if m := rrcTagPattern.FindStringSubmatch(s); m != nil {
@@ -60,10 +72,29 @@ func normaliseAssetTag(s string) (string, error) {
 			return formatAssetTag(n), nil
 		}
 	}
-	if !otherTagPattern.MatchString(s) || strings.HasPrefix(s, assetTagPrefix) {
+	if !otherTagPattern.MatchString(s) || strings.HasPrefix(s, assetTagPrefix) || rrcLikePattern.MatchString(s) {
 		return "", fmt.Errorf("%q is not an asset tag. Use the form RRC-0142, or letters, digits and dashes for an older label.", s)
 	}
 	return s, nil
+}
+
+// checkNewAssetTag is normaliseAssetTag for a tag being put on an item: RRC
+// numbers stay within what nextAssetTag counts, and no "/" (it can't be
+// part of a page address, so the item could not be opened by its tag).
+func checkNewAssetTag(s string) (string, error) {
+	tag, err := normaliseAssetTag(s)
+	if err != nil {
+		return "", err
+	}
+	if m := rrcTagPattern.FindStringSubmatch(tag); m != nil {
+		if n, _ := strconv.ParseInt(m[1], 10, 64); n > maxAssetTagNumber {
+			return "", inputErrorf("RRC asset tags go up to RRC-%d. Check the number on the label.", maxAssetTagNumber)
+		}
+	}
+	if strings.Contains(tag, "/") {
+		return "", inputError("An asset tag can't contain /. Use a dash instead, e.g. MECH-17.")
+	}
+	return tag, nil
 }
 
 // --- ITEM INPUT (the edit form and CSV rows) ---
@@ -145,13 +176,18 @@ func applyItemInput(db *gorm.DB, item *Item, in itemInput, creating bool) error 
 			return inputError("The name can be at most 100 characters.")
 		}
 		key := itemKey(name)
-		var clash Item
-		if db.Where("name_key = ? AND id <> ?", key, item.ID).First(&clash).Error == nil {
-			return inputErrorf("%s (%s) already has that name. Pick another name, or edit that item instead.", clash.Name, tagOf(clash))
-		}
-		var alias ItemAlias
-		if db.Where("name_key = ?", key).First(&alias).Error == nil && alias.ItemID != item.ID {
-			return inputError("That is the old name of an item another one was merged into. Pick another name.")
+		// Only a new name is checked against the others: items that already
+		// share a name (one per unit received on a purchase, say) can still
+		// be edited.
+		if creating || key != item.NameKey {
+			var clash Item
+			if db.Where("name_key = ? AND id <> ?", key, item.ID).First(&clash).Error == nil {
+				return inputErrorf("%s (%s) already has that name. Pick another name, or edit that item instead.", clash.Name, tagOf(clash))
+			}
+			var alias ItemAlias
+			if db.Where("name_key = ?", key).First(&alias).Error == nil && alias.ItemID != item.ID {
+				return inputError("That is the old name of an item another one was merged into. Pick another name.")
+			}
 		}
 		item.Name, item.NameKey = name, key
 	} else if creating {
@@ -166,18 +202,27 @@ func applyItemInput(db *gorm.DB, item *Item, in itemInput, creating bool) error 
 		case raw == "":
 			// Keep the tag it has: every item has one.
 		default:
-			tag, err := normaliseAssetTag(raw)
+			if !creating && item.AssetTag != nil {
+				if same, err := normaliseAssetTag(raw); err == nil && same == *item.AssetTag {
+					break // unchanged, even if it predates today's rules
+				}
+			}
+			tag, err := checkNewAssetTag(raw)
 			if err != nil {
 				return inputError(err.Error())
 			}
-			// Deleted items keep their tags, so a printed label never
-			// points at something else.
+			// Deleted items keep their tags, and retired tags stay with
+			// their item, so a printed label never points at something else.
 			var other Item
 			if db.Unscoped().Where("asset_tag = ? AND id <> ?", tag, item.ID).First(&other).Error == nil {
 				if other.DeletedAt.Valid {
 					return inputErrorf("%s belonged to a deleted item, so it can't be used again.", tag)
 				}
 				return inputErrorf("%s is already the tag of %s.", tag, other.Name)
+			}
+			var old TagAlias
+			if db.Where("tag = ?", tag).First(&old).Error == nil && (creating || old.ItemID != item.ID) {
+				return inputErrorf("%s is an old tag of another item, so it can't be used again.", tag)
 			}
 			item.AssetTag = &tag
 		}
@@ -195,6 +240,11 @@ func applyItemInput(db *gorm.DB, item *Item, in itemInput, creating bool) error 
 		if !containsString(itemStatuses, s) {
 			return inputError("Status must be working, needs repair, out of service or retired.")
 		}
+		if s == ItemRetired && item.Status != ItemRetired && !creating {
+			if err := checkNothingOut(db, item.ID); err != nil {
+				return err
+			}
+		}
 		item.Status = s
 	}
 	if in.LocationID != nil {
@@ -210,8 +260,11 @@ func applyItemInput(db *gorm.DB, item *Item, in itemInput, creating bool) error 
 		}
 	}
 	if in.PurchaseCostPaise != nil {
-		if *in.PurchaseCostPaise < 0 || *in.PurchaseCostPaise > 1e13 {
+		if *in.PurchaseCostPaise < 0 {
 			return inputError("The purchase cost can't be negative.")
+		}
+		if *in.PurchaseCostPaise > maxPurchaseCostPaise {
+			return inputError("That purchase cost is too large. Check the amount (it is in rupees).")
 		}
 		item.PurchaseCostPaise = *in.PurchaseCostPaise
 	}
@@ -259,6 +312,22 @@ func applyItemInput(db *gorm.DB, item *Item, in itemInput, creating bool) error 
 	}
 	if in.NeedsApproval != nil {
 		item.NeedsApproval = *in.NeedsApproval
+	}
+	return nil
+}
+
+// maxPurchaseCostPaise is ₹1,000 crore: a guard against typos and overflow.
+const maxPurchaseCostPaise = 10_000_000_000_000
+
+// checkNothingOut refuses to retire an item someone still has or has asked
+// for.
+func checkNothingOut(db *gorm.DB, itemID uint) error {
+	var open int64
+	if err := db.Model(&Loan{}).Where("item_id = ? AND status IN ?", itemID, []string{LoanActive, LoanPending}).Count(&open).Error; err != nil {
+		return err
+	}
+	if open > 0 {
+		return inputError("Someone still has this item, or has asked for it. Retire it once it's back.")
 	}
 	return nil
 }
@@ -359,6 +428,11 @@ func saveItemChange(tx *gorm.DB, before, after Item, actor eventActor) error {
 			return err
 		}
 	}
+	if tagOf(before) != tagOf(after) {
+		if err := retireTag(tx, before, after); err != nil {
+			return err
+		}
+	}
 	if changes := catalogueChanges(before, after); changes != "" {
 		if err := logItemEvent(tx, before.ID, actor, EventEdited, changes, 0); err != nil {
 			return err
@@ -379,6 +453,30 @@ func saveItemChange(tx *gorm.DB, before, after Item, actor eventActor) error {
 	return nil
 }
 
+// retireTag keeps before's old tag pointing at the item after a retag, so
+// its printed label still opens it and the number is never handed out
+// again. Taking an old tag back drops its alias.
+func retireTag(tx *gorm.DB, before, after Item) error {
+	if after.AssetTag != nil {
+		if err := tx.Where("tag = ? AND item_id = ?", *after.AssetTag, before.ID).Delete(&TagAlias{}).Error; err != nil {
+			return err
+		}
+	}
+	if before.AssetTag == nil || *before.AssetTag == "" {
+		return nil
+	}
+	return addTagAlias(tx, *before.AssetTag, before.ID)
+}
+
+// addTagAlias points tag at itemID, taking it over from any item it pointed
+// at before (an item merged into another).
+func addTagAlias(tx *gorm.DB, tag string, itemID uint) error {
+	return tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "tag"}},
+		DoUpdates: clause.Assignments(map[string]interface{}{"item_id": itemID}),
+	}).Create(&TagAlias{Tag: tag, ItemID: itemID}).Error
+}
+
 func sameLocation(a, b *uint) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
@@ -391,12 +489,110 @@ func statusWords(s string) string { return strings.ReplaceAll(s, "_", " ") }
 
 // --- VIEWS ---
 
+// viewer is how much of an item someone reading the catalogue may see.
+// Anyone (even without an account) sees what an item is, where it is and
+// who has it. The purchase details (cost, funding, date), serial number,
+// notes and the detail of edits are for inventory staff; cost, funding and
+// date also for purchase approvers, who weigh them up.
+type viewer struct {
+	inventory bool // manage_inventory
+	money     bool // manage_inventory or approve_purchases
+}
+
+func viewerFor(me authUser, loggedIn bool) viewer {
+	if !loggedIn {
+		return viewer{}
+	}
+	inv := me.can(PermManageInventory)
+	return viewer{inventory: inv, money: inv || me.can(PermApprovePurchases)}
+}
+
+// requestViewer is viewerFor the session on the request, if any.
+func requestViewer(db *gorm.DB, sessions *sessionStore, c *gin.Context) viewer {
+	return viewerFor(requestUser(db, sessions, c))
+}
+
+// publicItem is an item as the catalogue shows it, field by field, so a new
+// column on Item is never shown to everyone by accident. The fields
+// marked omitempty are blank for viewers who may not see them.
+type publicItem struct {
+	ID                 uint       `json:"ID"`
+	CreatedAt          time.Time  `json:"CreatedAt"`
+	UpdatedAt          time.Time  `json:"UpdatedAt"`
+	Name               string     `json:"name"`
+	AssetTag           *string    `json:"asset_tag"`
+	Kind               string     `json:"kind"`
+	Category           string     `json:"category"`
+	Status             string     `json:"status"`
+	LocationID         *uint      `json:"location_id"`
+	HomeLab            string     `json:"home_lab"`
+	TotalQuantity      int        `json:"total_quantity"`
+	Manufacturer       string     `json:"manufacturer"`
+	ModelNumber        string     `json:"model_number"`
+	PhotoFilename      string     `json:"photo_filename"`
+	Unit               string     `json:"unit"`
+	StockLevel         int        `json:"stock_level"`
+	ReorderLevel       int        `json:"reorder_level"`
+	Issue              string     `json:"issue"`
+	IssueReportedBy    string     `json:"issue_reported_by"`
+	LabOnly            bool       `json:"lab_only"`
+	NeedsApproval      bool       `json:"needs_approval"`
+	Tracked            bool       `json:"tracked"`
+	CustodianID        *uint      `json:"custodian_id"`
+	LastVerifiedAt     *time.Time `json:"last_verified_at"`
+	RequiresTrainingID *uint      `json:"requires_training_id"`
+
+	// Staff only (viewer.inventory).
+	SerialNumber      string     `json:"serial_number,omitempty"`
+	Notes             string     `json:"notes,omitempty"`
+	MissingReportedAt *time.Time `json:"missing_reported_at,omitempty"`
+	// Staff and purchase approvers (viewer.money).
+	PurchaseCostPaise int64      `json:"purchase_cost_paise,omitempty"`
+	PurchaseDate      *time.Time `json:"purchase_date,omitempty"`
+	FundingSource     string     `json:"funding_source,omitempty"`
+}
+
+func publicItemFor(it Item, v viewer) publicItem {
+	p := publicItem{
+		ID: it.ID, CreatedAt: it.CreatedAt, UpdatedAt: it.UpdatedAt, Name: it.Name, AssetTag: it.AssetTag,
+		Kind: it.Kind, Category: it.Category, Status: it.Status, LocationID: it.LocationID, HomeLab: it.HomeLab,
+		TotalQuantity: it.TotalQuantity, Manufacturer: it.Manufacturer, ModelNumber: it.ModelNumber,
+		PhotoFilename: it.PhotoFilename, Unit: it.Unit, StockLevel: it.StockLevel, ReorderLevel: it.ReorderLevel,
+		Issue: it.Issue, IssueReportedBy: it.IssueReportedBy, LabOnly: it.LabOnly, NeedsApproval: it.NeedsApproval,
+		Tracked: it.Tracked, CustodianID: it.CustodianID, LastVerifiedAt: it.LastVerifiedAt,
+		RequiresTrainingID: it.RequiresTrainingID,
+	}
+	if v.inventory {
+		p.SerialNumber, p.Notes, p.MissingReportedAt = it.SerialNumber, it.Notes, it.MissingReportedAt
+	}
+	if v.money {
+		p.PurchaseCostPaise, p.PurchaseDate, p.FundingSource = it.PurchaseCostPaise, it.PurchaseDate, it.FundingSource
+	}
+	return p
+}
+
 // catalogueItem is an item as the catalogue lists it.
 type catalogueItem struct {
-	Item
+	publicItem
 	LocationPath   string       `json:"location_path"`
-	Out            []PublicLoan `json:"out"` // open loans: active and waiting for approval
+	Out            []PublicLoan `json:"out"`  // open loans: active and waiting for approval
+	Free           *int         `json:"free"` // how many are free to borrow; nil when nobody counted them
 	LabelPrintedAt *time.Time   `json:"label_printed_at"`
+}
+
+// freeCount is how many of item are free: its counted total less what is
+// out or asked for (pending requests hold theirs). nil when the total is
+// unknown. Everything that shows "free" uses this.
+func freeCount(item Item, open []PublicLoan) *int {
+	if item.TotalQuantity <= 0 {
+		return nil
+	}
+	n := item.TotalQuantity
+	for _, l := range open {
+		n -= l.QuantityBorrowed
+	}
+	n = max(n, 0)
+	return &n
 }
 
 // openLoansByItem is the active and pending loans of the given items (all
@@ -425,19 +621,61 @@ func likePattern(s string) string {
 	return "%" + r.Replace(s) + "%"
 }
 
-// findItemByRef finds an item by its ID ("42") or asset tag ("RRC-0042").
+// findItemByRef finds an item by its asset tag ("RRC-0042", or an older
+// label's "MECH-17" or "1042"), an old tag of it (after a retag or a
+// merge), or else its ID ("42"). Tags come first: an old numeric label must
+// open its own item, not the item that happens to have that ID.
 func findItemByRef(db *gorm.DB, ref string) (Item, error) {
-	var item Item
 	ref = strings.TrimSpace(ref)
-	if n, err := strconv.ParseUint(ref, 10, 32); err == nil {
-		err := db.First(&item, "id = ?", n).Error
+	item, err := findItemByTag(db, ref)
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return item, err
 	}
-	tag, err := normaliseAssetTag(ref)
+	if n, perr := strconv.ParseUint(ref, 10, 32); perr == nil && n > 0 {
+		return item, db.First(&item, "id = ?", n).Error
+	}
+	return item, err
+}
+
+// findItemByTag finds the item carrying tag, or that carried it before a
+// retag or a merge.
+func findItemByTag(db *gorm.DB, raw string) (Item, error) {
+	var item Item
+	tag, err := normaliseAssetTag(raw)
 	if err != nil {
 		return item, gorm.ErrRecordNotFound
 	}
-	return item, db.First(&item, "asset_tag = ?", tag).Error
+	if err := db.Where("asset_tag = ?", tag).Limit(1).Find(&item).Error; err != nil || item.ID != 0 {
+		return item, err
+	}
+	var alias TagAlias
+	if err := db.Where("tag = ?", tag).Limit(1).Find(&alias).Error; err != nil {
+		return item, err
+	}
+	if alias.ID != 0 {
+		if err := db.Where("id = ?", alias.ItemID).Limit(1).Find(&item).Error; err != nil || item.ID != 0 {
+			return item, err
+		}
+	}
+	return item, gorm.ErrRecordNotFound
+}
+
+// itemFromRef loads the item a catalogue read names: ?tag= (a tag, which may
+// hold a "/" no path can carry), ?by=id (the :ref is an ID: links on the
+// site use IDs), or else :ref as findItemByRef reads it.
+func itemFromRef(c *gin.Context, db *gorm.DB) (Item, error) {
+	if t := strings.TrimSpace(c.Query("tag")); t != "" {
+		return findItemByTag(db, t)
+	}
+	if c.Query("by") == "id" {
+		var item Item
+		id, ok := paramID(c, "ref")
+		if !ok {
+			return item, gorm.ErrRecordNotFound
+		}
+		return item, db.First(&item, "id = ?", id).Error
+	}
+	return findItemByRef(db, c.Param("ref"))
 }
 
 // paramID reads a numeric path value such as :id. Anything else is no ID,
@@ -466,11 +704,17 @@ func registerCatalogueRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 	// category, manufacturer and model; ?category=, ?status=, ?kind= and
 	// ?location_id= (that place and everything inside it) narrow it down.
 	cat.GET("/items", func(c *gin.Context) {
+		v := requestViewer(db, sessions, c)
 		q := db.Model(&Item{})
 		if s := strings.TrimSpace(c.Query("q")); s != "" {
 			p := likePattern(s)
-			cond := "name ILIKE ? OR asset_tag ILIKE ? OR serial_number ILIKE ? OR category ILIKE ? OR manufacturer ILIKE ? OR model_number ILIKE ?"
-			args := []interface{}{p, p, p, p, p, p}
+			cond := "name ILIKE ? OR asset_tag ILIKE ? OR category ILIKE ? OR manufacturer ILIKE ? OR model_number ILIKE ?"
+			args := []interface{}{p, p, p, p, p}
+			if v.inventory {
+				// Only those who may see serial numbers may search by them.
+				cond += " OR serial_number ILIKE ?"
+				args = append(args, p)
+			}
 			if tag, err := normaliseAssetTag(s); err == nil {
 				cond += " OR asset_tag = ?"
 				args = append(args, tag)
@@ -504,7 +748,17 @@ func registerCatalogueRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			c.JSON(500, gin.H{"error": "Could not load the catalogue. Please try again."})
 			return
 		}
-		c.JSON(200, catalogueViews(db, items))
+		c.JSON(200, catalogueViews(db, items, v))
+	})
+
+	// The site's public address (SITE_URL) for QR labels: "" when unset,
+	// and the labels page falls back to the address it was opened on.
+	cat.GET("/site", func(c *gin.Context) {
+		u := strings.TrimRight(strings.TrimSpace(os.Getenv("SITE_URL")), "/")
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			u = ""
+		}
+		c.JSON(200, gin.H{"site_url": u})
 	})
 
 	cat.GET("/categories", func(c *gin.Context) {
@@ -515,38 +769,45 @@ func registerCatalogueRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 
 	// One item, by ID or asset tag, with everything its page shows.
 	cat.GET("/items/:ref", func(c *gin.Context) {
-		item, err := findItemByRef(db, c.Param("ref"))
+		item, err := itemFromRef(c, db)
 		if err != nil {
 			c.JSON(404, gin.H{"error": "No item has that ID or asset tag."})
 			return
 		}
 		me, loggedIn := requestUser(db, sessions, c)
-		views := catalogueViews(db, []Item{item})
+		v := viewerFor(me, loggedIn)
+		views := catalogueViews(db, []Item{item}, v)
 		chain, _ := locationChain(db, item.LocationID)
-		var docs []ItemDocument
-		db.Where("item_id = ?", item.ID).Order("created_at").Find(&docs)
-		block, warn := borrowCheck(db, item, me, loggedIn)
+		docs := []ItemDocument{}
+		q := db.Where("item_id = ?", item.ID)
+		if !v.inventory {
+			q = q.Where("staff_only = ?", false)
+		}
+		q.Order("created_at").Find(&docs)
+		verdict, err := borrowCheck(db, item, me, loggedIn)
+		if err != nil {
+			log.Printf("catalogue: borrow check for item %d: %v", item.ID, err)
+		}
 		outCount := 0
 		for _, l := range views[0].Out {
-			outCount += l.QuantityBorrowed
-		}
-		var free interface{}
-		if item.TotalQuantity > 0 {
-			free = max(item.TotalQuantity-outCount, 0)
+			if l.Status == LoanActive {
+				outCount += l.QuantityBorrowed
+			}
 		}
 		c.JSON(200, gin.H{
 			"item":           views[0],
 			"location_chain": chain,
 			"documents":      docs,
 			"out_count":      outCount,
-			"free":           free,
-			"borrow":         gin.H{"blocked": block, "warning": warn},
+			"free":           views[0].Free,
+			"borrow":         gin.H{"blocked": verdict.Block, "warning": verdict.Warn},
 		})
 	})
 
-	// An item's history, newest first, a page at a time.
+	// An item's history, newest first, a page at a time. What an edit
+	// changed is for inventory staff: it can name the cost or serial number.
 	cat.GET("/items/:ref/history", func(c *gin.Context) {
-		item, err := findItemByRef(db, c.Param("ref"))
+		item, err := itemFromRef(c, db)
 		if err != nil {
 			c.JSON(404, gin.H{"error": "No item has that ID or asset tag."})
 			return
@@ -561,6 +822,13 @@ func registerCatalogueRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 		db.Model(&ItemEvent{}).Where("item_id = ?", item.ID).Count(&total)
 		var events []ItemEvent
 		db.Where("item_id = ?", item.ID).Order("created_at DESC, id DESC").Offset((page - 1) * per).Limit(per).Find(&events)
+		if !requestViewer(db, sessions, c).inventory {
+			for i := range events {
+				if events[i].Kind == EventEdited || events[i].Kind == EventDocAdded {
+					events[i].Detail = ""
+				}
+			}
+		}
 		c.JSON(200, gin.H{"events": events, "total": total, "page": page, "per": per})
 	})
 
@@ -636,10 +904,8 @@ func registerCatalogueRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			if err := tx.First(&before, "id = ?", id).Error; err != nil {
 				return err
 			}
-			var open int64
-			tx.Model(&Loan{}).Where("item_id = ? AND status IN ?", before.ID, []string{LoanActive, LoanPending}).Count(&open)
-			if open > 0 {
-				return inputError("Someone still has this item. Retire it once it's back.")
+			if err := checkNothingOut(tx, before.ID); err != nil {
+				return err
 			}
 			after := before
 			after.Status = ItemRetired
@@ -790,12 +1056,12 @@ func registerCatalogueRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 	})
 
 	registerLocationRoutes(cat, manage, db)
-	registerDocumentRoutes(cat, manage, db)
+	registerDocumentRoutes(cat.Group("", requireLogin), manage, db)
 	registerImportRoutes(manage, db)
 }
 
 // catalogueViews adds location paths, open loans and label dates to items.
-func catalogueViews(db *gorm.DB, items []Item) []catalogueItem {
+func catalogueViews(db *gorm.DB, items []Item, v viewer) []catalogueItem {
 	paths, _ := locationPaths(db)
 	ids := make([]uint, len(items))
 	for i, it := range items {
@@ -810,14 +1076,15 @@ func catalogueViews(db *gorm.DB, items []Item) []catalogueItem {
 	}
 	out := make([]catalogueItem, 0, len(items))
 	for _, it := range items {
-		v := catalogueItem{Item: it, Out: append([]PublicLoan{}, loans[it.ID]...)}
+		ci := catalogueItem{publicItem: publicItemFor(it, v), Out: append([]PublicLoan{}, loans[it.ID]...)}
+		ci.Free = freeCount(it, ci.Out)
 		if it.LocationID != nil {
-			v.LocationPath = paths[*it.LocationID]
+			ci.LocationPath = paths[*it.LocationID]
 		}
 		if t, ok := printed[it.ID]; ok {
-			v.LabelPrintedAt = &t
+			ci.LabelPrintedAt = &t
 		}
-		out = append(out, v)
+		out = append(out, ci)
 	}
 	return out
 }

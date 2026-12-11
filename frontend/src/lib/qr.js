@@ -25,17 +25,29 @@ export function tagUrl(tag, origin = typeof location !== 'undefined' ? location.
     return `${origin}/scan?tag=${encodeURIComponent(normaliseTag(tag) || tag)}`;
 }
 
+// Tags from older labels: letters, digits and . _ / - (as the server allows).
+const OTHER_TAG = /^[A-Z0-9][A-Z0-9._/-]{0,31}$/i;
+
+/** A tag as the server looks it up: RRC tags tidied, others upper-cased; '' if it isn't one. */
+export function cleanTag(text) {
+    const raw = String(text || '').trim();
+    return normaliseTag(raw) || (OTHER_TAG.test(raw) ? raw.toUpperCase() : '');
+}
+
 /**
- * The asset tag in a scanned code: a label link from this site, or a bare
- * tag. Returns '' for anything else (a code from some other product).
+ * The asset tag in a scanned code: a label link (any site's /scan?tag=…,
+ * so labels printed under another address still work), or a bare tag, RRC
+ * or from an older label. Returns '' for anything else (a code from some
+ * other product).
  */
 export function tagFromScan(text) {
     const raw = String(text || '').trim();
-    const bare = normaliseTag(raw);
+    const bare = cleanTag(raw);
     if (bare) return bare;
     try {
         const url = new URL(raw);
-        return normaliseTag(url.searchParams.get('tag') || '');
+        if (!/\/scan\/?$/.test(url.pathname)) return '';
+        return cleanTag(url.searchParams.get('tag') || '');
     } catch {
         return '';
     }

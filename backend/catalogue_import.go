@@ -15,7 +15,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,7 +33,7 @@ import (
 
 const (
 	maxImportBytes = 2 * 1024 * 1024
-	maxImportRows  = 3000
+	maxImportRows  = 2000
 )
 
 // importField is a column the import understands.
@@ -216,6 +218,7 @@ type importRowResult struct {
 	Changes      string   `json:"changes,omitempty"`
 	Error        string   `json:"error,omitempty"`
 	NewLocations []string `json:"new_locations,omitempty"`
+	needsTag     bool     // created with a stand-in tag; runImport gives it a real one
 }
 
 const (
@@ -227,7 +230,7 @@ const (
 
 // importRow applies one row inside tx. An inputError is the row's problem;
 // any other error is the database's and stops the import.
-func importRow(tx *gorm.DB, cells map[string]string, actor eventActor, touched map[uint]int, line int) (importRowResult, error) {
+func importRow(tx *gorm.DB, cells map[string]string, actor eventActor, touched map[uint]int, line int, standIn string) (importRowResult, error) {
 	res := importRowResult{Row: line}
 	in, locPath, err := importInput(cells)
 	if err != nil {
@@ -252,7 +255,14 @@ func importRow(tx *gorm.DB, cells map[string]string, actor eventActor, touched m
 			return res, inputError(err.Error())
 		}
 		in.AssetTag = &tag
-		found = tx.Where("asset_tag = ?", tag).First(&item).Error == nil
+		if item, err = findItemByTag(tx, tag); err == nil {
+			found = true
+			if tagOf(item) != tag {
+				in.AssetTag = nil // an old tag of the item: keep the one it has
+			}
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return res, err
+		}
 	}
 	if !found && in.Name != nil {
 		key := itemKey(*in.Name)
@@ -267,6 +277,14 @@ func importRow(tx *gorm.DB, cells map[string]string, actor eventActor, touched m
 	if found {
 		if first, ok := touched[item.ID]; ok {
 			return res, inputErrorf("This is the same item as row %d.", first)
+		}
+		// A name merged into this item (an old spreadsheet) finds it but
+		// doesn't rename it back, which would also drop the alias.
+		if in.Name != nil && itemKey(*in.Name) != item.NameKey {
+			var alias ItemAlias
+			if tx.Where("name_key = ? AND item_id = ?", itemKey(*in.Name), item.ID).Limit(1).Find(&alias).Error == nil && alias.ID != 0 {
+				in.Name = nil
+			}
 		}
 		touched[item.ID] = line
 		res.ItemID, res.Tag, res.Name = item.ID, tagOf(item), item.Name
@@ -294,6 +312,13 @@ func importRow(tx *gorm.DB, cells map[string]string, actor eventActor, touched m
 	}
 	if err := applyItemInput(tx, &item, in, true); err != nil {
 		return res, err
+	}
+	if item.AssetTag == nil {
+		// A stand-in until runImport hands out the real tags all at once,
+		// so the tag lock isn't held while rows are worked through.
+		stand := fmt.Sprintf("%s%d", standIn, line)
+		item.AssetTag = &stand
+		res.needsTag = true
 	}
 	if err := tx.Create(&item).Error; err != nil {
 		return res, err
@@ -347,10 +372,21 @@ func readImportCSV(raw []byte) ([]string, [][]string, error) {
 // runImport processes every row in one transaction, each row in its own
 // savepoint. It commits only when apply is set and nothing (or, with
 // skipErrors, only bad rows) went wrong.
+//
+// New items are created with a stand-in tag and get their real tags at the
+// end, in one go: an import that commits takes the tag lock only for that
+// last step, and a dry run never takes it (its tags are a prediction, read
+// from the highest tag in use). So a long import doesn't hold up everyone
+// else adding items.
 func runImport(db *gorm.DB, mapping []string, rows [][]string, actor eventActor, apply, skipErrors bool) ([]importRowResult, bool, error) {
 	results := make([]importRowResult, 0, len(rows))
 	errorCount := 0
 	errRollback := errors.New("dry run")
+	suffix := make([]byte, 6)
+	if _, err := rand.Read(suffix); err != nil {
+		return nil, false, err
+	}
+	standIn := "~IMPORT-" + hex.EncodeToString(suffix) + "-"
 	err := db.Transaction(func(tx *gorm.DB) error {
 		touched := map[uint]int{}
 		for i, rec := range rows {
@@ -371,7 +407,7 @@ func runImport(db *gorm.DB, mapping []string, rows [][]string, actor eventActor,
 			var res importRowResult
 			err := tx.Transaction(func(rtx *gorm.DB) error {
 				var err error
-				res, err = importRow(rtx, cells, actor, touched, line)
+				res, err = importRow(rtx, cells, actor, touched, line, standIn)
 				return err
 			})
 			var ie inputError
@@ -390,7 +426,11 @@ func runImport(db *gorm.DB, mapping []string, rows [][]string, actor eventActor,
 			}
 			results = append(results, res)
 		}
-		if !apply || (errorCount > 0 && !skipErrors) {
+		commit := apply && (errorCount == 0 || skipErrors)
+		if err := giveImportTags(tx, results, commit); err != nil {
+			return err
+		}
+		if !commit {
 			return errRollback
 		}
 		return nil
@@ -399,6 +439,43 @@ func runImport(db *gorm.DB, mapping []string, rows [][]string, actor eventActor,
 		return results, false, nil
 	}
 	return results, err == nil, err
+}
+
+// giveImportTags hands the rows created with a stand-in tag their real
+// tags, in row order. With save it takes the tag lock and writes them;
+// without, it only predicts them for the preview.
+func giveImportTags(tx *gorm.DB, results []importRowResult, save bool) error {
+	var waiting []int
+	for i, r := range results {
+		if r.needsTag && r.Action == importCreate {
+			waiting = append(waiting, i)
+		}
+	}
+	if len(waiting) == 0 {
+		return nil
+	}
+	if save {
+		if err := lockAssetTags(tx); err != nil {
+			return err
+		}
+	}
+	highest, err := highestAssetTag(tx)
+	if err != nil {
+		return err
+	}
+	if highest+int64(len(waiting)) > maxAssetTagNumber {
+		return errAssetTagsExhausted
+	}
+	for n, i := range waiting {
+		tag := formatAssetTag(highest + 1 + int64(n))
+		results[i].Tag = tag
+		if save {
+			if err := tx.Model(&Item{}).Where("id = ?", results[i].ItemID).Update("asset_tag", tag).Error; err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 var importHeader = func() []string {

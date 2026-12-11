@@ -155,6 +155,8 @@ func TestDBBorrowWithAndWithoutAnAccount(t *testing.T) {
 	if code, _ := lt.do("POST", "/api/borrow", "", lt.borrowForm("Drill", 1)); code != http.StatusBadRequest {
 		t.Fatalf("borrowing without an account and without name/phone: got %d, want 400", code)
 	}
+	lt.db.Create(&Item{Name: "Soldering iron", NameKey: itemKey("Soldering iron")})
+	lt.db.Create(&Item{Name: "Drill", NameKey: itemKey("Drill")})
 	anon := lt.borrowForm("Soldering iron", 1)
 	anon["borrower_name"], anon["borrower_phone"] = "Ravi", "9123456780"
 	if code, body := lt.do("POST", "/api/borrow", "", anon); code != 200 {
@@ -217,6 +219,7 @@ func TestDBPartialHandoverNeedsTheHolder(t *testing.T) {
 	lt := newLabTest(t)
 	holder, holderToken := lt.user("asha", "Student")
 	taker, takerToken := lt.user("bilal", "Student")
+	lt.db.Create(&Item{Name: "LiPo battery", NameKey: itemKey("LiPo battery")})
 	if code, body := lt.do("POST", "/api/borrow", holderToken, lt.borrowForm("LiPo battery", 4)); code != 200 {
 		t.Fatalf("borrow: %d %v", code, body)
 	}

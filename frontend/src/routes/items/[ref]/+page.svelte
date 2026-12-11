@@ -17,7 +17,7 @@
     import Modal from '$lib/ui/Modal.svelte';
     import ItemForm from '$lib/items/ItemForm.svelte';
     import { cardsFor, facts } from '$lib/items/sections.js';
-    import { CATALOGUE_API, EVENT_LABELS, KINDS, call, dateTime, formatRupees, outCount, photoUrl, shortDate } from '$lib/items/catalogue.js';
+    import { CATALOGUE_API, EVENT_LABELS, KINDS, call, dateTime, downloadFile, formatRupees, outCount, photoUrl, shortDate } from '$lib/items/catalogue.js';
     import { handoverRequest } from '$lib/handover.js';
     import IconBorrow from '@tabler/icons-svelte-runes/icons/package-export';
     import IconReturn from '@tabler/icons-svelte-runes/icons/package-import';
@@ -37,6 +37,8 @@
     import IconHandoff from '@tabler/icons-svelte-runes/icons/arrows-exchange';
     import IconQuestion from '@tabler/icons-svelte-runes/icons/help-circle';
     import IconChevron from '@tabler/icons-svelte-runes/icons/chevron-right';
+    import IconLock from '@tabler/icons-svelte-runes/icons/lock';
+    import IconEye from '@tabler/icons-svelte-runes/icons/eye';
 
     let user = null;
     let detail = null;
@@ -55,13 +57,20 @@
     let docTitle = '';
     let docUrl = '';
     let docFile = null;
+    let docStaffOnly = true;
     let docSaving = false;
     let photoInput;
     let loadedRef = null;
 
+    // /items/42 is an ID (links on the site use IDs), /items/RRC-0042 a tag;
+    // /items/tag?tag=LAB/7 opens a tag holding a "/", which no path can carry.
     $: ref = $page.params.ref;
-    $: if (ref && ref !== loadedRef) {
-        loadedRef = ref;
+    $: tagParam = $page.url.searchParams.get('tag') || '';
+    $: lookup = tagParam
+        ? `${CATALOGUE_API}/items/tag?tag=${encodeURIComponent(tagParam)}`
+        : `${CATALOGUE_API}/items/${encodeURIComponent(ref)}${/^\d+$/.test(ref) ? '?by=id' : ''}`;
+    $: if (ref && lookup !== loadedRef) {
+        loadedRef = lookup;
         load(true);
     }
     $: item = detail?.item;
@@ -87,7 +96,7 @@
 
     async function load(resetHistory) {
         loading = !detail || resetHistory;
-        const { ok, status, data } = await call(`${CATALOGUE_API}/items/${encodeURIComponent(ref)}`);
+        const { ok, status, data } = await call(lookup);
         loading = false;
         if (!ok) {
             notFound = status === 404;
@@ -116,7 +125,7 @@
         if (!detail) return;
         historyLoading = true;
         const next = historyPage + 1;
-        const { ok, data } = await call(`${CATALOGUE_API}/items/${detail.item.ID}/history?page=${next}&per=15`);
+        const { ok, data } = await call(`${CATALOGUE_API}/items/${detail.item.ID}/history?by=id&page=${next}&per=15`);
         historyLoading = false;
         if (!ok) return;
         events = [...events, ...data.events];
@@ -191,9 +200,10 @@
             const body = new FormData();
             body.append('file', docFile);
             body.append('title', docTitle);
+            body.append('staff_only', String(docStaffOnly));
             opts = { method: 'POST', body };
         } else {
-            opts = { json: { title: docTitle, url: docUrl } };
+            opts = { json: { title: docTitle, url: docUrl, staff_only: docStaffOnly } };
         }
         docSaving = true;
         const { ok, data } = await call(`${CATALOGUE_API}/items/${item.ID}/documents`, opts);
@@ -204,6 +214,19 @@
         docTitle = docUrl = '';
         docFile = null;
         reload();
+    }
+
+    // Document files need the session, so they are fetched rather than linked.
+    async function openDoc(doc) {
+        if (needLogin()) return;
+        const name = doc.original_name || doc.title;
+        if (!(await downloadFile(`${CATALOGUE_API}/documents/${doc.id}`, name))) toast.error('Could not open the document. Please try again.');
+    }
+
+    async function setStaffOnly(doc, staffOnly) {
+        const { ok, data } = await call(`${CATALOGUE_API}/documents/${doc.id}`, { method: 'PUT', json: { staff_only: staffOnly } });
+        ok ? toast.success(staffOnly ? 'Only staff can see it now' : 'Everyone logged in can see it now') : toast.error(data.error);
+        if (ok) reload();
     }
 
     async function removeDoc(doc) {
@@ -446,17 +469,25 @@
                                             <a class="flex-fill text-break" href={doc.url} target="_blank" rel="noopener noreferrer">{doc.title}</a>
                                         {:else}
                                             <IconFile size={20} class="icon text-secondary flex-shrink-0" />
-                                            <a class="flex-fill text-break" href="{CATALOGUE_API}/documents/{doc.id}">{doc.title}</a>
+                                            <button class="btn btn-link p-0 flex-fill text-start text-break" type="button" on:click={() => openDoc(doc)}>{doc.title}</button>
                                             <span class="small text-secondary tabular text-nowrap">{size(doc.size_bytes)}</span>
                                         {/if}
                                         {#if manager}
+                                            <button
+                                                class="btn btn-sm {doc.staff_only ? 'btn-outline-secondary' : 'btn-ghost-secondary'}"
+                                                type="button"
+                                                title={doc.staff_only ? 'Only staff can see it. Click to show it to everyone logged in.' : 'Everyone logged in can see it. Click to keep it to staff.'}
+                                                on:click={() => setStaffOnly(doc, !doc.staff_only)}
+                                            >
+                                                {#if doc.staff_only}<IconLock size={16} class="icon" /> Staff only{:else}<IconEye size={16} class="icon" /> Everyone{/if}
+                                            </button>
                                             <button class="btn btn-sm btn-ghost-danger" type="button" on:click={() => removeDoc(doc)} aria-label="Remove {doc.title}"><IconTrash size={16} class="icon" /></button>
                                         {/if}
                                     </div>
                                 {/each}
                             </div>
                         {:else}
-                            <div class="card-body text-secondary">No manuals or datasheets yet.</div>
+                            <div class="card-body text-secondary">{user ? 'No manuals or datasheets yet.' : 'No manuals or datasheets yet. Log in to see documents only staff have opened up.'}</div>
                         {/if}
                     </div>
                 {:else if c.key === 'history' && !c.component}
@@ -508,10 +539,10 @@
         <Modal bind:open={addingDoc} title="Attach a Document">
             <form id="doc-form" on:submit|preventDefault={addDoc}>
                 <div class="btn-group w-100 mb-3" role="group" aria-label="Kind of document">
-                    <button type="button" class="btn" class:active={docMode === 'file'} aria-pressed={docMode === 'file'} on:click={() => (docMode = 'file')}>
+                    <button type="button" class="btn" class:active={docMode === 'file'} aria-pressed={docMode === 'file'} on:click={() => ((docMode = 'file'), (docStaffOnly = true))}>
                         <IconFile size={16} class="icon" /> File
                     </button>
-                    <button type="button" class="btn" class:active={docMode === 'link'} aria-pressed={docMode === 'link'} on:click={() => (docMode = 'link')}>
+                    <button type="button" class="btn" class:active={docMode === 'link'} aria-pressed={docMode === 'link'} on:click={() => ((docMode = 'link'), (docStaffOnly = false))}>
                         <IconLink size={16} class="icon" /> Link
                     </button>
                 </div>
@@ -531,6 +562,11 @@
                         <input id="doc-url" class="form-control" type="url" bind:value={docUrl} required placeholder="https://" />
                     </div>
                 {/if}
+                <label class="form-check mt-3 mb-0">
+                    <input class="form-check-input" type="checkbox" bind:checked={docStaffOnly} />
+                    <span class="form-check-label">Staff only</span>
+                    <span class="form-check-description">Invoices, quotes and warranty papers. Leave it off for manuals everyone logged in may read.</span>
+                </label>
             </form>
             <svelte:fragment slot="footer" let:close>
                 <button class="btn me-auto" type="button" on:click={close}>Cancel</button>

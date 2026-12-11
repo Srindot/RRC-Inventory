@@ -31,6 +31,9 @@ func eventKinds(evs []ItemEvent) []string {
 func TestDBBorrowAndReturnWriteHistory(t *testing.T) {
 	lt := newLabTest(t)
 	asha, token := lt.user("asha", "Student")
+	// Free-text borrows of something new start as a request (see
+	// TestDBFreeTextBorrowOfANewItemNeedsApproval), so the item is listed first.
+	lt.db.Create(&Item{Name: "Oscilloscope", NameKey: itemKey("Oscilloscope")})
 	if code, body := lt.do("POST", "/api/borrow", token, lt.borrowForm("Oscilloscope", 2)); code != 200 {
 		t.Fatalf("borrow: %d %v", code, body)
 	}
@@ -48,10 +51,10 @@ func TestDBBorrowAndReturnWriteHistory(t *testing.T) {
 	}
 
 	evs := lt.events(item.ID)
-	if got := fmt.Sprint(eventKinds(evs)); got != fmt.Sprint([]string{EventCreated, EventBorrowed, EventReturned}) {
+	if got := fmt.Sprint(eventKinds(evs)); got != fmt.Sprint([]string{EventBorrowed, EventReturned}) {
 		t.Fatalf("history: got %s", got)
 	}
-	borrowed, returned := evs[1], evs[2]
+	borrowed, returned := evs[0], evs[1]
 	if borrowed.QuantityDelta != -2 || returned.QuantityDelta != 2 {
 		t.Errorf("deltas: borrowed %d, returned %d; want -2 and +2", borrowed.QuantityDelta, returned.QuantityDelta)
 	}

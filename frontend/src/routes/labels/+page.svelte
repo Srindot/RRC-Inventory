@@ -42,6 +42,12 @@
     let askPrinted = false;
     let loaded = false;
     let lastLocation = null;
+    // The address labels open: SITE_URL from the server, or this page's own
+    // address. A label for localhost or plain http won't work on phones.
+    let siteUrl = '';
+    let siteChecked = false;
+    $: labelOrigin = siteUrl || (typeof location !== 'undefined' ? location.origin : '');
+    $: originWarning = siteChecked && !siteUrl && /^http:|\/\/(localhost|127\.|\[::1\])/i.test(labelOrigin);
 
     $: manager = can(user, 'manage_inventory');
     $: layout = LAYOUTS[layoutKey];
@@ -51,7 +57,7 @@
     $: skipped = Math.max(0, Math.min(Number(skip) || 0, perSheet - 1));
     $: cells = [...Array(skipped).fill(null), ...labels];
     $: sheets = Array.from({ length: Math.ceil(cells.length / perSheet) }, (_, i) => cells.slice(i * perSheet, (i + 1) * perSheet));
-    $: loadCodes(labels);
+    $: loadCodes(labels, siteChecked);
     // Choosing a location picks what is in it
     $: if (loaded && source === 'location' && locationId !== lastLocation) {
         lastLocation = locationId;
@@ -63,6 +69,9 @@
         user = await refreshUser();
         ready = true;
         if (!can(user, 'manage_inventory')) return;
+        const site = await call(`${CATALOGUE_API}/site`);
+        siteUrl = site.ok ? site.data.site_url || '' : '';
+        siteChecked = true;
         const { ok, data } = await call(`${CATALOGUE_API}/items`);
         if (!ok) return toast.error('Could not load the catalogue. Please refresh the page.');
         items = data.filter((i) => i.status !== 'retired');
@@ -90,10 +99,11 @@
     }
 
     async function loadCodes(list) {
+        if (!siteChecked) return;
         const missing = list.filter((i) => !codes[i.asset_tag]);
         if (!missing.length) return;
         const next = { ...codes };
-        for (const i of missing) next[i.asset_tag] = await qrSvg(tagUrl(i.asset_tag), { margin: 0 });
+        for (const i of missing) next[i.asset_tag] = await qrSvg(tagUrl(i.asset_tag, labelOrigin), { margin: 0 });
         codes = next;
     }
 
@@ -145,6 +155,12 @@
 {:else if !manager}
     <EmptyState card icon={IconLock} title="Only inventory staff can print labels" subtitle="Ask a staff member if an item's label is missing or damaged." />
 {:else}
+    {#if originWarning}
+        <div class="alert alert-warning d-print-none" role="note">
+            These labels will open <span class="font-monospace">{labelOrigin}</span>, which phones may not reach. Set SITE_URL to the site's public address
+            (see .env.example) before printing labels to stick on things.
+        </div>
+    {/if}
     {#if askPrinted}
         <div class="alert alert-info d-print-none" role="status">
             <div class="d-flex flex-wrap align-items-center gap-2">

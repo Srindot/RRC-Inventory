@@ -9,7 +9,7 @@
     import Modal from '$lib/ui/Modal.svelte';
     import { toast } from '$lib/toast.js';
     import LocationSelect from './LocationSelect.svelte';
-    import { CATALOGUE_API, ITEM_STATUSES, KINDS, call } from './catalogue.js';
+    import { CATALOGUE_API, ITEM_STATUSES, KINDS, LABS, call } from './catalogue.js';
 
     export let open = false;
     /** @type {any} */
@@ -20,7 +20,7 @@
     export let categories = [];
 
     const dispatch = createEventDispatcher();
-    const LABS = ['Main Lab', 'Mech Lab', 'Control Lab'];
+
     let f = blank();
     let saving = false;
     let error = '';
