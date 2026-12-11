@@ -2,7 +2,7 @@ package main
 
 // A minimal IPP/2.0 client (RFC 8010/8011): just enough to hand a document to
 // the CUPS queue in front of the paper printer, follow the job, cancel it, and
-// read the printer's state and ink levels.
+// read the printer's state, ink levels and the paper and settings it takes.
 //
 // Written here rather than pulled in as a library because only four
 // operations are needed and the encoding is a few dozen lines.
@@ -39,15 +39,18 @@ const (
 	ippTagCharset             byte = 0x47
 	ippTagLanguage            byte = 0x48
 	ippTagMimeType            byte = 0x49
+	ippTagMemberName          byte = 0x4A
 	ippStatusOKMax                 = 0x00FF
 	ippStatusNotFound              = 0x0406
 )
 
-// ippAttr is one attribute to send.
+// ippAttr is one attribute to send. A collection (media-col) has members
+// instead of values.
 type ippAttr struct {
-	tag    byte
-	name   string
-	values [][]byte
+	tag     byte
+	name    string
+	values  [][]byte
+	members []ippAttr
 }
 
 func ippString(tag byte, name string, values ...string) ippAttr {
@@ -75,6 +78,11 @@ func ippRanges(name string, ranges [][2]int) ippAttr {
 	return a
 }
 
+// ippCollection is a collection attribute, or a member of one when nested.
+func ippCollection(name string, members ...ippAttr) ippAttr {
+	return ippAttr{tag: ippTagBegCollection, name: name, members: members}
+}
+
 var ippRequestID atomic.Uint32
 
 // encodeIPPRequest builds a request: the operation attributes always start
@@ -88,17 +96,7 @@ func encodeIPPRequest(op uint16, operation, job []ippAttr) []byte {
 	writeGroup := func(tag byte, attrs []ippAttr) {
 		buf.WriteByte(tag)
 		for _, a := range attrs {
-			for i, v := range a.values {
-				buf.WriteByte(a.tag)
-				name := a.name
-				if i > 0 {
-					name = "" // additional value of the same attribute
-				}
-				binary.Write(&buf, binary.BigEndian, uint16(len(name)))
-				buf.WriteString(name)
-				binary.Write(&buf, binary.BigEndian, uint16(len(v)))
-				buf.Write(v)
-			}
+			writeIPPAttr(&buf, a, a.name)
 		}
 	}
 	head := []ippAttr{
@@ -113,11 +111,49 @@ func encodeIPPRequest(op uint16, operation, job []ippAttr) []byte {
 	return buf.Bytes()
 }
 
-// ippValue is one decoded value: integers and enums in Int, text in Str.
+// writeIPPAttr writes one attribute under name: "" for a collection member's
+// value (the member's name goes before it in a memberAttrName).
+func writeIPPAttr(buf *bytes.Buffer, a ippAttr, name string) {
+	writeOne := func(tag byte, name string, value []byte) {
+		buf.WriteByte(tag)
+		binary.Write(buf, binary.BigEndian, uint16(len(name)))
+		buf.WriteString(name)
+		binary.Write(buf, binary.BigEndian, uint16(len(value)))
+		buf.Write(value)
+	}
+	if a.tag == ippTagBegCollection {
+		writeOne(ippTagBegCollection, name, nil)
+		for _, m := range a.members {
+			writeOne(ippTagMemberName, "", []byte(m.name))
+			writeIPPAttr(buf, m, "")
+		}
+		writeOne(ippTagEndCollection, "", nil)
+		return
+	}
+	for i, v := range a.values {
+		if i > 0 {
+			name = "" // additional value of the same attribute
+		}
+		writeOne(a.tag, name, v)
+	}
+}
+
+// ippValue is one decoded value: integers and enums in Int, text in Str, a
+// range in Int to Hi, and a collection's members in Col.
 type ippValue struct {
 	Tag byte
 	Int int
+	Hi  int
 	Str string
+	Col map[string][]ippValue
+}
+
+// member is a collection member's first value.
+func (v ippValue) member(name string) (ippValue, bool) {
+	if m := v.Col[name]; len(m) > 0 {
+		return m[0], true
+	}
+	return ippValue{}, false
 }
 
 // ippResponse is a decoded response. Attributes from every group are merged,
@@ -159,76 +195,131 @@ func (r ippResponse) nums(name string) []int {
 
 var errIPPShort = errors.New("ipp: response cut short")
 
-// decodeIPPResponse reads a response. Collections (media-col and the like)
-// are skipped; nothing here needs them.
+// ippReader walks the attributes of a message.
+type ippReader struct {
+	data []byte
+	pos  int
+}
+
+// next reads one attribute, or a group delimiter (tag below 0x10, no name).
+func (r *ippReader) next() (tag byte, name string, value []byte, err error) {
+	if r.pos >= len(r.data) {
+		return 0, "", nil, errIPPShort
+	}
+	tag = r.data[r.pos]
+	r.pos++
+	if tag < 0x10 {
+		return tag, "", nil, nil
+	}
+	if r.pos+2 > len(r.data) {
+		return 0, "", nil, errIPPShort
+	}
+	nameLen := int(binary.BigEndian.Uint16(r.data[r.pos:]))
+	r.pos += 2
+	if r.pos+nameLen+2 > len(r.data) {
+		return 0, "", nil, errIPPShort
+	}
+	name = string(r.data[r.pos : r.pos+nameLen])
+	r.pos += nameLen
+	valueLen := int(binary.BigEndian.Uint16(r.data[r.pos:]))
+	r.pos += 2
+	if r.pos+valueLen > len(r.data) {
+		return 0, "", nil, errIPPShort
+	}
+	value = r.data[r.pos : r.pos+valueLen]
+	r.pos += valueLen
+	return tag, name, value, nil
+}
+
+func decodeIPPValue(tag byte, value []byte) ippValue {
+	v := ippValue{Tag: tag}
+	switch tag {
+	case ippTagInteger, ippTagEnum:
+		if len(value) == 4 {
+			v.Int = int(int32(binary.BigEndian.Uint32(value)))
+		}
+	case ippTagBoolean:
+		if len(value) == 1 && value[0] != 0 {
+			v.Int = 1
+		}
+	case ippTagRange:
+		if len(value) == 8 {
+			v.Int = int(int32(binary.BigEndian.Uint32(value)))
+			v.Hi = int(int32(binary.BigEndian.Uint32(value[4:])))
+		}
+	default:
+		v.Str = string(value)
+	}
+	return v
+}
+
+// collection reads members up to the matching end-collection.
+func (r *ippReader) collection(depth int) (map[string][]ippValue, error) {
+	if depth > 8 {
+		return nil, errors.New("ipp: collections nested too deep")
+	}
+	out := map[string][]ippValue{}
+	member := ""
+	for {
+		tag, _, value, err := r.next()
+		if err != nil {
+			return out, err
+		}
+		switch {
+		case tag < 0x10:
+			return out, errIPPShort
+		case tag == ippTagEndCollection:
+			return out, nil
+		case tag == ippTagMemberName:
+			member = string(value)
+			continue
+		}
+		v := decodeIPPValue(tag, value)
+		if tag == ippTagBegCollection {
+			if v.Col, err = r.collection(depth + 1); err != nil {
+				return out, err
+			}
+		}
+		if member != "" {
+			out[member] = append(out[member], v)
+		}
+	}
+}
+
+// decodeIPPResponse reads a response, collections (media-col-database and
+// the like) included.
 func decodeIPPResponse(data []byte) (ippResponse, error) {
 	if len(data) < 8 {
 		return ippResponse{}, errIPPShort
 	}
 	resp := ippResponse{Status: binary.BigEndian.Uint16(data[2:4]), Attrs: map[string][]ippValue{}}
-	pos, last, depth := 8, "", 0
-	for pos < len(data) {
-		tag := data[pos]
-		pos++
+	r := &ippReader{data: data, pos: 8}
+	last := ""
+	for {
+		tag, name, value, err := r.next()
+		if err != nil {
+			return resp, err
+		}
 		if tag == ippTagEnd {
 			return resp, nil
 		}
 		if tag < 0x10 { // the start of another group
 			continue
 		}
-		if pos+2 > len(data) {
-			return resp, errIPPShort
-		}
-		nameLen := int(binary.BigEndian.Uint16(data[pos:]))
-		pos += 2
-		if pos+nameLen+2 > len(data) {
-			return resp, errIPPShort
-		}
-		name := string(data[pos : pos+nameLen])
-		pos += nameLen
-		valueLen := int(binary.BigEndian.Uint16(data[pos:]))
-		pos += 2
-		if pos+valueLen > len(data) {
-			return resp, errIPPShort
-		}
-		value := data[pos : pos+valueLen]
-		pos += valueLen
-
-		switch tag {
-		case ippTagBegCollection:
-			depth++
-			continue
-		case ippTagEndCollection:
-			if depth > 0 {
-				depth--
-			}
-			continue
-		}
-		if depth > 0 {
-			continue
-		}
 		if name != "" {
 			last = name
 		}
-		if last == "" {
-			continue
+		v := decodeIPPValue(tag, value)
+		if tag == ippTagBegCollection {
+			if v.Col, err = r.collection(0); err != nil {
+				return resp, err
+			}
 		}
-		v := ippValue{Tag: tag}
-		switch tag {
-		case ippTagInteger, ippTagEnum:
-			if len(value) == 4 {
-				v.Int = int(int32(binary.BigEndian.Uint32(value)))
-			}
-		case ippTagBoolean:
-			if len(value) == 1 && value[0] != 0 {
-				v.Int = 1
-			}
-		default:
-			v.Str = string(value)
+		if last == "" || tag == ippTagEndCollection {
+			continue
 		}
 		resp.Attrs[last] = append(resp.Attrs[last], v)
 	}
-	return resp, errIPPShort
 }
 
 // ippStatusError is a non-successful IPP status.
@@ -264,7 +355,8 @@ func ippDo(ctx context.Context, client *http.Client, url string, request []byte,
 	if res.StatusCode != http.StatusOK {
 		return ippResponse{}, fmt.Errorf("ipp: http %d from %s", res.StatusCode, url)
 	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	// media-col-database makes a full Get-Printer-Attributes about 60 KB
+	data, err := io.ReadAll(io.LimitReader(res.Body, 2<<20))
 	if err != nil {
 		return ippResponse{}, err
 	}

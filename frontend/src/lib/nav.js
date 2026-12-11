@@ -267,8 +267,8 @@ export const PAGES = [
         icon: IconFileText,
         color: 'cyan',
         section: 'printing',
-        access: PUBLIC,
-        keywords: ['print', 'document', 'pdf', 'brother']
+        access: LOGGED_IN,
+        keywords: ['print', 'document', 'pdf', 'photo', 'brother', 'two-sided', 'duplex']
     },
     {
         key: 'printer-guide',
