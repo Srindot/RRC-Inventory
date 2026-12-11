@@ -247,10 +247,26 @@ func announceSlotFree(db *gorm.DB, b Booking) {
 
 // approveBlock returns why a pending booking can no longer be approved, or "".
 // The request was checked when it was made, but things change while it
-// waits: the person may be paused, or their thread may have lost access.
+// waits: the person may be paused, may have lost the training it needs, or
+// their thread may have lost access.
 func approveBlock(db *gorm.DB, b Booking, now time.Time) string {
 	if b.UserID != nil && userBlock(db, *b.UserID, now) != "" {
 		return fmt.Sprintf("%s's booking is paused right now (an overdue loan or missed bookings), so this can't be approved - decline it instead", b.BookedBy)
+	}
+	var res Resource
+	db.Unscoped().First(&res, "id = ?", b.ResourceID)
+	if b.UserID != nil && res.RequiredTrainingID != nil {
+		var u User
+		if db.First(&u, "id = ?", *b.UserID).Error == nil {
+			err := trainingGate(db, loadAuthUser(db, u), res.RequiredTrainingID, PermManageBookings)
+			var tr *TrainingRequiredError
+			if errors.As(err, &tr) {
+				return fmt.Sprintf("%s no longer holds the '%s' training %s needs - decline this instead", b.BookedBy, tr.Training, res.Name)
+			}
+			if err != nil {
+				return "Could not check their training records. Please try again."
+			}
+		}
 	}
 	if b.ThreadID == nil {
 		return ""
@@ -259,8 +275,6 @@ func approveBlock(db *gorm.DB, b Booking, now time.Time) string {
 	if db.First(&thread, *b.ThreadID).Error != nil || !thread.Active {
 		return fmt.Sprintf("The research thread %s is no longer active - decline this instead", b.ThreadName)
 	}
-	var res Resource
-	db.Unscoped().First(&res, b.ResourceID)
 	if res.RequiresThread {
 		var n int64
 		db.Model(&ThreadResource{}).Where("thread_id = ? AND resource_id = ? AND status = ?", thread.ID, res.ID, AccessApproved).Count(&n)
@@ -817,7 +831,19 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 		if req.Active != nil {
 			res.Active = *req.Active
 		}
-		err := db.Save(res).Error
+		// An edit writes only the fields this form owns, so a training
+		// requirement set meanwhile on the Training page is not overwritten.
+		var err error
+		if res.ID == 0 {
+			err = db.Create(res).Error
+		} else {
+			err = db.Model(&Resource{}).Where("id = ?", res.ID).
+				Select("name", "lab", "requires_approval", "requires_thread", "max_hours", "max_future_bookings", "active").
+				Updates(res).Error
+			if err == nil {
+				err = db.First(res, "id = ?", res.ID).Error
+			}
+		}
 		if err != nil {
 			c.JSON(409, gin.H{"error": "Could not save - is that id already used?"})
 			return

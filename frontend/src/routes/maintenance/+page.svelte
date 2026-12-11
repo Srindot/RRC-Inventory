@@ -90,6 +90,25 @@
         }
     }
 
+    // Any schedule can be deleted from here, including those of deleted items
+    // and printers that are gone (their panels can't be opened).
+    async function deleteSchedule(s) {
+        if (busy || !confirm(`Delete the schedule "${s.task}" for ${targetName(s)}? Work already logged stays.`)) return;
+        busy = true;
+        try {
+            const response = await api(`/api/maintenance/schedules/${s.ID}`, { method: 'DELETE' });
+            if (!response.ok) toast.error(await errorOf(response));
+            else {
+                toast.success('Schedule deleted');
+                load();
+            }
+        } catch {
+            toast.error('Could not reach the server. Check your connection.');
+        } finally {
+            busy = false;
+        }
+    }
+
     const tag = (it) => (it.asset_tag ? ` · ${it.asset_tag}` : '');
     const targetName = (x) => x.item_name || x.printer_name || x.printer_id || 'Unknown';
     const targetOf = (x) => (x.item_id ? { itemId: x.item_id, name: x.item_name } : { printerId: x.printer_id, name: x.printer_name || x.printer_id });
@@ -194,10 +213,18 @@
                                 {#each data.schedules as s (s.ID)}
                                     <tr>
                                         <td><div>{s.task}</div><div class="text-secondary small">{kindLabel(s.kind)}</div></td>
-                                        <td class="text-break">{targetName(s)}{#if s.asset_tag}<span class="text-secondary"> · {s.asset_tag}</span>{/if}</td>
+                                        <td class="text-break">
+                                            {targetName(s)}{#if s.asset_tag}<span class="text-secondary"> · {s.asset_tag}</span>{/if}
+                                            {#if s.gone}<div class="text-secondary small">{s.item_id ? 'Item deleted' : 'Printer removed'}, so nobody is reminded</div>{/if}
+                                        </td>
                                         <td class="text-nowrap">{every(s.interval_value, s.interval_unit)}</td>
                                         <td class="text-nowrap">{shortDate(s.next_due_on)} <StatusBadge status={s.status} /></td>
-                                        <td class="text-end"><button class="btn btn-sm" type="button" on:click={() => open(targetOf(s))}>Open</button></td>
+                                        <td class="text-end">
+                                            <div class="btn-list flex-nowrap justify-content-end">
+                                                {#if !s.gone}<button class="btn btn-sm" type="button" on:click={() => open(targetOf(s))}>Open</button>{/if}
+                                                <button class="btn btn-sm btn-ghost-danger" type="button" on:click={() => deleteSchedule(s)} disabled={busy}>Delete</button>
+                                            </div>
+                                        </td>
                                     </tr>
                                 {/each}
                             </tbody>

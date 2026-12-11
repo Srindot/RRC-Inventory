@@ -88,6 +88,8 @@ export const anyPerm = (...perms) => ({ kind: 'any', perms });
 /** @type {Section[]} The top menu, in order. */
 export const SECTIONS = [
     { key: 'home', label: 'Home', icon: IconHome },
+    // One page, shown as a plain link next to Home once logged in
+    { key: 'dashboard', label: 'Dashboard', icon: IconDashboard },
     { key: 'equipment', label: 'Equipment', icon: IconPackage },
     { key: 'printing', label: 'Printing', icon: IconPrinter },
     { key: 'labs', label: 'Labs', icon: IconBuilding },
@@ -329,7 +331,7 @@ export const PAGES = [
         keywords: ['news', 'notice', 'banner']
     },
 
-    // Research
+    // Dashboard: what needs you, right next to Home
     {
         key: 'dashboard',
         href: '/dashboard',
@@ -337,10 +339,12 @@ export const PAGES = [
         description: 'What needs you, your bookings',
         icon: IconDashboard,
         color: 'indigo',
-        section: 'research',
+        section: 'dashboard',
         access: LOGGED_IN,
-        keywords: ['overview', 'today', 'needs you']
+        keywords: ['overview', 'today', 'needs you', 'to do', 'approvals']
     },
+
+    // Research
     {
         key: 'threads',
         href: '/threads',

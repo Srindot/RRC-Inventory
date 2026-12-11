@@ -233,6 +233,11 @@ in stock, low or out.
 
 - Anyone who can borrow takes some, optionally for one of their research
   threads and with a purpose. Consumables can't go through the borrow form.
+  Taking follows the borrowing rules: not while a loan is a week overdue,
+  not from a retired or out-of-service item, and not without the training
+  the item needs (inventory managers are not held back).
+- Add a consumable on `/items` (kind Consumable, with a unit, a location and
+  a reorder level); its stock is then managed here.
 - Inventory managers restock (with an optional cost and note), write stock off
   with a reason, or set the level to what they counted.
 - Every change is saved atomically, can never take the level below zero, and
@@ -251,13 +256,18 @@ Inventory managers count a location, including everything inside it, at
 out on loan are not expected on the shelf, and anything scanned that belongs
 elsewhere is shown as such. Progress is saved as you go, so a stock-take can
 be carried on from another device. Finishing shows a summary and applies it
-once: counts become stock levels (keeping anything taken since the count),
-chosen items found here are moved here, and chosen equipment not found is
-marked missing. Past stock-takes and their results stay listed.
+once: counts become stock levels (plus anything taken, restocked or written
+off since the count), chosen items found here are moved here, and chosen
+equipment not found is marked missing. Something borrowed while the count
+was going on is "on loan", never missing, and equipment found again loses the
+issue an earlier stock-take left on it. Two stock-takes that cover the same
+places (a room and one of its shelves) can't be open at once. Past
+stock-takes and what happened to each item stay listed. Locations are set up
+at `/locations`.
 
 ### Dashboard
 
-`/dashboard` is available to everyone logged in.
+`/dashboard` is available to everyone logged in, next to Home in the menu.
 
 - **Needs you** lists only things the viewer can act on: their overdue loans,
   tracked items they look after, bookings, loans and thread access waiting for
@@ -279,27 +289,40 @@ default).
   problem someone reported can be turned into "needs repair" in one click.
 - **Maintenance records**: repairs, servicing, calibration and inspections,
   with the date, who did it, the cost and notes. Logging a repair can put a
-  broken item back to working (and clears its reported problem).
-- **Schedules**: recurring tasks such as "calibrate every 6 months". Logging
-  the work against a schedule moves its next due date on. When a task falls
-  due, the item's custodian is told (or, if it has none, everyone with
-  Manage maintenance); it is repeated weekly while overdue.
+  broken item back to working (and clears its reported problem). Deleting a
+  record logged against a schedule puts the schedule's dates back.
+- **Schedules**: recurring tasks such as "calibrate every 6 months" (monthly
+  from 31 Jan is due 28 Feb). Logging the work against a schedule moves its
+  next due date on. When a task falls due, everyone with Manage maintenance
+  is told, and so is the item's custodian (with a link to the item) while
+  their account is active; it is repeated weekly while overdue. Schedules of
+  deleted items or removed printers send nothing and can be deleted from the
+  overview.
 - The 3D printers get records and schedules too, on the same page.
+- Each item's page has the same maintenance card for these staff.
 
 ### Training
 
 `/training` shows everyone their own training records: current, expiring
-soon, expired or not done, and what each training is needed for. People are
-reminded 14 days before a training expires.
+soon, expired or not done, and what each training is needed for. A record
+"valid until 8 Dec" counts through the whole of 8 Dec. People are reminded
+14 days before a training expires; bookings they hold after that day for
+something that needs it are named, and the booking managers are told.
 
 Staff with **Manage training** add trainings (valid for some months, or for
-good), record completions for many people at once, revoke records, see who
-is expiring and export the records as CSV. They also choose what needs a
-training, and the server enforces it with a message naming the training:
+good), record completions for many people at once, revoke someone's
+training (every record they hold for it), see who is expiring and export the
+records as CSV. Revoking lists the person's upcoming bookings that need the
+training for the booking managers. They also choose what needs a training,
+and the server enforces it with a message naming the training:
 
-- booking the MoCap Lab or a Mech Lab robot,
-- sending or starting a 3D print (one training for all printing),
-- borrowing an item (set on the item; inventory managers can set it too).
+- booking the MoCap Lab or a Mech Lab robot (checked again when a request is
+  approved),
+- sending a 3D print from this site (one training for all printing; starting
+  a print on the printer's own screen is not checked, and printer admins, who
+  start prints from the site, don't need it),
+- borrowing or taking an item (set on the item's page, where everyone sees
+  it; inventory managers can set it too).
 
 Staff who run the area (Manage bookings, Manage printers, Manage inventory)
 and training managers are not held back. Without an account you can't borrow
