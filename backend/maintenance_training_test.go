@@ -29,6 +29,8 @@ func TestNextDue(t *testing.T) {
 		{2, IntervalWeeks, "2026-02-14"},
 		{6, IntervalMonths, "2026-07-31"},
 		{12, IntervalMonths, "2027-01-31"},
+		{1, IntervalMonths, "2026-02-28"}, // not 3 Mar
+		{13, IntervalMonths, "2027-02-28"},
 	} {
 		if got := nextDue(from, tc.value, tc.unit).Format("2006-01-02"); got != tc.want {
 			t.Errorf("%d %s from %s: got %s, want %s", tc.value, tc.unit, from.Format("2006-01-02"), got, tc.want)
@@ -77,7 +79,8 @@ func TestTrainingStatus(t *testing.T) {
 		{&TrainingRecord{}, TrainingCurrent},
 		{&TrainingRecord{ExpiresAt: at("2027-01-01")}, TrainingCurrent},
 		{&TrainingRecord{ExpiresAt: at("2026-06-20")}, TrainingExpiring},
-		{&TrainingRecord{ExpiresAt: at("2026-06-01")}, TrainingExpired},
+		{&TrainingRecord{ExpiresAt: at("2026-06-01")}, TrainingExpiring}, // the last valid day
+		{&TrainingRecord{ExpiresAt: at("2026-05-31")}, TrainingExpired},
 		{&TrainingRecord{RevokedAt: &revoked}, TrainingNotDone},
 	} {
 		if got := trainingStatus(tc.rec, now); got != tc.want {
@@ -94,6 +97,26 @@ func TestTrainingStatus(t *testing.T) {
 	}
 }
 
+// "Valid until 8 Dec" means through 8 Dec; validity months never spill into
+// the next month.
+func TestTrainingExpiryIsTheLastValidDay(t *testing.T) {
+	tr := Training{ValidityMonths: 6}
+	exp := trainingExpiry(tr, day("2026-08-31"))
+	if got := exp.Format("2006-01-02"); got != "2027-02-28" {
+		t.Errorf("31 Aug + 6 months: got %s, want 2027-02-28", got)
+	}
+	if got := trainingExpiry(Training{ValidityMonths: 1}, day("2028-01-31")).Format("2006-01-02"); got != "2028-02-29" {
+		t.Errorf("leap year: got %s", got)
+	}
+	r := TrainingRecord{ExpiresAt: exp}
+	if !recordValid(r, day("2027-02-28").Add(23*time.Hour+59*time.Minute)) {
+		t.Error("refused late on the last valid day")
+	}
+	if recordValid(r, day("2027-03-01")) {
+		t.Error("still valid the day after")
+	}
+}
+
 func TestTrainingErrorNamesTheTraining(t *testing.T) {
 	err := &TrainingRequiredError{Training: "Robot safety"}
 	if got := trainingMessage(err, "book this"); got != "You need the 'Robot safety' training to book this. Ask a staff member." {
@@ -101,7 +124,7 @@ func TestTrainingErrorNamesTheTraining(t *testing.T) {
 	}
 	exp := day("2026-03-03")
 	err = &TrainingRequiredError{Training: "Robot safety", ExpiredOn: &exp}
-	if got := err.For("book this"); !strings.Contains(got, "expired on 3 Mar 2026") || !strings.Contains(got, "Robot safety") {
+	if got := err.For("book this"); !strings.Contains(got, "expired at the end of 3 Mar 2026") || !strings.Contains(got, "Robot safety") {
 		t.Errorf("expired message: %q", got)
 	}
 }

@@ -6,6 +6,8 @@
     // stock-take can be carried on from another device; finishing applies
     // the results once, after one confirmation.
     import { onDestroy, onMount } from 'svelte';
+    import { goto } from '$app/navigation';
+    import { page } from '$app/stores';
     import { api, can, getUser, loginUrl, refreshUser } from '$lib/auth.js';
     import { toast } from '$lib/toast.js';
     import { normaliseTag, tagFromScan } from '$lib/qr.js';
@@ -20,8 +22,14 @@
     import IconChecks from '@tabler/icons-svelte-runes/icons/checks';
 
     let user = null;
-    let takeId = 0;
+    let ready = false; // logged in as an inventory manager
     let loadError = '';
+    let shownId = -1; // the stock-take (0: the list) the page last loaded
+
+    // ?id= picks the stock-take, so the back link, the menu and the browser's
+    // back button all work.
+    $: takeId = Number($page.url.searchParams.get('id')) || 0;
+    $: if (ready && takeId !== shownId) route(takeId);
 
     // --- The list --------------------------------------------------------
 
@@ -52,20 +60,21 @@
             loadError = 'Stock-takes are for inventory managers.';
             return;
         }
-        route();
-        window.addEventListener('popstate', route);
+        ready = true;
     });
-    onDestroy(() => {
-        clearInterval(refreshTimer);
-        if (typeof window !== 'undefined') window.removeEventListener('popstate', route);
-    });
+    onDestroy(() => clearInterval(refreshTimer));
 
-    function route() {
-        takeId = Number(new URLSearchParams(location.search).get('id')) || 0;
+    function route(id) {
+        shownId = id;
+        loadError = '';
         clearInterval(refreshTimer);
         camera = false;
         lastScan = null;
-        if (takeId) {
+        if (id) {
+            take = null;
+            lines = [];
+            counts = {};
+            tab = 'pending';
             loadTake();
             // Someone else may be counting the same place on another phone.
             refreshTimer = setInterval(() => take?.status === 'open' && !document.hidden && loadTake(true), 20000);
@@ -76,8 +85,7 @@
     }
 
     function go(id) {
-        history.pushState(history.state, '', id ? `/stocktake?id=${id}` : '/stocktake');
-        route();
+        goto(id ? `/stocktake?id=${id}` : '/stocktake');
     }
 
     async function getJson(path) {
@@ -138,10 +146,15 @@
 
     // --- Recording ---------------------------------------------------------
 
+    // Put the server's answer into the list: the new state of the line, or,
+    // when the item no longer has a line (removed), drop it.
     function merge(result) {
         if (!result) return null;
-        if (result.removed) return null;
         const line = result.line;
+        if (result.removed || !line) {
+            if (result.item_id) lines = lines.filter((l) => l.item_id !== result.item_id);
+            return null;
+        }
         const i = lines.findIndex((l) => l.item_id === line.item_id);
         lines = i >= 0 ? lines.map((l, j) => (j === i ? line : l)) : [...lines, line];
         return line;
@@ -178,12 +191,17 @@
     const tick = (line, found) => record({ item_id: line.item_id, found });
 
     async function saveCount(line) {
+        // An emptied number field binds as null (or ''), which Number() would turn into 0.
         const value = counts[line.item_id];
-        if (value === '' || value === undefined || Number(value) < 0) {
-            toast.error('Enter how many there are.');
+        const n = value === null || value === undefined || value === '' ? NaN : Number(value);
+        if (!Number.isInteger(n) || n < 0) {
+            toast.error('Enter how many there are, as a whole number.');
             return;
         }
-        if (await record({ item_id: line.item_id, count: Number(value) })) toast.success(`Counted ${line.name}`);
+        if (await record({ item_id: line.item_id, count: n })) {
+            counts = { ...counts, [line.item_id]: undefined };
+            toast.success(`Counted ${line.name}`);
+        }
     }
 
     // --- Finishing ---------------------------------------------------------
@@ -244,6 +262,14 @@
     $: openTakes = takes.filter((t) => t.status === 'open');
     $: pastTakes = takes.filter((t) => t.status !== 'open');
 
+    // The badge words. Once applied, a line keeps what happened to it:
+    // flagged as missing, or just not found (or not counted) and left alone.
+    function stateLabel(line) {
+        if (line.state !== 'pending') return '';
+        if (open) return 'Not found yet';
+        return line.kind === 'consumable' ? 'Not counted' : 'Not found';
+    }
+
     const amount = (n, unit) => (unit ? `${n} ${unit}` : `${n}`);
     const when = (d) => (d ? new Date(d).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
     const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -291,7 +317,10 @@
                             <button class="btn btn-primary w-100" type="submit" disabled={!locationId || starting}>Start stock-take</button>
                         </form>
                     {:else}
-                        <p class="text-secondary mb-0">No locations yet. Add the lab's rooms and shelves first.</p>
+                        <p class="text-secondary mb-0">
+                            No locations yet. Add the lab's rooms and shelves on the <a href="/locations">Locations</a> page,
+                            then give items a location on the <a href="/items">Inventory</a> page.
+                        </p>
                     {/if}
                 </div>
             </div>
@@ -403,8 +432,12 @@
             <EmptyState
                 icon={IconChecks}
                 title={tab === 'pending' ? (lines.length ? 'Everything is found' : 'Nothing is recorded here') : 'Nothing here'}
-                subtitle={tab === 'pending' && !lines.length ? 'No items in the catalogue live at this location. Scan what you find to add it.' : ''}
-            />
+                subtitle={tab === 'pending' && !lines.length ? (open ? 'No items in the catalogue live at this location. Scan what you find here to list it.' : 'No items were listed here.') : ''}
+            >
+                <svelte:fragment slot="action">
+                    {#if tab === 'pending' && !lines.length && open}<a class="btn" href="/items">Give items a location</a>{/if}
+                </svelte:fragment>
+            </EmptyState>
         {:else}
             <div class="list-group list-group-flush">
                 {#each shown as line (line.item_id)}
@@ -418,7 +451,7 @@
                             {/if}
                             <div class="col">
                                 <div class="fw-medium">
-                                    {#if line.item_id}<a href="/items/{line.item_id}" class="text-reset">{line.name}</a>{:else}{line.name}{/if}
+                                    <a href="/items/{line.item_id}" class="text-reset">{line.name || 'Deleted item'}</a>
                                 </div>
                                 <div class="text-secondary small">
                                     {line.asset_tag || ''}
@@ -431,7 +464,7 @@
                             {#if line.kind === 'consumable' && open}
                                 <div class="col-12 col-sm-auto">
                                     <form class="input-group input-group-sm" on:submit|preventDefault={() => saveCount(line)}>
-                                        <input class="form-control tabular" style="max-width: 7rem" type="number" min="0" inputmode="numeric"
+                                        <input class="form-control tabular" style="max-width: 7rem" type="number" min="0" step="1" inputmode="numeric" required
                                             placeholder={line.counted_qty ?? 'Count'} aria-label="How many {line.name}"
                                             bind:value={counts[line.item_id]} />
                                         {#if line.unit}<span class="input-group-text">{line.unit}</span>{/if}
@@ -443,7 +476,8 @@
                                 {#if line.counted_qty !== null}
                                     <span class="tabular fw-medium me-1">{amount(line.counted_qty, line.unit)}</span>
                                 {/if}
-                                <StatusBadge status={line.outcome || line.state} label={line.state === 'pending' ? 'Not found yet' : ''} />
+                                <!-- Applied and left alone: grey (no status of that name, so the default colour) -->
+                                <StatusBadge status={line.state === 'pending' && !open ? 'left_as_is' : line.outcome || line.state} label={stateLabel(line)} />
                                 {#if open && line.state === 'unexpected'}
                                     <button class="btn btn-sm btn-ghost-secondary ms-1" type="button" on:click={() => tick(line, false)}>Remove</button>
                                 {/if}

@@ -101,8 +101,15 @@ func TestDBScheduleMovesOnAndRemindsOnce(t *testing.T) {
 	if n := lt.notes(custodian.ID); len(n) != 1 || !strings.Contains(n[0], "Calibrate") {
 		t.Fatalf("custodian notices after two runs: %v", n)
 	}
-	if n := lt.notes(staffUser.ID); len(n) != 0 {
-		t.Fatalf("staff told although there is a custodian: %v", n)
+	// The staff are told as well, and the custodian (a student, who can't
+	// open /maintenance) gets a link to the item's page.
+	if n := lt.notes(staffUser.ID); len(n) != 1 || !strings.Contains(n[0], "Calibrate") {
+		t.Fatalf("staff notices: %v", n)
+	}
+	var link Notification
+	lt.db.Where("user_id = ?", custodian.ID).First(&link)
+	if link.Link != fmt.Sprintf("/items/%d", item.ID) {
+		t.Fatalf("custodian link %q", link.Link)
 	}
 	sendMaintenanceReminders(lt.db, now.Add(8*24*time.Hour), nil)
 	if n := lt.notes(custodian.ID); len(n) != 2 || !strings.Contains(n[1], "overdue") {
@@ -130,8 +137,180 @@ func TestDBScheduleMovesOnAndRemindsOnce(t *testing.T) {
 		t.Fatalf("printer schedule: %d %v", code, body)
 	}
 	sendMaintenanceReminders(lt.db, time.Now(), nil)
-	if n := lt.notes(staffUser.ID); len(n) != 1 || !strings.Contains(n[0], "Clean the nozzle") {
+	if n := lt.notes(staffUser.ID); len(n) != 3 || !strings.Contains(n[2], "Clean the nozzle") {
 		t.Fatalf("printer notice to staff: %v", n)
+	}
+}
+
+// A disabled custodian doesn't swallow the reminder; schedules of deleted
+// items and unknown printers remind nobody and can be deleted.
+func TestDBMaintenanceRemindersReachStaff(t *testing.T) {
+	lt := newLabTest(t)
+	gone, _ := lt.user("ravi", "Student")
+	lt.db.Model(&User{}).Where("id = ?", gone.ID).Update("status", UserDisabled)
+	staffUser, staff := lt.user("meera", labAdminGroup)
+	cid := gone.ID
+	item := Item{Name: "Force sensor", NameKey: itemKey("Force sensor"), CustodianID: &cid}
+	lt.db.Create(&item)
+	deleted := Item{Name: "Old arm", NameKey: itemKey("Old arm")}
+	lt.db.Create(&deleted)
+	yesterday := time.Now().AddDate(0, 0, -1)
+	mk := func(s MaintenanceSchedule) MaintenanceSchedule {
+		s.Kind, s.IntervalValue, s.IntervalUnit, s.NextDueOn = MaintService, 1, IntervalMonths, yesterday
+		if err := lt.db.Create(&s).Error; err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	mk(MaintenanceSchedule{ItemID: &item.ID, Task: "Calibrate"})
+	old := mk(MaintenanceSchedule{ItemID: &deleted.ID, Task: "Grease the arm"})
+	ghost := "p1s-9"
+	mk(MaintenanceSchedule{PrinterID: &ghost, Task: "Clean the ghost"})
+	lt.db.Delete(&deleted)
+
+	sendMaintenanceReminders(lt.db, time.Now(), &PrinterManager{byID: map[string]*printer{}})
+	if n := lt.notes(staffUser.ID); len(n) != 1 || !strings.Contains(n[0], "Calibrate") {
+		t.Fatalf("staff notices: %v", n)
+	}
+	if n := lt.notes(gone.ID); len(n) != 0 {
+		t.Fatalf("disabled custodian notified: %v", n)
+	}
+	code, body := lt.do("GET", "/api/maintenance/overview", staff, nil)
+	if code != 200 {
+		t.Fatalf("overview: %d %v", code, body)
+	}
+	var sawGone bool
+	for _, s := range body["schedules"].([]interface{}) {
+		m := s.(map[string]interface{})
+		if m["task"] == "Grease the arm" && m["gone"] == true {
+			sawGone = true
+		}
+	}
+	if !sawGone {
+		t.Fatalf("schedule of a deleted item not marked gone: %v", body["schedules"])
+	}
+	if code, body := lt.do("DELETE", fmt.Sprintf("/api/maintenance/schedules/%d", old.ID), staff, nil); code != 200 {
+		t.Fatalf("delete schedule of a deleted item: %d %v", code, body)
+	}
+}
+
+// Deleting the record that moved a schedule on puts its dates back.
+func TestDBDeletingARecordRestoresTheSchedule(t *testing.T) {
+	lt := newLabTest(t)
+	_, staff := lt.user("meera", labAdminGroup)
+	item := Item{Name: "Force sensor", NameKey: itemKey("Force sensor")}
+	lt.db.Create(&item)
+	due := time.Now().AddDate(0, 0, -3).Format("2006-01-02")
+	if code, body := lt.do("POST", "/api/maintenance/schedules", staff, map[string]interface{}{
+		"item_id": item.ID, "task": "Calibrate", "kind": MaintCalibration, "interval_value": 3, "interval_unit": IntervalMonths,
+		"next_due_on": due}); code != 200 {
+		t.Fatalf("schedule: %d %v", code, body)
+	}
+	var s MaintenanceSchedule
+	lt.db.First(&s)
+	log := func(on string) uint {
+		t.Helper()
+		code, body := lt.do("POST", "/api/maintenance/records", staff, map[string]interface{}{
+			"item_id": item.ID, "schedule_id": s.ID, "kind": MaintCalibration, "done_on": on})
+		if code != 200 {
+			t.Fatalf("record: %d %v", code, body)
+		}
+		return uint(body["record"].(map[string]interface{})["ID"].(float64))
+	}
+	first := time.Now().AddDate(0, 0, -2).Format("2006-01-02")
+	second := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	r1 := log(first)
+	r2 := log(second)
+	lt.db.First(&s, s.ID)
+	if s.LastDoneOn == nil || s.LastDoneOn.Format("2006-01-02") != second {
+		t.Fatalf("last done %v", s.LastDoneOn)
+	}
+	// Deleting the latest goes back to the one before.
+	if code, body := lt.do("DELETE", fmt.Sprintf("/api/maintenance/records/%d", r2), staff, nil); code != 200 {
+		t.Fatalf("delete: %d %v", code, body)
+	}
+	lt.db.First(&s, s.ID)
+	d1, _ := parseDayOrToday(first)
+	if s.LastDoneOn == nil || !s.LastDoneOn.Equal(d1) || !s.NextDueOn.Equal(nextDue(d1, 3, IntervalMonths)) {
+		t.Fatalf("after deleting the latest: last %v next %v", s.LastDoneOn, s.NextDueOn)
+	}
+	// Deleting the only one left restores the original due date.
+	if code, body := lt.do("DELETE", fmt.Sprintf("/api/maintenance/records/%d", r1), staff, nil); code != 200 {
+		t.Fatalf("delete: %d %v", code, body)
+	}
+	s = MaintenanceSchedule{Model: s.Model} // a fresh struct: gorm leaves pointers set when scanning NULL into a used one
+	lt.db.First(&s, s.ID)
+	orig, _ := parseDayOrToday(due)
+	if s.LastDoneOn != nil || !s.NextDueOn.Equal(orig) {
+		t.Fatalf("after deleting all: last %v next %v, want next %v", s.LastDoneOn, s.NextDueOn, orig)
+	}
+}
+
+// Revoking one record revokes the person's training, even with another
+// valid record; approving their pending booking is then refused, and the
+// booking managers hear about their upcoming bookings.
+func TestDBRevokeTakesTheTrainingAway(t *testing.T) {
+	lt := newLabTest(t)
+	safety := lt.training("Robot safety", 12)
+	robot := Resource{Slug: "ur5", Name: "UR5", Lab: LabMech, Active: true, RequiresApproval: true, RequiredTrainingID: &safety.ID}
+	lt.db.Create(&robot)
+	asha, student := lt.user("asha", "Student")
+	boss, staff := lt.user("meera", labAdminGroup)
+	older := lt.trained(asha.ID, safety, time.Now().AddDate(0, -3, 0))
+	lt.trained(asha.ID, safety, time.Now().AddDate(0, -1, 0))
+
+	start := time.Now().Add(48 * time.Hour).Truncate(time.Hour)
+	code, body := lt.do("POST", "/api/bookings", student, map[string]interface{}{"resource": "ur5",
+		"start_time": start.Format(time.RFC3339), "end_time": start.Add(time.Hour).Format(time.RFC3339)})
+	if code != 200 {
+		t.Fatalf("book: %d %v", code, body)
+	}
+	var b Booking
+	lt.db.First(&b)
+	if b.Status != BookingPending {
+		t.Fatalf("booking status %s", b.Status)
+	}
+
+	code, body = lt.do("POST", fmt.Sprintf("/api/training/records/%d/revoke", older.ID), staff, map[string]string{"reason": "Unsafe"})
+	if code != 200 || body["revoked"].(float64) != 2 || len(body["affected_bookings"].([]interface{})) != 1 {
+		t.Fatalf("revoke: %d %v", code, body)
+	}
+	var err error
+	if err = checkTrainingFor(lt.db, asha.ID, safety.ID); err == nil {
+		t.Fatal("still trained after revoking")
+	}
+	found := false
+	for _, n := range lt.notes(boss.ID) {
+		if strings.Contains(n, "revoked") && strings.Contains(n, "UR5") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("booking managers not told: %v", lt.notes(boss.ID))
+	}
+	// A second approver (not the person) tries to approve: refused.
+	_, other := lt.user("kiran", labAdminGroup)
+	if code, body := lt.do("POST", fmt.Sprintf("/api/bookings/%d/approve", b.ID), other, nil); code != 409 || !strings.Contains(errText(body), "Robot safety") {
+		t.Fatalf("approve after revoking: %d %v", code, body)
+	}
+}
+
+// Editing a resource doesn't undo a training requirement set meanwhile.
+func TestDBResourceEditKeepsTrainingRequirement(t *testing.T) {
+	lt := newLabTest(t)
+	safety := lt.training("Robot safety", 12)
+	robot := Resource{Slug: "ur5", Name: "UR5", Lab: LabMech, Active: true}
+	lt.db.Create(&robot)
+	_, staff := lt.user("meera", labAdminGroup)
+	lt.db.Model(&Resource{}).Where("id = ?", robot.ID).Update("required_training_id", safety.ID)
+	if code, body := lt.do("PUT", fmt.Sprintf("/api/admin/resources/%d", robot.ID), staff, map[string]interface{}{
+		"name": "UR5 arm", "lab": LabMech, "max_hours": 2}); code != 200 {
+		t.Fatalf("edit: %d %v", code, body)
+	}
+	var r Resource
+	lt.db.First(&r, robot.ID)
+	if r.Name != "UR5 arm" || r.RequiredTrainingID == nil || *r.RequiredTrainingID != safety.ID {
+		t.Fatalf("after edit: %+v", r)
 	}
 }
 

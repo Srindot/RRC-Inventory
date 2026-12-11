@@ -6,9 +6,11 @@ package main
 // out of service, retired) with a reason, log maintenance (repairs,
 // servicing, calibration, inspections) and keep recurring schedules
 // ("calibrate every 6 months"). A record logged against a schedule moves its
-// next due date on. A background job tells the item's custodian (or, if it
-// has none, the maintenance staff) once when a task falls due and again
-// every week while it stays overdue.
+// next due date on; deleting that record puts the dates back. A background
+// job tells the maintenance staff (and the item's custodian, if they still
+// have an active account) once when a task falls due and again every week
+// while it stays overdue. Schedules of deleted items and of printers no
+// longer configured are skipped; staff can delete them from the overview.
 //
 // The 3D printers are not catalogue items: records and schedules point at
 // either an item (ItemID) or a printer (PrinterID, the printer's config id).
@@ -58,6 +60,10 @@ type MaintenanceRecord struct {
 	DoneBy       string    `json:"done_by"` // who did the work: a person, a vendor
 	RecordedByID *uint     `json:"recorded_by_id"`
 	RecordedBy   string    `json:"recorded_by"`
+	// The schedule's dates before this record moved them on, so deleting
+	// the record can put them back. Nil when it did not move them.
+	PrevLastDoneOn *time.Time `json:"-"`
+	PrevNextDueOn  *time.Time `json:"-"`
 }
 
 // MaintenanceSchedule is a recurring task on an item or a printer.
@@ -86,7 +92,8 @@ const (
 
 // --- RULES ---
 
-// nextDue is the due date one interval after from.
+// nextDue is the due date one interval after from. Months stay in the month
+// they land in: monthly from 31 Jan is 28 Feb, not 3 Mar.
 func nextDue(from time.Time, value int, unit string) time.Time {
 	switch unit {
 	case IntervalDays:
@@ -94,7 +101,7 @@ func nextDue(from time.Time, value int, unit string) time.Time {
 	case IntervalWeeks:
 		return from.AddDate(0, 0, 7*value)
 	default:
-		return from.AddDate(0, value, 0)
+		return addMonths(from, value)
 	}
 }
 
@@ -179,7 +186,11 @@ func knownPrinter(m *PrinterManager, id string) bool {
 
 // --- REMINDERS ---
 
-// sendMaintenanceReminders notifies about schedules that have come due.
+// sendMaintenanceReminders notifies about schedules that have come due: the
+// maintenance staff always (they can open /maintenance), and the item's
+// custodian too while their account is active, with a link to the item's
+// page, which they can open. Schedules of deleted or retired items and of
+// printers that are no longer configured are skipped.
 func sendMaintenanceReminders(db *gorm.DB, now time.Time, printers *PrinterManager) {
 	var due []MaintenanceSchedule
 	db.Where("next_due_on < ?", dayStart(now).AddDate(0, 0, 1)).Find(&due)
@@ -189,28 +200,33 @@ func sendMaintenanceReminders(db *gorm.DB, now time.Time, printers *PrinterManag
 		if !scheduleNeedsNotice(s, now) {
 			continue
 		}
-		var to []uint
-		what := ""
+		var custodian *uint
+		what, itemLink := "", ""
 		if s.ItemID != nil {
 			var item Item
 			if db.First(&item, "id = ?", *s.ItemID).Error != nil || item.Status == ItemRetired {
 				continue
 			}
-			what = item.Name
+			what, itemLink = item.Name, fmt.Sprintf("/items/%d", item.ID)
 			if item.CustodianID != nil {
-				to = []uint{*item.CustodianID}
+				var u User
+				if db.First(&u, "id = ? AND status = ?", *item.CustodianID, UserActive).Error == nil {
+					custodian = &u.ID
+				}
 			}
 		} else if s.PrinterID != nil {
+			if printers != nil && !printers.Has(*s.PrinterID) {
+				continue
+			}
 			what = names[*s.PrinterID]
 			if what == "" {
 				what = "printer " + *s.PrinterID
 			}
+		} else {
+			continue
 		}
-		if len(to) == 0 {
-			if staff == nil {
-				staff = usersWithPerm(db, PermManageMaintenance)
-			}
-			to = staff
+		if staff == nil {
+			staff = usersWithPerm(db, PermManageMaintenance)
 		}
 		var text string
 		if s.NotifiedAt == nil {
@@ -219,9 +235,69 @@ func sendMaintenanceReminders(db *gorm.DB, now time.Time, printers *PrinterManag
 			days := int(now.Sub(dayStart(s.NextDueOn)).Hours() / 24)
 			text = fmt.Sprintf("Maintenance overdue: %s on %s, %s late.", s.Task, what, plural(int64(days), "day"))
 		}
-		notify(db, to, text, "/maintenance")
+		notify(db, staff, text, "/maintenance")
+		if custodian != nil && !slices.Contains(staff, *custodian) {
+			notify(db, []uint{*custodian}, text, itemLink)
+		}
 		db.Model(&MaintenanceSchedule{}).Where("id = ?", s.ID).Update("notified_at", now)
 	}
+}
+
+// moveMaintenanceToItem moves an item's maintenance records and schedules to
+// another item, for merging duplicate items. Run it in the merge's
+// transaction.
+func moveMaintenanceToItem(tx *gorm.DB, from, into uint) error {
+	if from == into {
+		return nil
+	}
+	if err := tx.Model(&MaintenanceRecord{}).Where("item_id = ?", from).Update("item_id", into).Error; err != nil {
+		return err
+	}
+	return tx.Model(&MaintenanceSchedule{}).Where("item_id = ?", from).Update("item_id", into).Error
+}
+
+// restoreScheduleAfterDelete puts a schedule's dates back after rec, logged
+// against it, was deleted: from the latest record still logged against it,
+// or else to the dates it had before rec moved them on. A schedule whose
+// dates rec did not set (an older record, or edited since) is left alone.
+func restoreScheduleAfterDelete(tx *gorm.DB, rec MaintenanceRecord) error {
+	if rec.ScheduleID == nil {
+		return nil
+	}
+	var s MaintenanceSchedule
+	if err := tx.First(&s, "id = ?", *rec.ScheduleID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	if s.LastDoneOn == nil || !dayStart(*s.LastDoneOn).Equal(dayStart(rec.DoneOn)) {
+		return nil
+	}
+	var latest MaintenanceRecord
+	err := tx.Where("schedule_id = ? AND id <> ?", s.ID, rec.ID).Order("done_on DESC, id DESC").First(&latest).Error
+	updates := map[string]interface{}{"notified_at": nil}
+	switch {
+	case err == nil:
+		if dayStart(latest.DoneOn).Equal(dayStart(rec.DoneOn)) {
+			return nil // another record of the same day keeps the dates
+		}
+		updates["last_done_on"] = latest.DoneOn
+		updates["next_due_on"] = nextDue(latest.DoneOn, s.IntervalValue, s.IntervalUnit)
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		if rec.PrevNextDueOn == nil {
+			return nil // logged before the dates were stored: nothing to go back to
+		}
+		if rec.PrevLastDoneOn != nil {
+			updates["last_done_on"] = *rec.PrevLastDoneOn
+		} else {
+			updates["last_done_on"] = gorm.Expr("NULL")
+		}
+		updates["next_due_on"] = *rec.PrevNextDueOn
+	default:
+		return err
+	}
+	return tx.Model(&MaintenanceSchedule{}).Where("id = ?", s.ID).Updates(updates).Error
 }
 
 // runLabCareReminders checks every hour for maintenance falling due and
@@ -258,6 +334,9 @@ type scheduleView struct {
 	ItemName    string `json:"item_name,omitempty"`
 	AssetTag    string `json:"asset_tag,omitempty"`
 	PrinterName string `json:"printer_name,omitempty"`
+	// Gone: the item was deleted or the printer is no longer configured.
+	// Nobody is reminded about it; staff can delete it.
+	Gone bool `json:"gone,omitempty"`
 }
 
 type maintRecordView struct {
@@ -333,9 +412,12 @@ func registerMaintenanceRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin g
 		for _, s := range schedules {
 			v := scheduleView{MaintenanceSchedule: s, Status: scheduleStatus(s, now)}
 			if s.ItemID != nil {
-				v.ItemName, v.AssetTag = items[*s.ItemID].Name, tag(items[*s.ItemID])
+				it, ok := items[*s.ItemID]
+				v.ItemName, v.AssetTag = it.Name, tag(it)
+				v.Gone = !ok || it.DeletedAt.Valid
 			} else if s.PrinterID != nil {
 				v.PrinterName = names[*s.PrinterID]
+				v.Gone = printers != nil && !printers.Has(*s.PrinterID)
 			}
 			tasks[s.ID] = s.Task
 			sv = append(sv, v)
@@ -557,6 +639,8 @@ func registerMaintenanceRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin g
 				rec.ScheduleID = &s.ID
 				// An older record logged late doesn't pull the due date back.
 				if s.LastDoneOn == nil || !done.Before(*s.LastDoneOn) {
+					prevDue := s.NextDueOn
+					rec.PrevLastDoneOn, rec.PrevNextDueOn = s.LastDoneOn, &prevDue
 					if err := tx.Model(&MaintenanceSchedule{}).Where("id = ?", s.ID).Updates(map[string]interface{}{
 						"last_done_on": done, "next_due_on": nextDue(done, s.IntervalValue, s.IntervalUnit), "notified_at": nil,
 					}).Error; err != nil {
@@ -607,15 +691,30 @@ func registerMaintenanceRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin g
 		c.JSON(200, gin.H{"message": "Saved", "record": rec})
 	})
 
-	// A record entered by mistake. Its item history line stays.
+	// A record entered by mistake. Its item history line stays. If it moved
+	// a schedule on, the schedule's dates go back.
 	staff.DELETE("/records/:id", func(c *gin.Context) {
-		res := db.Where("id = ?", c.Param("id")).Delete(&MaintenanceRecord{})
-		if res.Error != nil {
-			c.JSON(500, gin.H{"error": "Could not delete. Please try again."})
+		err := db.Transaction(func(tx *gorm.DB) error {
+			var rec MaintenanceRecord
+			if err := tx.First(&rec, "id = ?", c.Param("id")).Error; err != nil {
+				return err
+			}
+			res := tx.Where("id = ?", rec.ID).Delete(&MaintenanceRecord{})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
+			}
+			return restoreScheduleAfterDelete(tx, rec)
+		})
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(404, gin.H{"error": "Record not found"})
 			return
 		}
-		if res.RowsAffected == 0 {
-			c.JSON(404, gin.H{"error": "Record not found"})
+		if err != nil {
+			log.Printf("delete maintenance record: %v", err)
+			c.JSON(500, gin.H{"error": "Could not delete. Please try again."})
 			return
 		}
 		c.JSON(200, gin.H{"message": "Record deleted"})

@@ -172,7 +172,7 @@
     }
 
     async function saveRevoke() {
-        if (await send('POST', `/api/training/records/${revoking.ID}/revoke`, { reason: revokeReason }, 'Record revoked')) revokeOpen = false;
+        if (await send('POST', `/api/training/records/${revoking.ID}/revoke`, { reason: revokeReason }, 'Training revoked')) revokeOpen = false;
     }
 
     // --- Requirements ---
@@ -356,7 +356,8 @@
                         <div class="card-body">
                             <p class="text-secondary">People without the training are turned away when they book, send a print or borrow. Staff who run that area are not.</p>
                             <div class="mb-3">
-                                <label class="form-label" for="req-printing">Sending and starting 3D prints</label>
+                                <label class="form-label" for="req-printing">Sending 3D prints</label>
+                                <div class="form-hint mt-n1 mb-2">Checked when a print is sent from this site. Printer admins don't need it, and starting a print on the printer's own screen isn't checked.</div>
                                 <select id="req-printing" class="form-select" value={reqs.print_training_id ?? ''} on:change={(e) => setRequirement('/api/training/requirements/printing', e)} disabled={busy}>
                                     <option value="">No training needed</option>
                                     {#each trainings as t (t.ID)}<option value={t.ID}>{t.name}</option>{/each}
@@ -458,17 +459,20 @@
     </svelte:fragment>
 </Modal>
 
-<Modal bind:open={revokeOpen} title="Revoke a Training Record" tone="danger" role="alertdialog">
+<Modal bind:open={revokeOpen} title="Revoke This Training" tone="danger" role="alertdialog">
     {#if revoking}
         <form id="training-revoke" on:submit|preventDefault={saveRevoke}>
-            <p>{revoking.user_name} will no longer count as trained on '{revoking.training_name}'. They'll be told.</p>
+            <p>
+                {revoking.user_name} will no longer count as trained on '{revoking.training_name}': every record they have for it is revoked,
+                not just this one. They'll be told, and the booking managers are told about any upcoming bookings that need it.
+            </p>
             <label class="form-label" for="rev-reason">Reason <span class="text-secondary fw-normal">(optional)</span></label>
             <input id="rev-reason" class="form-control" maxlength="300" bind:value={revokeReason} />
         </form>
     {/if}
     <svelte:fragment slot="footer" let:close>
         <button class="btn me-auto" type="button" on:click={close}>Cancel</button>
-        <button class="btn btn-danger" type="submit" form="training-revoke" disabled={busy}>Revoke record</button>
+        <button class="btn btn-danger" type="submit" form="training-revoke" disabled={busy}>Revoke training</button>
     </svelte:fragment>
 </Modal>
 

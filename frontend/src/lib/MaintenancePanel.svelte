@@ -3,7 +3,10 @@
     // recurring tasks and the work done on it. For staff with
     // manage_maintenance; it draws nothing for anyone else.
     //
-    //     <MaintenancePanel itemId={item.id} on:change={reloadItem} />
+    //     <MaintenancePanel itemId={item.ID} on:change={reloadItem} />
+    //
+    // On the item page it is mounted through lib/items/MaintenanceCard.svelte
+    // (registered in lib/items/sections.js).
     //     <MaintenancePanel printerId="p1s-1" />
     //
     // `change` fires after the item's status changes, so the page can reload.
@@ -49,7 +52,8 @@
 
     onMount(() => {
         user = getUser();
-        if (allowed) load();
+        // `allowed` is reactive and not updated yet here, so ask directly.
+        if (can(user, 'manage_maintenance')) load();
     });
 
     // Reload when the page passes a different item or printer.
@@ -160,7 +164,8 @@
     }
 
     async function deleteRecord(record) {
-        if (!confirm(`Delete this ${kindLabel(record.kind).toLowerCase()} record from ${shortDate(record.done_on)}?`)) return;
+        const note = record.schedule_id ? ' If it moved a schedule on, the schedule goes back to its earlier due date.' : '';
+        if (!confirm(`Delete this ${kindLabel(record.kind).toLowerCase()} record from ${shortDate(record.done_on)}?${note}`)) return;
         await send('DELETE', `/api/maintenance/records/${record.ID}`, null, 'Record deleted');
     }
 </script>
