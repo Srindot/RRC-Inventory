@@ -71,21 +71,25 @@ func unitOf(n int, unit string) string {
 	return fmt.Sprintf("%d %s", n, unit)
 }
 
-// rupees formats paise as "₹1234.50".
-var errNotConsumable = httpError{404, "That consumable no longer exists", nil}
+var (
+	errNoConsumable  = httpError{404, "That consumable no longer exists.", nil}
+	errNotConsumable = httpError{400, "That item is not a consumable.", nil}
+)
 
 // changeStock locks a consumable's row, works out its new level with
 // next(current), saves it and logs it as kind with detail. It runs inside tx;
 // the caller commits. alert is true when the item has just become low on
 // stock and nobody has been told yet: call sendStockAlert after the commit.
 func changeStock(tx *gorm.DB, itemID uint, actor eventActor, kind string, next func(Item) (int, string, error)) (item Item, alert bool, err error) {
-	err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-		Where("id = ? AND kind = ?", itemID, ItemKindConsumable).First(&item).Error
+	err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", itemID).First(&item).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return item, false, errNotConsumable
+		return item, false, errNoConsumable
 	}
 	if err != nil {
 		return item, false, err
+	}
+	if item.Kind != ItemKindConsumable {
+		return item, false, errNotConsumable
 	}
 	level, detail, err := next(item)
 	if err != nil {
@@ -129,6 +133,83 @@ func sendStockAlert(db *gorm.DB, item Item) {
 		"/consumables?view=reorder")
 }
 
+// takeBlock is why me may not take some of item right now, or nil: the
+// same rules as borrowing. Someone with an overdue loan or a booking pause
+// is refused, as are retired and out-of-service items and items that need
+// a training they don't hold (inventory managers bypass the training).
+func takeBlock(tx *gorm.DB, me authUser, item Item, now time.Time) error {
+	switch item.Status {
+	case ItemRetired:
+		return httpError{409, item.Name + " has been retired and can't be taken.", nil}
+	case ItemOutOfService:
+		return httpError{409, item.Name + " is out of service and can't be taken until it is sorted out.", nil}
+	}
+	if reason := userBlock(tx, me.ID, now); reason != "" {
+		return httpError{403, reason, nil}
+	}
+	if err := trainingGate(tx, me, item.RequiresTrainingID, PermManageInventory); err != nil {
+		var tr *TrainingRequiredError
+		if errors.As(err, &tr) {
+			return httpError{403, tr.For("take " + item.Name), nil}
+		}
+		return err
+	}
+	return nil
+}
+
+// mergeConsumableStock carries from's stock over to into when two items are
+// merged: into's level goes up by from's, from's goes to 0, both are logged
+// ("merged") and the low-stock alerts follow. from's lines in open
+// stock-takes move to into (or are dropped where into already has a line).
+// Equipment has no stock, so merging equipment only moves the stock-take
+// lines; merging a consumable with stock into equipment is refused. Run it
+// in the merge's transaction before from is deleted; if alert is true, call
+// sendStockAlert(db, into) after the commit.
+func mergeConsumableStock(tx *gorm.DB, from, into Item, actor eventActor) (alert bool, err error) {
+	if from.ID == into.ID {
+		return false, nil
+	}
+	// Lock both rows in id order, as stock-take apply does.
+	var locked []Item
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id IN ?", []uint{from.ID, into.ID}).Order("id").Find(&locked).Error; err != nil {
+		return false, err
+	}
+	for _, it := range locked {
+		if it.ID == from.ID {
+			from = it
+		} else {
+			into = it
+		}
+	}
+	if err := moveStockTakeLines(tx, from.ID, into.ID); err != nil {
+		return false, err
+	}
+	if from.Kind != ItemKindConsumable || from.StockLevel == 0 {
+		return false, tx.Session(&gorm.Session{NewDB: true}).Where("item_id = ?", from.ID).Delete(&StockAlert{}).Error
+	}
+	if into.Kind != ItemKindConsumable {
+		return false, httpError{400, fmt.Sprintf("%s is a consumable with stock; merge it into another consumable.", from.Name), nil}
+	}
+	n := from.StockLevel
+	if err := tx.Model(&Item{}).Where("id = ?", from.ID).Update("stock_level", 0).Error; err != nil {
+		return false, err
+	}
+	if err := logItemEvent(tx, from.ID, actor, EventMerged, fmt.Sprintf("%s moved to %s in a merge", unitOf(n, from.Unit), into.Name), -n); err != nil {
+		return false, err
+	}
+	into.StockLevel += n
+	if err := tx.Model(&Item{}).Where("id = ?", into.ID).Update("stock_level", into.StockLevel).Error; err != nil {
+		return false, err
+	}
+	if err := logItemEvent(tx, into.ID, actor, EventMerged, fmt.Sprintf("%s added from %s in a merge", unitOf(n, into.Unit), from.Name), n); err != nil {
+		return false, err
+	}
+	if err := tx.Session(&gorm.Session{NewDB: true}).Where("item_id = ?", from.ID).Delete(&StockAlert{}).Error; err != nil {
+		return false, err
+	}
+	return updateStockAlert(tx, into)
+}
+
 // --- THE REORDER LIST ---
 
 // lowStockItems lists the consumables at or below their reorder level
@@ -147,8 +228,11 @@ func suggestedReorder(item Item) int {
 	return max(2*item.ReorderLevel-item.StockLevel, 1)
 }
 
+// consumableView is a consumable as the pages show it. It carries "id" as
+// well as the embedded model's "ID", so pages can use item.id.
 type consumableView struct {
 	Item
+	ID           uint   `json:"id"`
 	LocationPath string `json:"location_path"`
 	StockStatus  string `json:"stock_status"`
 }
@@ -166,7 +250,7 @@ func consumableViews(db *gorm.DB, items []Item) []consumableView {
 	}
 	out := make([]consumableView, 0, len(items))
 	for _, it := range items {
-		v := consumableView{Item: it, StockStatus: stockStatus(it.StockLevel, it.ReorderLevel)}
+		v := consumableView{Item: it, ID: it.ID, StockStatus: stockStatus(it.StockLevel, it.ReorderLevel)}
 		if it.LocationID != nil {
 			v.LocationPath = paths[*it.LocationID]
 		}
@@ -259,7 +343,7 @@ func registerStockRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.Han
 	user.GET("/consumables", func(c *gin.Context) {
 		var items []Item
 		if err := db.Where("kind = ?", ItemKindConsumable).Order("name").Find(&items).Error; err != nil {
-			c.JSON(500, gin.H{"error": "Could not load the consumables."})
+			c.JSON(500, gin.H{"error": "Could not load the consumables. Please try again."})
 			return
 		}
 		c.JSON(200, consumableViews(db, items))
@@ -315,6 +399,9 @@ func registerStockRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.Han
 		var alert bool
 		err = db.Transaction(func(tx *gorm.DB) error {
 			item, alert, err = changeStock(tx, id, actorFor(me), EventTaken, func(it Item) (int, string, error) {
+				if err := takeBlock(tx, me, it, time.Now()); err != nil {
+					return 0, "", err
+				}
 				detail := fmt.Sprintf("%s took %s%s", me.Name, unitOf(req.Quantity, it.Unit), forThread)
 				if purpose != "" {
 					detail += ": " + purpose
@@ -452,7 +539,7 @@ func registerStockRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.Han
 	user.GET("/consumables/reorder", manage, func(c *gin.Context) {
 		rows, err := reorderRows(db)
 		if err != nil {
-			c.JSON(500, gin.H{"error": "Could not load the reorder list."})
+			c.JSON(500, gin.H{"error": "Could not load the reorder list. Please try again."})
 			return
 		}
 		c.JSON(200, rows)

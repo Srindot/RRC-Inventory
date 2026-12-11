@@ -18,14 +18,17 @@
 //
 // Add one import and one entry per feature, nothing else.
 
+import MaintenanceCard from './MaintenanceCard.svelte';
+import TrainingFact from './TrainingFact.svelte';
+
 /** @type {{ key: string, component: any, column: 'main' | 'side', order?: number }[]} */
 export const ITEM_CARDS = [
-    // Maintenance team: { key: 'maintenance', component: MaintenanceCard, column: 'main', order: 15 },
+    { key: 'maintenance', component: MaintenanceCard, column: 'main', order: 15 }
 ];
 
 /** @type {{ key: string, component: any, order?: number }[]} */
 export const ITEM_FACTS = [
-    // Training team: { key: 'training', component: RequiresTrainingFact, order: 10 },
+    { key: 'training', component: TrainingFact, order: 10 }
 ];
 
 /** Cards for one column, in order. */

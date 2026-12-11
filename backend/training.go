@@ -8,7 +8,9 @@ package main
 // things can require a training, checked on the server:
 //
 //   - booking a lab resource (Resource.RequiredTrainingID, bookings.go)
-//   - sending or starting a 3D print (the "print_training_id" setting)
+//   - sending a 3D print to a printer (the "print_training_id" setting;
+//     starting a print on the printer's own screen is not gated, and printer
+//     admins, who start prints from the site, bypass it)
 //   - borrowing an item (Item.RequiresTrainingID, inventory.go)
 //
 // Staff who run the area (its manage permission) and training managers are
@@ -85,18 +87,35 @@ const (
 
 // --- RULES ---
 
-// trainingExpiry is when a completion on completed stops counting.
+// addMonths is t moved by n months, kept in the month it lands in: 31 Aug
+// plus 6 months is 28 Feb (or 29), not 3 Mar as time.AddDate would give.
+func addMonths(t time.Time, n int) time.Time {
+	y, m, d := t.Date()
+	h, mi, sec := t.Clock()
+	last := time.Date(y, m+time.Month(n)+1, 0, 0, 0, 0, 0, t.Location()).Day()
+	return time.Date(y, m+time.Month(n), min(d, last), h, mi, sec, t.Nanosecond(), t.Location())
+}
+
+// trainingExpiry is the last day a completion on completed counts. The
+// record is valid through the whole of that day (see trainingEnds), so
+// "valid until 8 Dec" means 8 Dec is still fine.
 func trainingExpiry(t Training, completed time.Time) *time.Time {
 	if t.ValidityMonths <= 0 {
 		return nil
 	}
-	e := completed.AddDate(0, t.ValidityMonths, 0)
+	e := addMonths(completed, t.ValidityMonths)
 	return &e
+}
+
+// trainingEnds is the moment a record with this expiry date stops counting:
+// midnight at the end of the expiry day, in the lab's timezone.
+func trainingEnds(expires time.Time) time.Time {
+	return dayStart(expires).AddDate(0, 0, 1)
 }
 
 // recordValid: not revoked and not expired at now.
 func recordValid(r TrainingRecord, now time.Time) bool {
-	return r.RevokedAt == nil && (r.ExpiresAt == nil || now.Before(*r.ExpiresAt))
+	return r.RevokedAt == nil && (r.ExpiresAt == nil || now.Before(trainingEnds(*r.ExpiresAt)))
 }
 
 // trainingStatus is a person's standing on a training from their best record
@@ -107,9 +126,9 @@ func trainingStatus(r *TrainingRecord, now time.Time) string {
 		return TrainingNotDone
 	case r.ExpiresAt == nil:
 		return TrainingCurrent
-	case !now.Before(*r.ExpiresAt):
+	case !now.Before(trainingEnds(*r.ExpiresAt)):
 		return TrainingExpired
-	case r.ExpiresAt.Sub(now) <= trainingExpiringWindow:
+	case trainingEnds(*r.ExpiresAt).Sub(now) <= trainingExpiringWindow:
 		return TrainingExpiring
 	}
 	return TrainingCurrent
@@ -149,7 +168,7 @@ func bestRecords(records []TrainingRecord) map[userTraining]TrainingRecord {
 // message names the training; For words it for the action being refused.
 type TrainingRequiredError struct {
 	Training  string
-	ExpiredOn *time.Time // set when they had it and it lapsed
+	ExpiredOn *time.Time // the last valid day, set when they had it and it lapsed
 }
 
 func (e *TrainingRequiredError) Error() string { return e.For("do this") }
@@ -158,7 +177,7 @@ func (e *TrainingRequiredError) Error() string { return e.For("do this") }
 // "You need the 'Robot safety' training to book this. Ask a staff member."
 func (e *TrainingRequiredError) For(action string) string {
 	if e.ExpiredOn != nil {
-		return fmt.Sprintf("Your '%s' training expired on %s. You need it to %s, so ask a staff member to renew it.",
+		return fmt.Sprintf("Your '%s' training expired at the end of %s. You need it to %s, so ask a staff member to renew it.",
 			e.Training, e.ExpiredOn.Local().Format("2 Jan 2006"), action)
 	}
 	return fmt.Sprintf("You need the '%s' training to %s. Ask a staff member.", e.Training, action)
@@ -222,13 +241,17 @@ func trainingGate(db *gorm.DB, me authUser, trainingID *uint, bypass ...string) 
 }
 
 // anonymousTrainingError is the refusal for someone without an account,
-// whose training can't be looked up.
-func anonymousTrainingError(db *gorm.DB, trainingID uint, action string) string {
+// whose training can't be looked up: "" only when the training has been
+// deleted (it then requires nothing); a database error is returned.
+func anonymousTrainingError(db *gorm.DB, trainingID uint, action string) (string, error) {
 	var t Training
-	if db.First(&t, "id = ?", trainingID).Error != nil {
-		return ""
+	if err := db.First(&t, "id = ?", trainingID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", nil
+		}
+		return "", err
 	}
-	return fmt.Sprintf("You need the '%s' training to %s. Log in so we can check your training record.", t.Name, action)
+	return fmt.Sprintf("You need the '%s' training to %s. Log in so we can check your training record.", t.Name, action), nil
 }
 
 // borrowTrainingCheck is the borrow handler's gate: "" to go ahead, or the
@@ -238,10 +261,7 @@ func borrowTrainingCheck(db *gorm.DB, me authUser, loggedIn bool, item Item) (st
 		return "", nil
 	}
 	if !loggedIn {
-		if msg := anonymousTrainingError(db, *item.RequiresTrainingID, "borrow "+item.Name); msg != "" {
-			return msg, nil
-		}
-		return "", nil
+		return anonymousTrainingError(db, *item.RequiresTrainingID, "borrow "+item.Name)
 	}
 	err := trainingGate(db, me, item.RequiresTrainingID, PermManageInventory)
 	var tr *TrainingRequiredError
@@ -251,8 +271,7 @@ func borrowTrainingCheck(db *gorm.DB, me authUser, loggedIn bool, item Item) (st
 	return "", err
 }
 
-// printTrainingID is the training sending or starting a 3D print needs, or
-// nil for none.
+// printTrainingID is the training sending a 3D print needs, or nil for none.
 func printTrainingID(db *gorm.DB) (*uint, error) {
 	var s TrainingSetting
 	err := db.Where("key = ?", settingPrintTraining).Limit(1).Find(&s).Error
@@ -267,9 +286,10 @@ func printTrainingID(db *gorm.DB) (*uint, error) {
 	return &id, nil
 }
 
-// printTrainingCheck gates sending and starting 3D prints: "" to go ahead,
-// or the reason to refuse (and its HTTP status). Printer managers and
-// training managers bypass it.
+// printTrainingCheck gates sending 3D prints: "" to go ahead, or the reason
+// to refuse (and its HTTP status). Printer managers and training managers
+// bypass it, so in practice it applies only to sending: starting a print
+// from the site already needs manage_printers.
 func printTrainingCheck(db *gorm.DB, me authUser, loggedIn bool, action string) (int, string) {
 	id, err := printTrainingID(db)
 	if err != nil {
@@ -280,7 +300,12 @@ func printTrainingCheck(db *gorm.DB, me authUser, loggedIn bool, action string) 
 		return 0, ""
 	}
 	if !loggedIn {
-		if msg := anonymousTrainingError(db, *id, action); msg != "" {
+		msg, err := anonymousTrainingError(db, *id, action)
+		if err != nil {
+			log.Printf("print training check: %v", err)
+			return 500, "Could not check your training records. Please try again."
+		}
+		if msg != "" {
 			return 403, msg
 		}
 		return 0, ""
@@ -299,19 +324,28 @@ func printTrainingCheck(db *gorm.DB, me authUser, loggedIn bool, action string) 
 // --- REMINDERS ---
 
 // sendTrainingReminders tells people once, 14 days ahead, that a training
-// is about to expire, unless they have already renewed it.
+// is about to expire, unless they have already renewed it. Bookings they
+// hold after that day for something that needs the training are counted in
+// the notice, and listed for the booking managers.
 func sendTrainingReminders(db *gorm.DB, now time.Time) {
 	var due []TrainingRecord
-	db.Where("revoked_at IS NULL AND expiry_reminder_sent = ? AND expires_at IS NOT NULL AND expires_at > ? AND expires_at <= ?",
-		false, now, now.Add(trainingReminderBefore)).Find(&due)
+	db.Where("revoked_at IS NULL AND expiry_reminder_sent = ? AND expires_at IS NOT NULL AND expires_at >= ? AND expires_at <= ?",
+		false, dayStart(now), now.Add(trainingReminderBefore)).Find(&due)
 	for _, r := range due {
 		var renewed int64
 		db.Model(&TrainingRecord{}).Where("user_id = ? AND training_id = ? AND id <> ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
 			r.UserID, r.TrainingID, r.ID, *r.ExpiresAt).Count(&renewed)
 		var t Training
 		if renewed == 0 && db.First(&t, "id = ?", r.TrainingID).Error == nil {
-			notify(db, []uint{r.UserID}, fmt.Sprintf("Your '%s' training expires on %s. Ask a staff member to renew it.",
-				t.Name, r.ExpiresAt.Local().Format("2 Jan 2006")), "/training")
+			text := fmt.Sprintf("Your '%s' training expires on %s. Ask a staff member to renew it.",
+				t.Name, r.ExpiresAt.Local().Format("2 Jan 2006"))
+			if after := gatedBookings(db, r.UserID, t.ID, trainingEnds(*r.ExpiresAt)); len(after) > 0 {
+				text += fmt.Sprintf(" You have %s after that day that need it.", plural(int64(len(after)), "booking"))
+				var u User
+				db.Unscoped().First(&u, "id = ?", r.UserID)
+				tellBookingManagers(db, fmt.Sprintf("%s's '%s' training expires on %s", u.Name, t.Name, r.ExpiresAt.Local().Format("2 Jan 2006")), after)
+			}
+			notify(db, []uint{r.UserID}, text, "/training")
 		}
 		db.Model(&TrainingRecord{}).Where("id = ?", r.ID).Update("expiry_reminder_sent", true)
 	}
@@ -602,6 +636,10 @@ func registerTrainingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.
 		c.JSON(200, gin.H{"message": fmt.Sprintf("Recorded for %s", plural(int64(len(users)), "person")), "count": len(users)})
 	})
 
+	// Revoking takes the training away from the person: every record they
+	// hold for it is revoked, not just this one, so another record can't keep
+	// them trained. Their upcoming bookings that need it are listed for the
+	// booking managers and in the reply.
 	manage.POST("/training/records/:id/revoke", func(c *gin.Context) {
 		var req struct {
 			Reason string `json:"reason"`
@@ -623,21 +661,36 @@ func registerTrainingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.
 		}
 		now := time.Now()
 		me := currentUser(c)
-		res := db.Model(&TrainingRecord{}).Where("id = ? AND revoked_at IS NULL", r.ID).
+		res := db.Model(&TrainingRecord{}).Where("user_id = ? AND training_id = ? AND revoked_at IS NULL", r.UserID, r.TrainingID).
 			Updates(map[string]interface{}{"revoked_at": now, "revoked_by": me.Name, "revoke_reason": reason})
 		if res.Error != nil {
 			c.JSON(500, gin.H{"error": "Could not save. Please try again."})
 			return
 		}
 		var t Training
+		affected := []gin.H{}
 		if db.Unscoped().First(&t, "id = ?", r.TrainingID).Error == nil {
-			text := fmt.Sprintf("Your '%s' training record was revoked by %s.", t.Name, me.Name)
+			text := fmt.Sprintf("Your '%s' training was revoked by %s.", t.Name, me.Name)
 			if reason != "" {
 				text += " Reason: " + reason
 			}
+			bookings := gatedBookings(db, r.UserID, t.ID, now)
+			if len(bookings) > 0 {
+				text += fmt.Sprintf(" You have %s that need it. A staff member will be in touch.", plural(int64(len(bookings)), "upcoming booking"))
+				var u User
+				db.Unscoped().First(&u, "id = ?", r.UserID)
+				tellBookingManagers(db, fmt.Sprintf("%s's '%s' training was revoked", u.Name, t.Name), bookings)
+			}
 			notify(db, []uint{r.UserID}, text, "/training")
+			for _, b := range bookings {
+				affected = append(affected, gin.H{"id": b.ID, "resource_id": b.ResourceID, "start_time": b.StartTime, "status": b.Status})
+			}
 		}
-		c.JSON(200, gin.H{"message": "Record revoked"})
+		msg := "Training revoked"
+		if len(affected) > 0 {
+			msg = fmt.Sprintf("Training revoked. They have %s that need it; the booking managers have been told.", plural(int64(len(affected)), "upcoming booking"))
+		}
+		c.JSON(200, gin.H{"message": msg, "revoked": res.RowsAffected, "affected_bookings": affected})
 	})
 
 	manage.GET("/training/export.csv", func(c *gin.Context) {
@@ -857,7 +910,7 @@ func trainingUnlocks(db *gorm.DB) map[uint][]string {
 		out[*r.RequiredTrainingID] = append(out[*r.RequiredTrainingID], what)
 	}
 	if id, err := printTrainingID(db); err == nil && id != nil {
-		out[*id] = append(out[*id], "Sending and starting 3D prints")
+		out[*id] = append(out[*id], "Sending 3D prints")
 	}
 	var items []Item
 	db.Where("requires_training_id IS NOT NULL").Order("name").Find(&items)
@@ -865,6 +918,57 @@ func trainingUnlocks(db *gorm.DB) map[uint][]string {
 		out[*it.RequiresTrainingID] = append(out[*it.RequiresTrainingID], "Borrowing "+it.Name)
 	}
 	return out
+}
+
+// carryTrainingRequirement keeps a training requirement when from is merged
+// into into: if into needs no training and from did, into now needs from's
+// (logged on into). Run it in the merge's transaction.
+func carryTrainingRequirement(tx *gorm.DB, from, into Item, actor eventActor) error {
+	if from.RequiresTrainingID == nil || into.RequiresTrainingID != nil || from.ID == into.ID {
+		return nil
+	}
+	var t Training
+	if err := tx.First(&t, "id = ?", *from.RequiresTrainingID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	if err := tx.Model(&Item{}).Where("id = ?", into.ID).Update("requires_training_id", t.ID).Error; err != nil {
+		return err
+	}
+	return logItemEvent(tx, into.ID, actor, EventEdited, fmt.Sprintf("Needs the '%s' training to borrow (from %s, merged into it)", t.Name, from.Name), 0)
+}
+
+// gatedBookings are userID's bookings starting after from, approved or still
+// waiting, of resources that need trainingID.
+func gatedBookings(db *gorm.DB, userID, trainingID uint, from time.Time) []Booking {
+	var out []Booking
+	db.Joins("JOIN resources ON resources.id = bookings.resource_id AND resources.deleted_at IS NULL").
+		Where("bookings.user_id = ? AND resources.required_training_id = ? AND bookings.start_time > ? AND bookings.status IN ?",
+			userID, trainingID, from, []string{BookingApproved, BookingPending}).
+		Order("bookings.start_time").Find(&out)
+	return out
+}
+
+// tellBookingManagers lists bookings that need a staff member's attention
+// after what happened ("Asha's 'Robot safety' training was revoked").
+func tellBookingManagers(db *gorm.DB, what string, bookings []Booking) {
+	if len(bookings) == 0 {
+		return
+	}
+	names := map[uint]string{}
+	parts := make([]string, 0, len(bookings))
+	for _, b := range bookings {
+		if _, ok := names[b.ResourceID]; !ok {
+			var res Resource
+			db.Unscoped().First(&res, "id = ?", b.ResourceID)
+			names[b.ResourceID] = res.Name
+		}
+		parts = append(parts, fmt.Sprintf("%s on %s", names[b.ResourceID], b.StartTime.Local().Format("Mon 2 Jan 15:04")))
+	}
+	notify(db, usersWithPerm(db, PermManageBookings),
+		fmt.Sprintf("%s. These bookings need it: %s.", what, strings.Join(parts, "; ")), "/admin")
 }
 
 func uniqueUints(ids []uint) []uint {

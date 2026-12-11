@@ -3,6 +3,8 @@
     // managers) restocking, writing off, correcting counts and the reorder
     // list. The server checks every permission; the page only hides buttons.
     import { onMount } from 'svelte';
+    import { goto } from '$app/navigation';
+    import { page } from '$app/stores';
     import { api, can, getUser, loginUrl, refreshUser } from '$lib/auth.js';
     import { toast } from '$lib/toast.js';
     import PageHeader from '$lib/ui/PageHeader.svelte';
@@ -22,7 +24,6 @@
     let loaded = false;
     let loadError = '';
 
-    let view = 'all'; // all, reorder
     let query = '';
     let stockFilter = 'all'; // all, in_stock, low_stock, out_of_stock
     let locationFilter = '';
@@ -30,6 +31,8 @@
 
     $: staff = can(user, 'manage_inventory');
     $: canTake = can(user, 'borrow_items');
+    // all or reorder, from ?view= so the back button and links work
+    $: view = staff && $page.url.searchParams.get('view') === 'reorder' ? 'reorder' : 'all';
 
     onMount(async () => {
         user = getUser();
@@ -38,8 +41,6 @@
             location.href = loginUrl();
             return;
         }
-        const params = new URLSearchParams(location.search);
-        if (params.get('view') === 'reorder' && can(user, 'manage_inventory')) view = 'reorder';
         load();
         api('/api/threads')
             .then((r) => (r.ok ? r.json() : []))
@@ -64,11 +65,10 @@
     }
 
     function setView(v) {
-        view = v;
-        const url = new URL(location.href);
+        const url = new URL($page.url);
         if (v === 'reorder') url.searchParams.set('view', 'reorder');
         else url.searchParams.delete('view');
-        history.replaceState(history.state, '', url);
+        goto(url.pathname + url.search, { keepFocus: true, noScroll: true });
     }
 
     const amount = (n, unit) => (unit ? `${n} ${unit}` : `${n}`);
@@ -218,7 +218,10 @@
             </div>
         </div>
         {#if !reorder.length}
-            <EmptyState icon={IconChecks} title="Nothing needs reordering" subtitle="Every consumable with a reorder level is above it." />
+            <EmptyState icon={IconChecks} title="Nothing needs reordering">
+                Every consumable with a reorder level is above it. Set an item's reorder level when you edit it on the
+                <a href="/items?kind=consumable">Inventory</a> page.
+            </EmptyState>
         {:else}
             <div class="table-responsive">
                 <table class="table table-vcenter card-table">
@@ -294,7 +297,14 @@
         {#if !loaded}
             <div class="card-body text-secondary">Loading…</div>
         {:else if !items.length}
-            <EmptyState icon={IconBasket} title="No consumables yet" subtitle="Inventory managers add consumables in the catalogue." />
+            {#if staff}
+                <EmptyState icon={IconBasket} title="No consumables yet">
+                    Add one on the <a href="/items">Inventory</a> page with the kind Consumable, a unit and a reorder level.
+                    <a slot="action" class="btn btn-primary" href="/items">Go to Inventory</a>
+                </EmptyState>
+            {:else}
+                <EmptyState icon={IconBasket} title="No consumables yet" subtitle="The inventory managers haven't added any consumables yet." />
+            {/if}
         {:else if !shown.length}
             <EmptyState icon={IconSearch} title="No consumables found" subtitle="Try different search terms or clear the filters." />
         {:else}

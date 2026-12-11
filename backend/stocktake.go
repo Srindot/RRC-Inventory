@@ -7,17 +7,25 @@ package main
 // elsewhere adds an "unexpected" line. Progress is saved line by line, so a
 // stock-take started on a laptop can be finished on a phone.
 //
-// Applying it, once, in one transaction:
-//   - consumable counts become the stock level (logged as "counted"). Takes
-//     and restocks made after an item was counted are kept: the level moves
-//     by counted - (level when counted).
+// Applying it, once, in one transaction (item rows locked in id order):
+//   - consumable counts become the stock level (logged as "counted"). Takes,
+//     restocks, write-offs and merges made after an item was counted are
+//     added on top: the level is counted + the changes since. A "set the
+//     count" made since is overruled by the stock-take's own count.
 //   - unexpected items the counter chose are moved here ("moved").
 //   - missing equipment the counter chose is flagged the way a custodian's
 //     "can't find it" is: MissingReportedAt, a "missing" event and the issue
-//     line on the item.
+//     line on the item. Equipment with a loan open is never flagged.
+//   - equipment found again loses its missing flag and the issue an earlier
+//     stock-take left on it.
 //
 // Equipment that is out on loan is not expected on the shelf: availability
-// comes from open loans (inventory.go), as everywhere else.
+// comes from open loans (inventory.go), as everywhere else. Loans are looked
+// up again when the stock-take is shown and applied, so something borrowed
+// after it started is "on loan", not missing.
+//
+// Two open stock-takes never overlap: a location can't be counted while a
+// stock-take of a place above or below it is open.
 
 import (
 	"errors"
@@ -36,6 +44,14 @@ const (
 	StockTakeApplied   = "applied"
 	StockTakeCancelled = "cancelled"
 )
+
+// stockTakeIssuePrefix starts the issue a stock-take leaves on equipment it
+// could not find; finding the item again clears it.
+const stockTakeIssuePrefix = "Not found in stock-take"
+
+// stockTakeLockKey serialises starting stock-takes, so two overlapping ones
+// can't both start.
+const stockTakeLockKey int64 = 0x5354_4f43_4b54 // "STOCKT"
 
 // StockTake is one count of a location.
 type StockTake struct {
@@ -130,8 +146,9 @@ func newStockTakeLine(takeID uint, it Item, out int) StockTakeLine {
 }
 
 // lineState is what the page shows for a line: found, pending (expected and
-// not found yet), on_loan (expected but out, so not on the shelf),
-// unexpected (found here, belongs elsewhere), or, once applied, missing.
+// not found, or not found when it was applied), on_loan (expected but out,
+// so not on the shelf), unexpected (found here, belongs elsewhere), or,
+// once applied, missing (flagged as missing when it was applied).
 func lineState(l StockTakeLine, applied bool) string {
 	switch {
 	case !l.Expected:
@@ -140,10 +157,74 @@ func lineState(l StockTakeLine, applied bool) string {
 		return "found"
 	case l.ExpectedQty == 0 && l.OnLoan > 0:
 		return "on_loan"
-	case applied && l.CountedQty == nil:
+	case applied && l.Outcome == "missing":
 		return "missing"
 	}
 	return "pending"
+}
+
+// refreshOnLoan brings the loan figures of equipment lines not found yet up
+// to date, so something borrowed after the stock-take started counts as on
+// loan rather than missing. items holds the lines' items by id.
+func refreshOnLoan(db *gorm.DB, lines []StockTakeLine, items map[uint]Item) {
+	var ids []uint
+	for _, l := range lines {
+		if it, ok := items[l.ItemID]; ok && l.Expected && !l.Found && it.Kind != ItemKindConsumable {
+			ids = append(ids, l.ItemID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	out := onLoan(db, ids)
+	for i := range lines {
+		l := &lines[i]
+		it, ok := items[l.ItemID]
+		if !ok || !l.Expected || l.Found || it.Kind == ItemKindConsumable {
+			continue
+		}
+		fresh := newStockTakeLine(l.StockTakeID, it, out[l.ItemID])
+		l.OnLoan, l.ExpectedQty = fresh.OnLoan, fresh.ExpectedQty
+	}
+}
+
+// stockChangesSince is the total change to an item's stock from takes,
+// restocks, write-offs and merges after since. Counts ("counted") are left
+// out: they set the level rather than move it.
+func stockChangesSince(tx *gorm.DB, itemID uint, since time.Time) (int, error) {
+	var total int
+	err := tx.Model(&ItemEvent{}).Select("COALESCE(SUM(quantity_delta), 0)").
+		Where("item_id = ? AND created_at > ? AND kind IN ?", itemID, since,
+			[]string{EventTaken, EventRestocked, EventWrittenOff, EventMerged}).Scan(&total).Error
+	return total, err
+}
+
+// moveStockTakeLines moves an item's lines in open stock-takes to another
+// item, for merges; where into already has a line in that stock-take, from's
+// line is dropped. Finished stock-takes keep their lines as they were.
+func moveStockTakeLines(tx *gorm.DB, from, into uint) error {
+	s := tx.Session(&gorm.Session{NewDB: true})
+	var lines []StockTakeLine
+	open := s.Model(&StockTake{}).Select("id").Where("status = ?", StockTakeOpen)
+	if err := s.Where("item_id = ? AND stock_take_id IN (?)", from, open).Find(&lines).Error; err != nil {
+		return err
+	}
+	for _, l := range lines {
+		var n int64
+		if err := s.Model(&StockTakeLine{}).Where("stock_take_id = ? AND item_id = ?", l.StockTakeID, into).Count(&n).Error; err != nil {
+			return err
+		}
+		var err error
+		if n > 0 {
+			err = s.Delete(&StockTakeLine{}, "id = ?", l.ID).Error
+		} else {
+			err = s.Model(&StockTakeLine{}).Where("id = ?", l.ID).Update("item_id", into).Error
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type stockTakeLineView struct {
@@ -167,6 +248,10 @@ func stockTakeLineViews(db *gorm.DB, take StockTake, lines []StockTakeLine) []st
 	byID := map[uint]Item{}
 	for _, it := range items {
 		byID[it.ID] = it
+	}
+	if take.Status == StockTakeOpen {
+		lines = slices.Clone(lines)
+		refreshOnLoan(db, lines, byID)
 	}
 	paths, _ := locationPaths(db)
 	out := make([]stockTakeLineView, 0, len(lines))
@@ -268,6 +353,9 @@ func registerStockTakeRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin
 		var take StockTake
 		resumed := false
 		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", stockTakeLockKey).Error; err != nil {
+				return err
+			}
 			var loc Location
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&loc, "id = ?", req.LocationID).Error; err != nil {
 				return httpError{404, "That location no longer exists.", nil}
@@ -276,6 +364,30 @@ func registerStockTakeRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin
 				resumed = true
 				return nil
 			}
+			locs, err := locationSubtree(tx, loc.ID)
+			if err != nil {
+				return err
+			}
+			// A stock-take of a place above or below this one is open: the
+			// two would count the same items.
+			var open []StockTake
+			if err := tx.Where("status = ?", StockTakeOpen).Find(&open).Error; err != nil {
+				return err
+			}
+			for _, o := range open {
+				overlaps := slices.Contains(locs, o.LocationID)
+				if !overlaps {
+					above, err := locationSubtree(tx, o.LocationID)
+					if err != nil {
+						return err
+					}
+					overlaps = slices.Contains(above, loc.ID)
+				}
+				if overlaps {
+					return httpError{409, fmt.Sprintf("A stock-take of %s is already in progress and covers some of the same places. Finish or cancel it first.", o.LocationName),
+						gin.H{"open_id": o.ID}}
+				}
+			}
 			path, err := locationPath(tx, loc.ID)
 			if err != nil {
 				return err
@@ -283,10 +395,6 @@ func registerStockTakeRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin
 			uid := me.ID
 			take = StockTake{LocationID: loc.ID, LocationName: path, Status: StockTakeOpen, StartedByID: &uid, StartedBy: me.Name}
 			if err := tx.Create(&take).Error; err != nil {
-				return err
-			}
-			locs, err := locationSubtree(tx, loc.ID)
-			if err != nil {
 				return err
 			}
 			var items []Item
@@ -354,7 +462,7 @@ func registerStockTakeRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin
 		var take StockTake
 		var line StockTakeLine
 		var item Item
-		removed := false
+		removed := false // the item has no line any more: the page drops it
 		err := db.Transaction(func(tx *gorm.DB) error {
 			var err error
 			if take, err = loadOpenTake(tx, id); err != nil {
@@ -375,7 +483,8 @@ func registerStockTakeRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin
 			err = tx.Where("stock_take_id = ? AND item_id = ?", take.ID, item.ID).First(&line).Error
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				if !found {
-					return nil // unticking something never recorded
+					removed = true // unticking something never recorded, or already removed
+					return nil
 				}
 				// Not on the list: it belongs elsewhere (or nowhere yet).
 				line = StockTakeLine{StockTakeID: take.ID, ItemID: item.ID}
@@ -415,7 +524,7 @@ func registerStockTakeRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin
 			replyStockError(c, err, "stock-take scan")
 			return
 		}
-		resp := gin.H{"removed": removed}
+		resp := gin.H{"removed": removed, "item_id": item.ID}
 		if line.ID != 0 && !removed {
 			resp["line"] = stockTakeLineViews(db, take, []StockTakeLine{line})[0]
 		}
@@ -476,16 +585,30 @@ func registerStockTakeRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin
 			if err := tx.Where("stock_take_id = ?", take.ID).Order("id").Find(&lines).Error; err != nil {
 				return err
 			}
+			// Lock every item up front, in id order, so two applies (or an
+			// apply and a merge) can't deadlock on each other's rows.
+			ids := make([]uint, len(lines))
+			for i, l := range lines {
+				ids[i] = l.ItemID
+			}
+			var items []Item
+			if len(ids) > 0 {
+				if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id IN ?", ids).Order("id").Find(&items).Error; err != nil {
+					return err
+				}
+			}
+			byID := map[uint]Item{}
+			for _, it := range items {
+				byID[it.ID] = it
+			}
+			refreshOnLoan(tx, lines, byID)
 			where := fmt.Sprintf("stock-take #%d of %s", take.ID, take.LocationName)
 			now := time.Now()
 			for i := range lines {
 				l := &lines[i]
-				var item Item
-				if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&item, "id = ?", l.ItemID).Error; err != nil {
-					if errors.Is(err, gorm.ErrRecordNotFound) {
-						continue // deleted since
-					}
-					return err
+				item, ok := byID[l.ItemID]
+				if !ok {
+					continue // deleted since
 				}
 				state := lineState(*l, false)
 				switch {
@@ -500,8 +623,15 @@ func registerStockTakeRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin
 				// Consumable counts set the level.
 				if item.Kind == ItemKindConsumable && l.CountedQty != nil {
 					counted := *l.CountedQty
+					since := 0
+					if l.CountedAt != nil {
+						var err error
+						if since, err = stockChangesSince(tx, item.ID, *l.CountedAt); err != nil {
+							return err
+						}
+					}
 					it, alert, err := changeStock(tx, item.ID, actor, EventCounted, func(cur Item) (int, string, error) {
-						level := max(cur.StockLevel+counted-l.StockAtCount, 0)
+						level := max(counted+since, 0)
 						detail := fmt.Sprintf("%s counted %s in %s", me.Name, unitOf(counted, cur.Unit), where)
 						if level != counted {
 							detail += fmt.Sprintf(" (%s since then)", unitOf(level-counted, cur.Unit))
@@ -534,7 +664,9 @@ func registerStockTakeRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin
 						return err
 					}
 					l.Outcome = "moved"
-				case state == "pending" && item.Kind != ItemKindConsumable && missing[item.ID]:
+				case state == "pending" && item.Kind != ItemKindConsumable && missing[item.ID] && l.OnLoan == 0:
+					// (Equipment with a loan open is never flagged: whoever has
+					// it may simply have the rest.)
 					updates := map[string]interface{}{"missing_reported_at": now}
 					if item.Issue == "" {
 						updates["issue"] = "Not found in " + where
@@ -547,22 +679,34 @@ func registerStockTakeRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin
 						return err
 					}
 					l.Outcome = "missing"
-				case state == "found" && item.MissingReportedAt != nil:
+				case state == "found" && (item.MissingReportedAt != nil || strings.HasPrefix(item.Issue, stockTakeIssuePrefix)):
 					// It was reported missing and has turned up.
-					if err := tx.Model(&Item{}).Where("id = ?", item.ID).Update("missing_reported_at", nil).Error; err != nil {
+					updates := map[string]interface{}{"missing_reported_at": nil}
+					clearIssue := strings.HasPrefix(item.Issue, stockTakeIssuePrefix)
+					if clearIssue {
+						updates["issue"], updates["issue_reported_by"] = "", ""
+					}
+					if err := tx.Model(&Item{}).Where("id = ?", item.ID).Updates(updates).Error; err != nil {
 						return err
 					}
-					if err := logItemEvent(tx, item.ID, actor, EventFound, "Found in "+where, 0); err != nil {
-						return err
+					if item.MissingReportedAt != nil {
+						if err := logItemEvent(tx, item.ID, actor, EventFound, "Found in "+where, 0); err != nil {
+							return err
+						}
+					}
+					if clearIssue {
+						if err := logItemEvent(tx, item.ID, actor, EventIssueCleared, "Found in "+where, 0); err != nil {
+							return err
+						}
 					}
 					if l.Outcome == "" {
 						l.Outcome = "found"
 					}
 				}
-				if l.Outcome != "" {
-					if err := tx.Model(l).Update("outcome", l.Outcome).Error; err != nil {
-						return err
-					}
+				if err := tx.Model(&StockTakeLine{}).Where("id = ?", l.ID).Updates(map[string]interface{}{
+					"outcome": l.Outcome, "on_loan": l.OnLoan, "expected_qty": l.ExpectedQty,
+				}).Error; err != nil {
+					return err
 				}
 			}
 			return tx.Model(&take).Updates(map[string]interface{}{
