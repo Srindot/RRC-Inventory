@@ -54,6 +54,8 @@ const (
 	paperSubmitTimeout = 2 * time.Minute
 	paperPollEvery     = 8 * time.Second
 	paperStatusMaxAge  = 10 * time.Second
+	paperPrinterWait   = 15 * time.Second // a waking printer answers slowly
+	paperFirstWait     = 6 * time.Second  // the first check after a restart
 )
 
 // Job states as the site shows them.
@@ -155,9 +157,10 @@ type PaperPrinter struct {
 	// wakeAddr is where wake knocks; empty means the printer's port 80.
 	wakeAddr string
 
-	mu     sync.Mutex
-	status PaperStatus
-	caps   PaperCaps
+	mu         sync.Mutex
+	status     PaperStatus
+	refreshing chan struct{} // closed when the running status read ends
+	caps       PaperCaps
 
 	// updateRow saves changes to a job row; tests replace it
 	updateRow func(job *PaperJob, updates map[string]any)
@@ -194,39 +197,98 @@ func ippURI(httpURL string) string {
 }
 
 // Status reads the printer, cached briefly since every open page polls it.
+//
+// The Brother can take several seconds to answer while it wakes from sleep,
+// so a page never waits for that: a stale status is returned at once while a
+// fresh one is read in the background, and only the very first check waits
+// (briefly; if it is still going the page sees "checking" and polls again).
 func (pp *PaperPrinter) Status(ctx context.Context) PaperStatus {
 	pp.mu.Lock()
 	cached := pp.status
+	fresh := !cached.CheckedAt.IsZero() && time.Since(cached.CheckedAt) < paperStatusMaxAge
+	var done chan struct{}
+	if !fresh {
+		done = pp.startRefresh()
+	}
 	pp.mu.Unlock()
-	if !cached.CheckedAt.IsZero() && time.Since(cached.CheckedAt) < paperStatusMaxAge {
+	if fresh || !cached.CheckedAt.IsZero() {
 		return cached
 	}
+	select {
+	case <-done:
+	case <-time.After(paperFirstWait):
+	case <-ctx.Done():
+	}
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+	if pp.status.CheckedAt.IsZero() {
+		return PaperStatus{Configured: true, Name: pp.cfg.Name, State: "checking",
+			Message: "Checking the printer…", Reasons: []string{}, Inks: []PaperInk{}}
+	}
+	return pp.status
+}
 
+// startRefresh starts one background status read, or returns the one already
+// running. pp.mu must be held.
+func (pp *PaperPrinter) startRefresh() chan struct{} {
+	if pp.refreshing != nil {
+		return pp.refreshing
+	}
+	done := make(chan struct{})
+	pp.refreshing = done
+	go func() {
+		st := pp.readStatus(context.Background())
+		pp.mu.Lock()
+		pp.status, pp.refreshing = st, nil
+		pp.mu.Unlock()
+		close(done)
+	}()
+	return done
+}
+
+// readStatus asks the printer and the CUPS queue, side by side, each with
+// its own time limit: a sleepy printer must not make the queue look broken.
+func (pp *PaperPrinter) readStatus(ctx context.Context) PaperStatus {
 	st := PaperStatus{Configured: true, Name: pp.cfg.Name, State: "offline",
-		Reasons: []string{}, Inks: []PaperInk{}, CheckedAt: time.Now()}
+		Reasons: []string{}, Inks: []PaperInk{}}
 	wanted := []string{"printer-state", "printer-state-reasons", "printer-state-message",
 		"printer-make-and-model", "marker-names", "marker-levels", "marker-colors",
 		"sides-supported", "print-color-mode-supported", "queued-job-count", "printer-is-accepting-jobs"}
 
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
+	var (
+		wg        sync.WaitGroup
+		resp, q   ippResponse
+		err, qerr error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		// The printer itself is the truth about paper, ink and errors.
+		pctx, cancel := context.WithTimeout(ctx, paperPrinterWait)
+		defer cancel()
+		resp, err = ippDo(pctx, pp.client, pp.cfg.PrinterURL, encodeIPPRequest(ippOpGetPrinterAttributes, []ippAttr{
+			ippString(ippTagURI, "printer-uri", ippURI(pp.cfg.PrinterURL)),
+			ippString(ippTagKeyword, "requested-attributes", wanted...),
+		}, nil), nil)
+	}()
+	go func() {
+		defer wg.Done()
+		// The CUPS queue knows how many jobs are waiting and whether it is set up.
+		qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		q, qerr = ippDo(qctx, pp.client, pp.cfg.CupsURL, encodeIPPRequest(ippOpGetPrinterAttributes, []ippAttr{
+			ippString(ippTagURI, "printer-uri", ippURI(pp.cfg.CupsURL)),
+			ippString(ippTagKeyword, "requested-attributes", "queued-job-count", "printer-is-accepting-jobs",
+				"sides-supported", "print-color-mode-supported", "marker-names", "marker-levels", "marker-colors"),
+		}, nil), nil)
+	}()
+	wg.Wait()
 
-	// The printer itself is the truth about paper, ink and errors.
-	resp, err := ippDo(ctx, pp.client, pp.cfg.PrinterURL, encodeIPPRequest(ippOpGetPrinterAttributes, []ippAttr{
-		ippString(ippTagURI, "printer-uri", ippURI(pp.cfg.PrinterURL)),
-		ippString(ippTagKeyword, "requested-attributes", wanted...),
-	}, nil), nil)
 	if err == nil {
 		st.Online = true
 		applyPrinterAttrs(&st, resp)
 	}
-
-	// The CUPS queue knows how many jobs are waiting and whether it is set up.
-	if q, qerr := ippDo(ctx, pp.client, pp.cfg.CupsURL, encodeIPPRequest(ippOpGetPrinterAttributes, []ippAttr{
-		ippString(ippTagURI, "printer-uri", ippURI(pp.cfg.CupsURL)),
-		ippString(ippTagKeyword, "requested-attributes", "queued-job-count", "printer-is-accepting-jobs",
-			"sides-supported", "print-color-mode-supported", "marker-names", "marker-levels", "marker-colors"),
-	}, nil), nil); qerr == nil {
+	if qerr == nil {
 		st.QueueReady = len(q.Attrs["printer-is-accepting-jobs"]) == 0 || q.num("printer-is-accepting-jobs") == 1
 		st.Queued = q.num("queued-job-count")
 		if !st.Online {
@@ -238,10 +300,7 @@ func (pp *PaperPrinter) Status(ctx context.Context) PaperStatus {
 	if !st.Online && pp.wake(ctx) {
 		st.State, st.Message = "asleep", "The printer is waking up. Jobs wait in the queue and print once it's ready."
 	}
-
-	pp.mu.Lock()
-	pp.status = st
-	pp.mu.Unlock()
+	st.CheckedAt = time.Now()
 	return st
 }
 

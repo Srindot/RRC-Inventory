@@ -186,8 +186,8 @@
         loadJobs();
     }
 
-    const STATE_LABEL = { idle: 'Ready', printing: 'Printing', stopped: 'Needs attention', offline: 'Offline', asleep: 'Asleep, waking up' };
-    const STATE_CHIP = { idle: 'bg-green-lt', printing: 'bg-blue-lt', stopped: 'bg-red-lt', offline: 'bg-secondary-lt', asleep: 'bg-yellow-lt' };
+    const STATE_LABEL = { idle: 'Ready', printing: 'Printing', stopped: 'Needs attention', offline: 'Offline', asleep: 'Asleep, waking up', checking: 'Checking' };
+    const STATE_CHIP = { idle: 'bg-green-lt', printing: 'bg-blue-lt', stopped: 'bg-red-lt', offline: 'bg-secondary-lt', asleep: 'bg-yellow-lt', checking: 'bg-secondary-lt' };
 
     // The printer's IPP state keywords, in words
     const REASONS = {

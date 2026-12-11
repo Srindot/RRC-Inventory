@@ -11,7 +11,9 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -791,4 +793,48 @@ func TestPaperStatusAsleepWhenWebAnswers(t *testing.T) {
 			t.Errorf("wake %s: state %q online %v, want %q", tc.wake, st.State, st.Online, tc.want)
 		}
 	}
+}
+
+// A slow (waking) printer never makes a page wait once a status is known:
+// a stale status comes back at once and is refreshed in the background.
+func TestPaperStatusDoesNotWaitForASlowPrinter(t *testing.T) {
+	var slow atomic.Bool
+	fake := &fakeIPP{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slow.Load() && strings.HasSuffix(r.URL.Path, "/ipp/print") {
+			time.Sleep(1500 * time.Millisecond)
+		}
+		fake.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	pp := &PaperPrinter{cfg: PaperConfig{Name: "Brother", CupsURL: srv.URL + "/printers/paper",
+		PrinterURL: srv.URL + "/ipp/print"}, client: srv.Client()}
+	if st := pp.Status(context.Background()); !st.Online {
+		t.Fatalf("first check: %+v", st)
+	}
+	// Make it stale and the printer slow: the answer must still be instant.
+	slow.Store(true)
+	pp.mu.Lock()
+	pp.status.CheckedAt = time.Now().Add(-time.Minute)
+	pp.mu.Unlock()
+	start := time.Now()
+	if st := pp.Status(context.Background()); !st.Online || time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("stale status took %v: %+v", time.Since(start), st)
+	}
+	// The background read finishes with the printer still online, and the
+	// queue answered on its own time limit.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		pp.mu.Lock()
+		st, running := pp.status, pp.refreshing != nil
+		pp.mu.Unlock()
+		if !running && time.Since(st.CheckedAt) < 5*time.Second {
+			if !st.Online || !st.QueueReady {
+				t.Fatalf("refreshed status %+v", st)
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("background refresh never finished")
 }
