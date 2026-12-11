@@ -946,6 +946,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 		registerInventoryRoutes(api, db, sessions, requireLogin)
 		registerThreadRoutes(api, db, requireLogin)
 		registerDashboardRoutes(api, db, requireLogin)
+		registerReportRoutes(api, db, requireLogin)
 		registerCatalogueRoutes(api, db, sessions, requireLogin)
 		registerStockRoutes(api, db, requireLogin) // consumables and stock-takes (stock.go, stocktake.go)
 		registerMaintenanceRoutes(api, db, requireLogin, printers)
