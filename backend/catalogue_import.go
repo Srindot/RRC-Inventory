@@ -219,6 +219,7 @@ type importRowResult struct {
 	Error        string   `json:"error,omitempty"`
 	NewLocations []string `json:"new_locations,omitempty"`
 	needsTag     bool     // created with a stand-in tag; runImport gives it a real one
+	lowStock     bool     // just became low on stock: alert once the import is applied
 }
 
 const (
@@ -304,7 +305,11 @@ func importRow(tx *gorm.DB, cells map[string]string, actor eventActor, touched m
 			return res, nil
 		}
 		res.Action, res.Changes, res.Tag, res.Name = importUpdate, changes, tagOf(after), after.Name
-		return res, saveItemChange(tx, before, after, actor)
+		if err := saveItemChange(tx, before, after, actor); err != nil {
+			return res, err
+		}
+		res.lowStock, err = reorderAlert(tx, before, after)
+		return res, err
 	}
 
 	if in.Name == nil {
@@ -329,7 +334,13 @@ func importRow(tx *gorm.DB, cells map[string]string, actor eventActor, touched m
 	if item.LocationID != nil {
 		detail += " at " + locationName(tx, item.LocationID)
 	}
-	return res, logItemEvent(tx, item.ID, actor, EventCreated, detail, item.StockLevel)
+	if err := logItemEvent(tx, item.ID, actor, EventCreated, detail, item.StockLevel); err != nil {
+		return res, err
+	}
+	if item.Kind == ItemKindConsumable {
+		res.lowStock, err = updateStockAlert(tx, item)
+	}
+	return res, err
 }
 
 func joinChanges(a, b string) string {
@@ -603,6 +614,14 @@ func registerImportRoutes(manage *gin.RouterGroup, db *gorm.DB) {
 		results, applied, err := runImport(db, mapping, rows, actorFor(me), apply, skip)
 		if catalogueError(c, "import", err) {
 			return
+		}
+		if applied {
+			for _, r := range results {
+				var it Item
+				if r.lowStock && r.Action != importError && db.First(&it, "id = ?", r.ItemID).Error == nil {
+					sendStockAlert(db, it)
+				}
+			}
 		}
 		summary := map[string]int{importCreate: 0, importUpdate: 0, importUnchanged: 0, importError: 0}
 		for _, r := range results {

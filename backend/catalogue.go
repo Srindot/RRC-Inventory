@@ -453,6 +453,19 @@ func saveItemChange(tx *gorm.DB, before, after Item, actor eventActor) error {
 	return nil
 }
 
+// reorderAlert keeps the low-stock alert (stock.go) in step after an edit
+// changed the reorder level or the kind. true means the item has just become
+// low: call sendStockAlert after the commit.
+func reorderAlert(tx *gorm.DB, before, after Item) (bool, error) {
+	if before.ReorderLevel == after.ReorderLevel && before.Kind == after.Kind {
+		return false, nil
+	}
+	if after.Kind != ItemKindConsumable {
+		after.ReorderLevel = 0 // equipment has no stock to run low: clears any alert
+	}
+	return updateStockAlert(tx, after)
+}
+
 // retireTag keeps before's old tag pointing at the item after a retag, so
 // its printed label still opens it and the number is never handed out
 // again. Taking an old tag back drops its alias.
@@ -870,6 +883,7 @@ func registerCatalogueRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 		in.StockLevel = nil // stock moves through the consumables flows, which log why
 		me := currentUser(c)
 		var after Item
+		alert := false
 		err := db.Transaction(func(tx *gorm.DB) error {
 			var before Item
 			id, ok := paramID(c, "id")
@@ -883,10 +897,18 @@ func registerCatalogueRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			if err := applyItemInput(tx, &after, in, false); err != nil {
 				return err
 			}
-			return saveItemChange(tx, before, after, actorFor(me))
+			if err := saveItemChange(tx, before, after, actorFor(me)); err != nil {
+				return err
+			}
+			var err error
+			alert, err = reorderAlert(tx, before, after)
+			return err
 		})
 		if catalogueError(c, "edit item", err) {
 			return
+		}
+		if alert {
+			sendStockAlert(db, after)
 		}
 		c.JSON(200, gin.H{"message": "Saved", "item": after})
 	})

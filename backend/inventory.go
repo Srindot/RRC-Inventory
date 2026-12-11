@@ -1225,6 +1225,7 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 		}
 		me := currentUser(c)
 		var from, into Item
+		stockAlert := false
 		err := db.Transaction(func(tx *gorm.DB) error {
 			// Lock both rows (lowest ID first, so two merges can't
 			// deadlock): stock changes and borrows wait for the merge.
@@ -1250,15 +1251,17 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			if err := tx.Model(&ItemEvent{}).Where("item_id = ?", from.ID).Update("item_id", into.ID).Error; err != nil {
 				return err
 			}
-			delta := 0
-			if into.Kind == ItemKindConsumable {
-				delta = from.StockLevel // its stock joins into's
+			if err := logItemEvent(tx, into.ID, actorFor(me), EventMerged, fmt.Sprintf("%s merged %s (%s) into this item", me.Name, from.Name, tagOf(from)), 0); err != nil {
+				return err
 			}
-			detail := fmt.Sprintf("%s merged %s (%s) into this item", me.Name, from.Name, tagOf(from))
-			if delta != 0 {
-				detail += fmt.Sprintf("; stock %s + %s", unitOf(into.StockLevel, into.Unit), unitOf(from.StockLevel, into.Unit))
+			// Stock (logged on both items, after the history moved so
+			// from's own line stays with it), open stock-take lines and
+			// low-stock alerts: stock.go.
+			var err error
+			if stockAlert, err = mergeConsumableStock(tx, from, into, actorFor(me)); err != nil {
+				return err
 			}
-			if err := logItemEvent(tx, into.ID, actorFor(me), EventMerged, detail, delta); err != nil {
+			if err := carryTrainingRequirement(tx, from, into, actorFor(me)); err != nil {
 				return err
 			}
 			if err := tx.Model(&Loan{}).Where("item_id = ?", from.ID).
@@ -1286,20 +1289,7 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 					return err
 				}
 			}
-			if err := tx.Delete(&Item{}, "id = ?", from.ID).Error; err != nil {
-				return err
-			}
-			if into.Kind == ItemKindConsumable {
-				var merged Item
-				if err := tx.First(&merged, "id = ?", into.ID).Error; err != nil {
-					return err
-				}
-				// Stock only went up, so this can only clear an alert.
-				if _, err := updateStockAlert(tx, merged); err != nil {
-					return err
-				}
-			}
-			return nil
+			return tx.Delete(&Item{}, "id = ?", from.ID).Error
 		})
 		var he httpError
 		switch {
@@ -1313,6 +1303,12 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 			log.Printf("merge %d into %d: %v", fromID, req.IntoID, err)
 			c.JSON(500, gin.H{"error": "Could not merge them. Please try again."})
 			return
+		}
+		if stockAlert {
+			var merged Item
+			if db.First(&merged, "id = ?", into.ID).Error == nil {
+				sendStockAlert(db, merged)
+			}
 		}
 		c.JSON(200, gin.H{"message": fmt.Sprintf("Merged %s into %s", from.Name, into.Name)})
 	})
@@ -1332,6 +1328,9 @@ func registerInventoryRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 		me := currentUser(c)
 		err := db.Transaction(func(tx *gorm.DB) error {
 			if err := logItemEvent(tx, item.ID, actorFor(me), EventDeleted, me.Name+" deleted it from the catalogue", 0); err != nil {
+				return err
+			}
+			if err := tx.Where("item_id = ?", item.ID).Delete(&MaintenanceSchedule{}).Error; err != nil {
 				return err
 			}
 			return tx.Delete(&item).Error
@@ -1431,11 +1430,8 @@ func mergedSettings(from, into Item) map[string]interface{} {
 	if into.Notes == "" && from.Notes != "" {
 		u["notes"] = from.Notes
 	}
-	// A training rule must not be lost by merging a gated item away.
-	if into.RequiresTrainingID == nil && from.RequiresTrainingID != nil {
-		u["requires_training_id"] = *from.RequiresTrainingID
-	}
-	// The worse condition wins, so a broken duplicate doesn't make the
+	// The training rule and stock are carried by carryTrainingRequirement
+	// and mergeConsumableStock, which log them. The worse condition wins, so a broken duplicate doesn't make the
 	// survivor look fine. Retired isn't carried: the survivor is in use.
 	if conditionRank(from.Status) > conditionRank(into.Status) && from.Status != ItemRetired {
 		u["status"] = from.Status
@@ -1448,9 +1444,6 @@ func mergedSettings(from, into Item) map[string]interface{} {
 	}
 	if into.LocationID == nil && from.LocationID != nil {
 		u["location_id"] = *from.LocationID
-	}
-	if into.Kind == ItemKindConsumable && from.StockLevel != 0 {
-		u["stock_level"] = into.StockLevel + from.StockLevel
 	}
 	return u
 }
@@ -1479,8 +1472,7 @@ func kindWords(kind string) string {
 // moveMergedRecords moves what hangs off a merged item onto the item it
 // joins: its asset tag (and old tags) as aliases, so its printed label still
 // opens something; its documents; its label record if into has none; and its
-// maintenance records and schedules. maintenance.go owns those tables; they
-// are moved with a direct UPDATE.
+// maintenance records and schedules (moveMaintenanceToItem, maintenance.go).
 func moveMergedRecords(tx *gorm.DB, from, into Item) error {
 	if err := tx.Model(&TagAlias{}).Where("item_id = ?", from.ID).Update("item_id", into.ID).Error; err != nil {
 		return err
@@ -1504,12 +1496,7 @@ func moveMergedRecords(tx *gorm.DB, from, into Item) error {
 	} else if err := tx.Where("item_id = ?", from.ID).Delete(&LabelPrint{}).Error; err != nil {
 		return err
 	}
-	for _, table := range []string{"maintenance_records", "maintenance_schedules"} {
-		if err := tx.Table(table).Where("item_id = ?", from.ID).Update("item_id", into.ID).Error; err != nil {
-			return err
-		}
-	}
-	return nil
+	return moveMaintenanceToItem(tx, from.ID, into.ID)
 }
 
 // missingReportedThisCycle: the custodian already said "can't find it" since

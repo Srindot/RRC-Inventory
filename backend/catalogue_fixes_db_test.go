@@ -506,3 +506,39 @@ func TestDBLocationsRetireAndFree(t *testing.T) {
 	}
 	_ = student
 }
+
+// A CSV import that leaves a consumable low raises the stock alert, as the
+// item form does, and deleting an item takes its maintenance schedules too.
+func TestDBImportAlertsAndDeleteTidiesUp(t *testing.T) {
+	lt := newLabTest(t)
+	_, admin := lt.user("meera", labAdminGroup)
+	alerts := func(name string) int64 {
+		var n int64
+		lt.db.Model(&StockAlert{}).Joins("JOIN items ON items.id = stock_alerts.item_id").Where("items.name = ?", name).Count(&n)
+		return n
+	}
+	code, out := lt.csvImport(admin, "name,kind,unit,stock_level,reorder_level\nM3 screws,consumable,pcs,5,10\nZip ties,consumable,pcs,50,10\n", true)
+	if code != 200 || out["applied"] != true {
+		t.Fatalf("import: %d %v", code, out)
+	}
+	if alerts("M3 screws") != 1 || alerts("Zip ties") != 0 {
+		t.Errorf("alerts after creating: screws %d, ties %d", alerts("M3 screws"), alerts("Zip ties"))
+	}
+	if code, out := lt.csvImport(admin, "name,reorder_level\nZip ties,60\n", true); code != 200 || out["applied"] != true {
+		t.Fatalf("import update: %d %v", code, out)
+	}
+	if alerts("Zip ties") != 1 {
+		t.Error("raising the reorder level by CSV raised no alert")
+	}
+
+	it := lt.rawItem("Lathe")
+	lt.db.Create(&MaintenanceSchedule{ItemID: &it.ID, Task: "Oil the ways", Kind: "service", IntervalValue: 1, IntervalUnit: "months", NextDueOn: time.Now()})
+	if code, out := lt.do("DELETE", fmt.Sprintf("/api/admin/items/%d", it.ID), admin, nil); code != 200 {
+		t.Fatalf("delete: %d %v", code, out)
+	}
+	var left int64
+	lt.db.Model(&MaintenanceSchedule{}).Where("item_id = ?", it.ID).Count(&left)
+	if left != 0 {
+		t.Errorf("%d maintenance schedules left on a deleted item", left)
+	}
+}

@@ -46,9 +46,6 @@ func borrowCheck(db *gorm.DB, item Item, me authUser, loggedIn bool) (borrowVerd
 	if err != nil {
 		return v, err
 	}
-	if reason == "" && !loggedIn && item.RequiresTrainingID != nil {
-		reason = "You need training to borrow " + item.Name + ". Log in so we can check your training record."
-	}
 	if reason != "" {
 		return borrowVerdict{Block: reason, Code: http.StatusForbidden}, nil
 	}
