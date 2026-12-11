@@ -441,6 +441,19 @@ prints all appear under the notification bell in the site header. The bell
 checks for new ones every minute while the page is open, and marks read only
 the ones it showed. Read notifications are deleted after 90 days.
 
+### Reports
+
+**Reports** (`/reports`, needs *view reports*) adds up usage for a date range
+(last 30 days, last 90 days, this year, or custom dates): loans (started,
+returned, out now, overdue now, most borrowed, per lab), booked hours and
+no-shows per resource, 3D print jobs and hours per printer, paper jobs and
+sheets with the top users, purchase spending by thread and funding source,
+consumables taken and running low, and lab sessions with person-hours and
+after-hours visits. Each card has a **Download CSV** button
+(`GET /api/reports.csv?section=loans|bookings|printing|paper|spending|consumables|presence&from=&to=`);
+the whole report is `GET /api/reports?from=YYYY-MM-DD&to=YYYY-MM-DD`
+(default: the last 90 days).
+
 ## 3D printers
 
 The **3D Printers** page shows live status for the lab's Bambu Lab P1S

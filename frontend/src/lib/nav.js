@@ -389,7 +389,6 @@ export const PAGES = [
         color: 'indigo',
         section: 'reports',
         access: perm('view_reports'),
-        ready: false,
         keywords: ['usage', 'statistics', 'export']
     },
 
