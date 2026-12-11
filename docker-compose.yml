@@ -51,6 +51,7 @@ services:
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
       SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_TLS: ${SMTP_TLS:-}
       # Who's In: after-hours window and automatic sign-out.
       PRESENCE_AFTER_HOURS: ${PRESENCE_AFTER_HOURS:-}
       PRESENCE_MAX_HOURS: ${PRESENCE_MAX_HOURS:-}

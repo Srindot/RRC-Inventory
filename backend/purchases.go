@@ -6,6 +6,7 @@ package main
 //	draft → submitted → approved → ordered → partially_received → received → closed
 //	                  ↘ rejected
 //	draft, submitted → withdrawn (by the requester)
+//	approved, ordered → cancelled (by an approver, with a reason)
 //
 // Every step is written to PurchaseEvent with who did it and when, and the
 // requester is told about each one; approvers are told about new requests.
@@ -21,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -43,12 +45,14 @@ const (
 	PurchaseReceived          = "received"
 	PurchaseClosed            = "closed"
 	PurchaseWithdrawn         = "withdrawn"
+	PurchaseCancelled         = "cancelled"
 )
 
 var purchaseStatuses = []string{PurchaseDraft, PurchaseSubmitted, PurchaseApproved, PurchaseRejected, PurchaseOrdered,
-	PurchasePartiallyReceived, PurchaseReceived, PurchaseClosed, PurchaseWithdrawn}
+	PurchasePartiallyReceived, PurchaseReceived, PurchaseClosed, PurchaseWithdrawn, PurchaseCancelled}
 
-// Statuses whose money counts as committed (approved and not undone).
+// Statuses whose money counts as committed (approved and not undone; a
+// cancelled request is not committed).
 var purchaseCommitted = []string{PurchaseApproved, PurchaseOrdered, PurchasePartiallyReceived, PurchaseReceived, PurchaseClosed}
 
 const (
@@ -78,17 +82,21 @@ type PurchaseRequest struct {
 	Status        string    `json:"status" gorm:"index;not null"`
 	// Estimated is the sum of the lines' quantity × estimated unit cost.
 	EstimatedPaise int64 `json:"estimated_paise" gorm:"not null;default:0"`
-	// Set when it is ordered (and may be corrected on receipt). 0 = unknown.
-	ActualCostPaise int64      `json:"actual_cost_paise" gorm:"not null;default:0"`
-	OrderRef        string     `json:"order_ref"`
-	Vendor          string     `json:"vendor"`
-	SubmittedAt     *time.Time `json:"submitted_at"`
-	DecidedAt       *time.Time `json:"decided_at" gorm:"index"`
-	DecidedBy       string     `json:"decided_by"`
-	DecisionComment string     `json:"decision_comment"`
-	OrderedAt       *time.Time `json:"ordered_at"`
-	ReceivedAt      *time.Time `json:"received_at"`
-	ClosedAt        *time.Time `json:"closed_at"`
+	// The order total typed in when it is ordered. Without one (0), it is
+	// worked out from the actual unit costs entered on receipt (quantity
+	// received × actual cost each) and CostFromReceipts is set. An order
+	// total, when given, always wins. 0 = unknown.
+	ActualCostPaise  int64      `json:"actual_cost_paise" gorm:"not null;default:0"`
+	CostFromReceipts bool       `json:"cost_from_receipts" gorm:"not null;default:false"`
+	OrderRef         string     `json:"order_ref"`
+	Vendor           string     `json:"vendor"`
+	SubmittedAt      *time.Time `json:"submitted_at"`
+	DecidedAt        *time.Time `json:"decided_at" gorm:"index"`
+	DecidedBy        string     `json:"decided_by"`
+	DecisionComment  string     `json:"decision_comment"`
+	OrderedAt        *time.Time `json:"ordered_at"`
+	ReceivedAt       *time.Time `json:"received_at"`
+	ClosedAt         *time.Time `json:"closed_at"`
 
 	Lines  []PurchaseLine  `json:"lines" gorm:"foreignKey:RequestID"`
 	Events []PurchaseEvent `json:"events,omitempty" gorm:"foreignKey:RequestID"`
@@ -146,15 +154,22 @@ var purchaseMoveRules = map[string]purchaseMove{
 	"order":    {[]string{PurchaseApproved}, PurchaseOrdered, "approver"},
 	"receive":  {[]string{PurchaseOrdered, PurchasePartiallyReceived}, "", "approver"}, // to depends on what arrived
 	"close":    {[]string{PurchasePartiallyReceived, PurchaseReceived}, PurchaseClosed, "approver"},
+	"cancel":   {[]string{PurchaseApproved, PurchaseOrdered}, PurchaseCancelled, "approver"},
 }
+
+// purchaseActions is every action, in the order the page offers them.
+var purchaseActions = []string{"submit", "withdraw", "approve", "reject", "order", "receive", "close", "cancel"}
 
 var (
 	errPurchaseState = errors.New("This request can't do that in its current state.")
 	errPurchaseWho   = errors.New("You can't do that to this request.")
+	errPurchaseOwn   = errors.New("Someone else has to decide on your own request.")
 )
 
-// checkPurchaseMove says whether me may take action on r.
-func checkPurchaseMove(r PurchaseRequest, me authUser, action string) error {
+// checkPurchaseMove says whether me may take action on r. approvers is how
+// many people hold approve_purchases: nobody approves or declines their own
+// request unless they are the only approver.
+func checkPurchaseMove(r PurchaseRequest, me authUser, action string, approvers int) error {
 	rule, ok := purchaseMoveRules[action]
 	if !ok {
 		return errors.New("Unknown action.")
@@ -171,6 +186,9 @@ func checkPurchaseMove(r PurchaseRequest, me authUser, action string) error {
 	}
 	for _, s := range rule.from {
 		if r.Status == s {
+			if (action == "approve" || action == "reject") && r.RequesterID == me.ID && approvers > 1 {
+				return errPurchaseOwn
+			}
 			return nil
 		}
 	}
@@ -182,6 +200,8 @@ const (
 	maxPurchaseQuantity  = 10000
 	maxPurchasePaise     = 100_000_000_00 // ₹10 crore per unit: a typo guard
 	maxEquipmentPerLine  = 100            // each unit becomes its own item
+	maxItemsPerReceipt   = 200            // new items one receipt may make; record the rest in another
+	maxPurchasesPerDay   = 20             // requests one person may create in 24 hours
 	maxPurchaseTextShort = 200
 	maxPurchaseTextLong  = 2000
 )
@@ -306,57 +326,163 @@ func rupees(paise int64) string {
 
 // --- RECEIVING INTO THE INVENTORY ---
 
+// pooledEquipment is equipment counted as a pool (one item, several units,
+// TotalQuantity above 1): more of it raises the count instead of adding an
+// item per unit. Equipment with a count of 0 (never counted) or 1 is per
+// unit, so more of it gets an item and an asset tag each.
+func pooledEquipment(it Item) bool {
+	return it.Kind == ItemKindEquipment && it.TotalQuantity > 1
+}
+
+// linkedItem finds the item a line points at, following merges: a deleted
+// item whose name is now an alias of another item (inventory.go's merge)
+// leads to that item. found is false when the item is gone for good; gone
+// is then the deleted row, if there is one, to copy details from.
+func linkedItem(tx *gorm.DB, id uint) (item Item, found bool, gone Item, err error) {
+	for hops := 0; hops < 5; hops++ {
+		if err = tx.First(&item, "id = ?", id).Error; err == nil {
+			return item, true, gone, nil
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return Item{}, false, gone, err
+		}
+		var dead Item
+		if err = tx.Unscoped().First(&dead, "id = ?", id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return Item{}, false, gone, nil
+			}
+			return Item{}, false, gone, err
+		}
+		if gone.ID == 0 {
+			gone = dead
+		}
+		var alias ItemAlias
+		if dead.NameKey == "" || tx.Where("name_key = ?", dead.NameKey).First(&alias).Error != nil || alias.ItemID == id {
+			return Item{}, false, gone, nil
+		}
+		id = alias.ItemID
+	}
+	return Item{}, false, gone, nil
+}
+
+// reserveAssetTags hands out n consecutive asset tags with one read: it
+// takes the same advisory lock as nextAssetTag (held until the transaction
+// commits) and counts up from the highest tag, so a big receipt doesn't
+// scan the tags once per item. The items must be created in tx.
+func reserveAssetTags(tx *gorm.DB, n int) ([]string, error) {
+	if n <= 0 {
+		return nil, nil
+	}
+	if _, ok := tx.Statement.ConnPool.(gorm.TxCommitter); !ok {
+		return nil, errNotInTransaction
+	}
+	s := tx.Session(&gorm.Session{NewDB: true})
+	if err := s.Exec("SELECT pg_advisory_xact_lock(?::int, 0)", assetTagLockKey).Error; err != nil {
+		return nil, err
+	}
+	var highest int64
+	query := fmt.Sprintf(`SELECT COALESCE(MAX(SUBSTRING(asset_tag FROM %d)::bigint), 0) FROM items WHERE asset_tag ~ ?`, len(assetTagPrefix)+1)
+	if err := s.Raw(query, "^"+assetTagPrefix+"[0-9]{1,12}$").Scan(&highest).Error; err != nil {
+		return nil, err
+	}
+	tags := make([]string, n)
+	for i := range tags {
+		tags[i] = formatAssetTag(highest + 1 + int64(i))
+	}
+	return tags, nil
+}
+
+const maxItemName = 100 // what the item editors accept
+
+var tagSuffix = regexp.MustCompile(`\s*\(` + assetTagPrefix + `[0-9]+\)$`)
+
+// purchaseItemName is the name for a received item: the line's (or linked
+// item's) name without any "(RRC-0153)" on the end, plus " (tag)" when tag
+// is given, cut to fit the editors' 100 characters.
+func purchaseItemName(base, tag string) string {
+	base = strings.TrimSpace(tagSuffix.ReplaceAllString(strings.TrimSpace(base), ""))
+	room := maxItemName
+	suffix := ""
+	if tag != "" {
+		suffix = " (" + tag + ")"
+		room -= utf8.RuneCountInString(suffix)
+	}
+	if r := []rune(base); len(r) > room {
+		base = strings.TrimSpace(string(r[:room]))
+	}
+	return base + suffix
+}
+
+// itemNameTaken says whether a live item, or a name merged into one, already
+// has name: the item editors refuse a name another item has.
+func itemNameTaken(tx *gorm.DB, name string) bool {
+	key := itemKey(name)
+	var n int64
+	tx.Model(&Item{}).Where("name_key = ?", key).Count(&n)
+	if n == 0 {
+		tx.Model(&ItemAlias{}).Where("name_key = ?", key).Count(&n)
+	}
+	return n > 0
+}
+
 // createItemsFromPurchase makes the catalogue entries for qty units of a
-// received line that has no consumable to restock: one item per unit for
-// equipment (each gets its own asset tag), or a single consumable stocked
-// with qty. A line linked to existing equipment copies that item's name and
-// details. Each new item's history starts with "Received from purchase
-// request #N". It runs inside the receipt's transaction.
+// received line, copying details from template (the linked item, or just a
+// name and kind): one item per unit for equipment (each with its own asset
+// tag), or a single consumable stocked with qty. Each new item's history
+// starts with "Received from purchase request #N". It runs inside the
+// receipt's transaction.
 //
-// It is the one place a purchase creates items, so a later change (opening
-// the inventory's edit form for each new item) only needs the ids it returns.
-func createItemsFromPurchase(tx *gorm.DB, r PurchaseRequest, line PurchaseLine, qty int, actor eventActor, now time.Time) ([]Item, error) {
+// Names stay unique, so every item can be edited: a single unit keeps the
+// plain name if no other item has it; otherwise each unit is named after its
+// tag, "Oscilloscope (RRC-0153)", the way two identical items are told apart
+// in the catalogue.
+func createItemsFromPurchase(tx *gorm.DB, r PurchaseRequest, line PurchaseLine, template Item, qty int, actor eventActor, now time.Time) ([]Item, error) {
 	unitCost := line.ActualUnitCostPaise
 	if unitCost == 0 {
 		unitCost = line.UnitCostPaise
 	}
-	date := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	template := Item{Name: line.Description, Kind: ItemKindEquipment}
-	if line.ItemID != nil {
-		if err := tx.First(&template, "id = ?", *line.ItemID).Error; err != nil {
-			return nil, fmt.Errorf("item %d: %w", *line.ItemID, err)
-		}
-	} else if line.Into == LineIntoConsumable {
-		template.Kind = ItemKindConsumable
+	if template.Kind != ItemKindConsumable {
+		template.Kind = ItemKindEquipment
 	}
+	date := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	base := Item{
-		Name: template.Name, NameKey: itemKey(template.Name), HomeLab: template.HomeLab, Kind: template.Kind,
+		HomeLab: template.HomeLab, Kind: template.Kind,
 		Category: template.Category, LocationID: template.LocationID, Manufacturer: template.Manufacturer,
 		ModelNumber: template.ModelNumber, Unit: template.Unit, ReorderLevel: template.ReorderLevel,
 		NeedsApproval: template.NeedsApproval, LabOnly: template.LabOnly, RequiresTrainingID: template.RequiresTrainingID,
 		PurchaseCostPaise: unitCost, PurchaseDate: &date, FundingSource: r.FundingSource,
 		Notes: fmt.Sprintf("From purchase request #%d", r.ID),
 	}
-	detail := fmt.Sprintf("Received from purchase request #%d", r.ID)
-	var made []Item
+	n := qty
 	if base.Kind == ItemKindConsumable {
-		it := base
-		it.StockLevel = qty
-		if err := tx.Create(&it).Error; err != nil {
-			return nil, err
-		}
-		if err := logItemEvent(tx, it.ID, actor, EventCreated, detail, qty); err != nil {
-			return nil, err
-		}
-		return []Item{it}, nil
+		n = 1
 	}
-	for i := 0; i < qty; i++ {
+	tags, err := reserveAssetTags(tx, n)
+	if err != nil {
+		return nil, err
+	}
+	plain := purchaseItemName(template.Name, "")
+	usePlain := (base.Kind == ItemKindConsumable || line.Quantity == 1) && itemKey(plain) != "" && !itemNameTaken(tx, plain)
+	detail := fmt.Sprintf("Received from purchase request #%d", r.ID)
+	made := make([]Item, 0, n)
+	for i := 0; i < n; i++ {
 		it := base
-		it.TotalQuantity = 1
+		tag := tags[i]
+		it.AssetTag = &tag
+		it.Name = plain
+		if !usePlain {
+			it.Name = purchaseItemName(template.Name, tag)
+		}
+		it.NameKey = itemKey(it.Name)
+		delta := 1
+		if it.Kind == ItemKindConsumable {
+			it.StockLevel, delta = qty, qty
+		} else {
+			it.TotalQuantity = 1
+		}
 		if err := tx.Create(&it).Error; err != nil {
 			return nil, err
 		}
-		if err := logItemEvent(tx, it.ID, actor, EventCreated, detail, 1); err != nil {
+		if err := logItemEvent(tx, it.ID, actor, EventCreated, detail, delta); err != nil {
 			return nil, err
 		}
 		made = append(made, it)
@@ -370,13 +496,81 @@ type receiptLine struct {
 	ActualUnitCostPaise int64 `json:"actual_unit_cost_paise"`
 }
 
-var errReceiptTooMany = errors.New("That is more than is still to arrive on a line.")
+var (
+	errReceiptTooMany  = errors.New("That is more than is still to arrive on a line.")
+	errReceiptTooLarge = fmt.Errorf("One receipt can add at most %d new items. Record the rest in a second receipt.", maxItemsPerReceipt)
+)
+
+// receiveLine puts qty units of line into the inventory: a linked consumable
+// is restocked, linked pooled equipment has its count raised, linked
+// per-unit equipment gets more items like it, and a line for something new
+// becomes new items. A linked item that was merged into another is followed
+// to it; one deleted for good is replaced by a new item made from the line.
+// New items are appended to created.
+func receiveLine(tx *gorm.DB, r PurchaseRequest, line PurchaseLine, qty int, actor eventActor, now time.Time, created *[]Item) error {
+	detail := fmt.Sprintf("Received from purchase request #%d", r.ID)
+	var target, gone Item
+	found := false
+	if line.ItemID != nil {
+		var err error
+		if target, found, gone, err = linkedItem(tx, *line.ItemID); err != nil {
+			return err
+		}
+		if found && target.ID != *line.ItemID {
+			if err := tx.Model(&line).Update("item_id", target.ID).Error; err != nil {
+				return err
+			}
+		}
+	}
+	makeItems := func(template Item) error {
+		if template.Kind != ItemKindConsumable && len(*created)+qty > maxItemsPerReceipt {
+			return errReceiptTooLarge
+		}
+		items, err := createItemsFromPurchase(tx, r, line, template, qty, actor, now)
+		if err != nil {
+			return err
+		}
+		*created = append(*created, items...)
+		// Later receipts of the line restock (or add more like) what was made.
+		if len(items) > 0 && !found {
+			return tx.Model(&line).Update("item_id", items[0].ID).Error
+		}
+		return nil
+	}
+	switch {
+	case found && target.Kind == ItemKindConsumable:
+		if err := tx.Model(&Item{}).Where("id = ?", target.ID).
+			Update("stock_level", gorm.Expr("stock_level + ?", qty)).Error; err != nil {
+			return err
+		}
+		return logItemEvent(tx, target.ID, actor, EventRestocked, detail, qty)
+	case found && pooledEquipment(target):
+		if err := tx.Model(&Item{}).Where("id = ?", target.ID).
+			Update("total_quantity", gorm.Expr("total_quantity + ?", qty)).Error; err != nil {
+			return err
+		}
+		return logItemEvent(tx, target.ID, actor, EventRestocked, fmt.Sprintf("%d more received from purchase request #%d", qty, r.ID), qty)
+	case found:
+		return makeItems(target)
+	case line.ItemID != nil:
+		// Deleted for good: make it again from the line, like the old one.
+		template := gone
+		template.Name = line.Description
+		return makeItems(template)
+	case line.Into == LineIntoEquipment:
+		return makeItems(Item{Name: line.Description, Kind: ItemKindEquipment})
+	case line.Into == LineIntoConsumable:
+		return makeItems(Item{Name: line.Description, Kind: ItemKindConsumable})
+	}
+	return nil // not catalogued
+}
 
 // receivePurchase records what arrived, in one transaction: each line's
 // received count goes up (never past what was ordered, even with two people
-// receiving at once), a linked consumable's stock goes up and is logged as
-// restocked, and anything else becomes new items. It returns the request's
-// new status and the items it created.
+// receiving at once) and receiveLine puts it into the inventory. Without an
+// order total, the request's actual cost becomes the sum over its lines of
+// quantity received × actual cost each (lines with no actual cost count
+// nothing). It returns the request's new status and the items it created.
 func receivePurchase(db *gorm.DB, requestID uint, got []receiptLine, actor eventActor, now time.Time) (string, []Item, error) {
 	var status string
 	var created []Item
@@ -415,36 +609,8 @@ func receivePurchase(db *gorm.DB, requestID uint, got []receiptLine, actor event
 				}
 			}
 			gotSome = true
-			detail := fmt.Sprintf("Received from purchase request #%d", r.ID)
-			var target Item
-			restock := false
-			if line.ItemID != nil {
-				if err := tx.First(&target, "id = ?", *line.ItemID).Error; err != nil {
-					return fmt.Errorf("The item on line %q no longer exists.", line.Description)
-				}
-				restock = target.Kind == ItemKindConsumable
-			}
-			switch {
-			case restock:
-				if err := tx.Model(&Item{}).Where("id = ?", target.ID).
-					Update("stock_level", gorm.Expr("stock_level + ?", g.Quantity)).Error; err != nil {
-					return err
-				}
-				if err := logItemEvent(tx, target.ID, actor, EventRestocked, detail, g.Quantity); err != nil {
-					return err
-				}
-			case line.ItemID != nil || line.Into != LineIntoNothing:
-				items, err := createItemsFromPurchase(tx, r, line, g.Quantity, actor, now)
-				if err != nil {
-					return err
-				}
-				created = append(created, items...)
-				// A new consumable is restocked by later receipts of the line.
-				if line.ItemID == nil && line.Into == LineIntoConsumable && len(items) == 1 {
-					if err := tx.Model(&line).Update("item_id", items[0].ID).Error; err != nil {
-						return err
-					}
-				}
+			if err := receiveLine(tx, r, line, g.Quantity, actor, now, &created); err != nil {
+				return err
 			}
 		}
 		if !gotSome {
@@ -459,6 +625,17 @@ func receivePurchase(db *gorm.DB, requestID uint, got []receiptLine, actor event
 		if outstanding == 0 {
 			status = PurchaseReceived
 			updates["status"], updates["received_at"] = status, now
+		}
+		// An order total typed in wins; otherwise add up the receipts.
+		if r.ActualCostPaise == 0 || r.CostFromReceipts {
+			var sum int64
+			if err := tx.Model(&PurchaseLine{}).Where("request_id = ?", r.ID).
+				Select("COALESCE(SUM(quantity_received::bigint * actual_unit_cost_paise), 0)").Scan(&sum).Error; err != nil {
+				return err
+			}
+			if sum > 0 {
+				updates["actual_cost_paise"], updates["cost_from_receipts"] = sum, true
+			}
 		}
 		if err := tx.Model(&r).Updates(updates).Error; err != nil {
 			return err
@@ -576,7 +753,8 @@ func registerPurchaseRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.
 			return r, false
 		}
 		me := currentUser(c)
-		if r.RequesterID != me.ID && !seesAll(me) {
+		// A draft is the requester's own until it is sent.
+		if r.RequesterID != me.ID && (!seesAll(me) || r.Status == PurchaseDraft) {
 			c.JSON(404, gin.H{"error": "Purchase request not found."})
 			return r, false
 		}
@@ -756,8 +934,9 @@ func registerPurchaseRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.
 		}
 		me := currentUser(c)
 		actions := []string{}
-		for _, a := range []string{"submit", "withdraw", "approve", "reject", "order", "receive", "close"} {
-			if checkPurchaseMove(r, me, a) == nil {
+		approvers := len(usersWithPerm(db, PermApprovePurchases))
+		for _, a := range purchaseActions {
+			if checkPurchaseMove(r, me, a, approvers) == nil {
 				actions = append(actions, a)
 			}
 		}
@@ -779,15 +958,24 @@ func registerPurchaseRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.
 		}
 		return t.Name, true
 	}
+	// A linked item must exist and be something that can be restocked or
+	// added to; more of per-unit equipment has the new-equipment cap.
 	checkItems := func(c *gin.Context, lines []PurchaseLine) bool {
-		for _, l := range lines {
+		for i, l := range lines {
 			if l.ItemID == nil {
 				continue
 			}
-			var n int64
-			db.Model(&Item{}).Where("id = ?", *l.ItemID).Count(&n)
-			if n == 0 {
+			var it Item
+			if db.First(&it, "id = ?", *l.ItemID).Error != nil {
 				c.JSON(400, gin.H{"error": fmt.Sprintf("The item to restock for %q is not in the inventory.", l.Description)})
+				return false
+			}
+			if it.Kind != ItemKindConsumable && it.Kind != ItemKindEquipment {
+				c.JSON(400, gin.H{"error": fmt.Sprintf("Line %d: %s can't be restocked or added to.", i+1, it.Name)})
+				return false
+			}
+			if it.Kind == ItemKindEquipment && !pooledEquipment(it) && l.Quantity > maxEquipmentPerLine {
+				c.JSON(400, gin.H{"error": fmt.Sprintf("Line %d: more of %s gets one asset tag per unit, so at most %d per line.", i+1, it.Name, maxEquipmentPerLine)})
 				return false
 			}
 		}
@@ -806,11 +994,17 @@ func registerPurchaseRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.
 			return
 		}
 		me := currentUser(c)
+		now := time.Now()
+		var recent int64
+		db.Model(&PurchaseRequest{}).Where("requester_id = ? AND created_at > ?", me.ID, now.Add(-24*time.Hour)).Count(&recent)
+		if recent >= maxPurchasesPerDay {
+			c.JSON(429, gin.H{"error": fmt.Sprintf("You have made %d purchase requests in the last day. Try again tomorrow, or add more lines to a draft.", maxPurchasesPerDay)})
+			return
+		}
 		threadName, ok := checkThread(c, me, in.ThreadID)
 		if !ok || !checkItems(c, lines) {
 			return
 		}
-		now := time.Now()
 		r := PurchaseRequest{RequesterID: me.ID, RequesterName: me.Name, Reason: in.Reason, ThreadID: in.ThreadID, ThreadName: threadName,
 			FundingSource: in.FundingSource, Urgency: in.Urgency, Status: PurchaseDraft, EstimatedPaise: estimateOf(lines), Lines: lines}
 		if in.Submit {
@@ -901,8 +1095,8 @@ func registerPurchaseRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.
 		c.JSON(200, gin.H{"message": "Draft saved"})
 	})
 
-	// POST /api/purchases/:id/<action> for submit, withdraw, approve, reject, order, close.
-	for _, action := range []string{"submit", "withdraw", "approve", "reject", "order", "close"} {
+	// POST /api/purchases/:id/<action> for submit, withdraw, approve, reject, order, close, cancel.
+	for _, action := range []string{"submit", "withdraw", "approve", "reject", "order", "close", "cancel"} {
 		action := action
 		g.POST("/:id/"+action, func(c *gin.Context) {
 			var body map[string]interface{}
@@ -934,7 +1128,7 @@ func registerPurchaseRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.
 			return
 		}
 		me := currentUser(c)
-		if err := checkPurchaseMove(r, me, "receive"); err != nil {
+		if err := checkPurchaseMove(r, me, "receive", 0); err != nil {
 			c.JSON(purchaseErrCode(err), gin.H{"error": err.Error()})
 			return
 		}
@@ -971,7 +1165,7 @@ func purchaseLink(id uint) string { return fmt.Sprintf("/purchases?id=%d", id) }
 
 func purchaseErrCode(err error) int {
 	switch {
-	case errors.Is(err, errPurchaseWho):
+	case errors.Is(err, errPurchaseWho), errors.Is(err, errPurchaseOwn):
 		return 403
 	case errors.Is(err, errPurchaseState), errors.Is(err, errReceiptTooMany):
 		return 409
@@ -1026,7 +1220,7 @@ func movePurchase(db *gorm.DB, id uint, me authUser, action string, body map[str
 	if err := db.First(&r, "id = ?", id).Error; err != nil {
 		return 404, gin.H{"error": "Purchase request not found."}
 	}
-	if err := checkPurchaseMove(r, me, action); err != nil {
+	if err := checkPurchaseMove(r, me, action, len(usersWithPerm(db, PermApprovePurchases))); err != nil {
 		return purchaseErrCode(err), gin.H{"error": err.Error()}
 	}
 	rule := purchaseMoveRules[action]
@@ -1044,9 +1238,6 @@ func movePurchase(db *gorm.DB, id uint, me authUser, action string, body map[str
 	case "withdraw":
 		message = "Request withdrawn"
 	case "approve", "reject":
-		if r.RequesterID == me.ID && len(usersWithPerm(db, PermApprovePurchases)) > 1 {
-			return 403, gin.H{"error": "Someone else has to decide on your own request."}
-		}
 		if action == "reject" && comment == "" {
 			return 400, gin.H{"error": "Say why it is declined, so the requester knows."}
 		}
@@ -1074,12 +1265,20 @@ func movePurchase(db *gorm.DB, id uint, me authUser, action string, body map[str
 			cost = int64(v)
 		}
 		updates["ordered_at"], updates["order_ref"], updates["vendor"], updates["actual_cost_paise"] = now, ref, vendor, cost
+		updates["cost_from_receipts"] = false
 		message = "Marked as ordered"
 		note = fmt.Sprintf("Your purchase request #%d (%s) has been ordered.", r.ID, purchaseSummary(db, r))
 	case "close":
 		updates["closed_at"] = now
 		message = "Request closed"
 		note = fmt.Sprintf("Your purchase request #%d is closed.", r.ID)
+	case "cancel":
+		if comment == "" {
+			return 400, gin.H{"error": "Say why it is cancelled, so the requester knows."}
+		}
+		updates["closed_at"] = now
+		message = "Request cancelled"
+		note = fmt.Sprintf("Your purchase request #%d (%s) was cancelled by %s: %s", r.ID, purchaseSummary(db, r), me.Name, comment)
 	}
 	err := db.Transaction(func(tx *gorm.DB) error {
 		res := tx.Model(&PurchaseRequest{}).Where("id = ? AND status = ?", r.ID, r.Status).Updates(updates)

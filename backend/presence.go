@@ -8,11 +8,14 @@ package main
 //     signing in to another lab signs them out of the first.
 //   - A background loop signs out anyone who forgot, after
 //     PRESENCE_MAX_HOURS (default 14) or at PRESENCE_SIGN_OUT_AT ("23:59",
-//     off by default), and marks the session as automatic.
+//     off by default; not for sessions started after hours, which only get
+//     the maximum stay), and marks the session as automatic.
 //   - Signing in during PRESENCE_AFTER_HOURS (default 22:00-07:00) is
 //     flagged and needs a buddy's name or an "I'm working alone".
-//   - Names are shown only to logged-in people; everyone else sees counts.
-//     Buddies, emergency contacts and history are for staff.
+//   - Who is in, and how many, is shown only to logged-in people; logged-out
+//     visitors get the lab names and a "log in to see who's in". Buddies,
+//     emergency contacts and history are for staff.
+//   - One person signs in at most maxSignInsPerHour times an hour.
 
 import (
 	"errors"
@@ -115,14 +118,17 @@ func registerLabPeopleRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *sessio
 	registerPresenceRoutes(api, db, sessions, requireLogin)
 }
 
-// runLabPeopleLoop sends announcements that have just started and signs out
-// people who forgot, once a minute.
+// runLabPeopleLoop sends announcements that have just started, drains the
+// email outbox and signs out people who forgot, once a minute. The mailer is
+// read from the environment once, at start.
 func runLabPeopleLoop(db *gorm.DB) {
 	cfg := presenceConfigFromEnv()
+	mail := siteMailer()
 	for {
 		now := time.Now()
-		deliverAnnouncements(db, mailerFromEnv(), now)
+		deliverAnnouncements(db, mail, now)
 		autoSignOut(db, cfg, now)
+		kickOutbox(db, mail) // in the background; a long batch never holds up sign-outs
 		time.Sleep(time.Minute)
 	}
 }
@@ -187,10 +193,13 @@ func (cfg presenceConfig) afterHours(t time.Time) bool {
 	return m >= cfg.afterStart || m < cfg.afterEnd
 }
 
-// signOutDeadline is when a session that began at in is ended automatically.
+// signOutDeadline is when a session that began at in is ended
+// automatically: after the maximum stay, or at the fixed sign-out time if
+// that comes first. A session started after hours only gets the maximum
+// stay, so someone who signs in at 22:30 isn't signed out at 23:59.
 func (cfg presenceConfig) signOutDeadline(in time.Time) time.Time {
 	d := in.Add(cfg.maxStay)
-	if cfg.signOutAt >= 0 {
+	if cfg.signOutAt >= 0 && !cfg.afterHours(in) {
 		day := time.Date(in.Year(), in.Month(), in.Day(), 0, 0, 0, 0, in.Location())
 		cut := day.Add(time.Duration(cfg.signOutAt) * time.Minute)
 		if !cut.After(in) {
@@ -232,7 +241,10 @@ var (
 	errNeedBuddy   = errors.New("It's after hours. Name who is with you, or confirm you are working alone.")
 	errUnknownLab  = errors.New("Pick a lab from the list.")
 	errNotSignedIn = errors.New("You are not signed in to a lab.")
+	errSignInLimit = fmt.Errorf("You have signed in %d times in the last hour. Wait a little and try again.", maxSignInsPerHour)
 )
+
+const maxSignInsPerHour = 30
 
 type signInInput struct {
 	Lab   string `json:"lab"`
@@ -253,6 +265,11 @@ func signIn(db *gorm.DB, cfg presenceConfig, u User, in signInInput, now time.Ti
 	var open PresenceSession
 	if db.Where("user_id = ? AND signed_out_at IS NULL", u.ID).First(&open).Error == nil && open.Lab == in.Lab {
 		return open, false, nil
+	}
+	var recent int64
+	db.Model(&PresenceSession{}).Where("user_id = ? AND signed_in_at > ?", u.ID, now.Add(-time.Hour)).Count(&recent)
+	if recent >= maxSignInsPerHour {
+		return PresenceSession{}, false, errSignInLimit
 	}
 	s := PresenceSession{UserID: u.ID, UserName: u.Name, Lab: in.Lab, SignedInAt: now}
 	if cfg.afterHours(now) {
@@ -344,13 +361,19 @@ func registerPresenceRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *session
 	g := api.Group("/presence", limitBody(defaultBodyLimit))
 	staff := requireAnyPerm(presenceStaffPerms...)
 
-	// Who is in each lab now. Open to everyone: logged-out visitors (a
-	// phone at the door) get counts only; logged-in people get names; staff
-	// also get buddies and emergency contacts.
+	// Who is in each lab now. Logged-out visitors (a phone at the door) get
+	// only the lab names, so a door code can be checked, and no counts: how
+	// many are in a lab at night is not for the internet. Logged-in people
+	// get names; staff also get buddies and emergency contacts.
 	g.GET("", func(c *gin.Context) {
 		me, loggedIn := authUser{}, false
 		if sessions != nil {
 			me, loggedIn = requestUser(db, sessions, c)
+		}
+		c.Header("Cache-Control", "no-store")
+		if !loggedIn {
+			c.JSON(200, gin.H{"labs": []presenceLab{}, "lab_names": knownLabs(db), "logged_in": false})
+			return
 		}
 		isStaff := loggedIn && isPresenceStaff(me)
 		var open []PresenceSession
@@ -394,7 +417,7 @@ func registerPresenceRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *session
 				labs[at].People = append(labs[at].People, p)
 			}
 		}
-		out := gin.H{"labs": labs, "logged_in": loggedIn, "after_hours_now": cfg.afterHours(time.Now()),
+		out := gin.H{"labs": labs, "lab_names": knownLabs(db), "logged_in": loggedIn, "after_hours_now": cfg.afterHours(time.Now()),
 			"after_hours": fmt.Sprintf("%02d:%02d-%02d:%02d", cfg.afterStart/60, cfg.afterStart%60, cfg.afterEnd/60, cfg.afterEnd%60)}
 		if loggedIn {
 			var ecs []EmergencyContact
@@ -421,6 +444,8 @@ func registerPresenceRoutes(api *gin.RouterGroup, db *gorm.DB, sessions *session
 		switch {
 		case errors.Is(err, errNeedBuddy):
 			c.JSON(400, gin.H{"error": err.Error(), "need_buddy": true})
+		case errors.Is(err, errSignInLimit):
+			c.JSON(429, gin.H{"error": err.Error()})
 		case err != nil && strings.Contains(err.Error(), "idx_presence_one_open"):
 			c.JSON(409, gin.H{"error": "You signed in somewhere else at the same moment. Please try again."})
 		case err != nil && strings.HasSuffix(err.Error(), "."):

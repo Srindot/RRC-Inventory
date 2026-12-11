@@ -5,18 +5,23 @@ package main
 // every page; each person can dismiss it, except an urgent one, which stays
 // until it ends. When it starts, everyone with an active account gets a
 // notification, and an email if SMTP is configured (the mailer below;
-// announcements are the only thing the site emails).
+// announcements are the only thing the site emails). Emails go through an
+// outbox table, one row per person, drained by the background loop.
 //
 // Text is plain: the page shows it escaped, with line breaks kept.
 
 import (
+	"bytes"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
 	"mime"
+	"mime/quotedprintable"
 	"net"
+	"net/mail"
 	"net/smtp"
+	"net/textproto"
 	"os"
 	"strings"
 	"sync"
@@ -58,7 +63,7 @@ type AnnouncementDismissal struct {
 }
 
 func setupAnnouncements(db *gorm.DB) error {
-	return db.AutoMigrate(&Announcement{}, &AnnouncementDismissal{})
+	return db.AutoMigrate(&Announcement{}, &AnnouncementDismissal{}, &OutboxEmail{})
 }
 
 // activeAnnouncementSQL picks announcements running at a time: Where(activeAnnouncementSQL, now, now).
@@ -132,35 +137,55 @@ func validateAnnouncement(in *announcementInput, db *gorm.DB, now time.Time) err
 	return nil
 }
 
-// deliverAnnouncements sends the notifications (and emails) for every
-// announcement that has started and not gone out yet. Claiming each one with
-// a conditional update means two runs never send twice.
+// deliverAnnouncements sends the notifications for every announcement that
+// has started and not gone out yet, and (with a mailer) queues an email per
+// person in the outbox, in the same transaction as the claim: claiming each
+// one with a conditional update means two runs never send twice, and a
+// restart never loses the emails. drainOutbox sends them.
 func deliverAnnouncements(db *gorm.DB, mail *mailer, now time.Time) {
 	var due []Announcement
 	db.Where("notified_at IS NULL").Where(activeAnnouncementSQL, now, now).Order("id").Find(&due)
 	for _, a := range due {
-		res := db.Model(&Announcement{}).Where("id = ? AND notified_at IS NULL", a.ID).Update("notified_at", now)
-		if res.Error != nil || res.RowsAffected == 0 {
+		var users []User
+		err := db.Transaction(func(tx *gorm.DB) error {
+			res := tx.Model(&Announcement{}).Where("id = ? AND notified_at IS NULL", a.ID).Update("notified_at", now)
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return errAlreadyDelivered
+			}
+			if err := tx.Where("status = ?", UserActive).Find(&users).Error; err != nil {
+				return err
+			}
+			if mail == nil {
+				return nil
+			}
+			to := make([]string, 0, len(users))
+			for _, u := range users {
+				to = append(to, u.Email)
+			}
+			return queueEmails(tx, to, announcementSubject(a), announcementEmailBody(a), now)
+		})
+		if err != nil {
+			if !errors.Is(err, errAlreadyDelivered) {
+				log.Printf("announcement %d: %v", a.ID, err)
+			}
 			continue
 		}
-		var users []User
-		db.Where("status = ?", UserActive).Find(&users)
 		ids := make([]uint, 0, len(users))
-		to := make([]string, 0, len(users))
 		for _, u := range users {
 			ids = append(ids, u.ID)
-			to = append(to, u.Email)
 		}
 		text := "Announcement: " + a.Title
 		if a.Lab != "" {
 			text = fmt.Sprintf("Announcement for %s: %s", a.Lab, a.Title)
 		}
 		notify(db, ids, text, fmt.Sprintf("/announcements?id=%d", a.ID))
-		if mail != nil {
-			mail.sendLater(to, announcementSubject(a), announcementEmailBody(a))
-		}
 	}
 }
+
+var errAlreadyDelivered = errors.New("already delivered")
 
 func announcementSubject(a Announcement) string {
 	prefix := "[RRC] "
@@ -188,22 +213,27 @@ func announcementEmailBody(a Announcement) string {
 
 // --- EMAIL ---
 
-// mailer sends plain-text email over SMTP with STARTTLS. It is configured
-// from SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS and SMTP_FROM; without
-// SMTP_HOST it is nil and nothing is sent.
+// mailer sends plain-text email over SMTP, always encrypted: STARTTLS, or
+// TLS from the start on port 465 (or with SMTP_TLS=implicit). It is
+// configured from SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM and
+// SMTP_TLS; without SMTP_HOST it is nil and nothing is sent.
 type mailer struct {
-	host, port, user, pass, from string
-	interval                     time.Duration // pause between messages
-	tlsConfig                    *tls.Config   // nil: verify against the system roots
-	dial                         func(addr string) (net.Conn, error)
+	host, port, user, pass string
+	from                   string        // the From header: "site@lab.in" or "RRC Lab <site@lab.in>"
+	envelopeFrom           string        // the bare address for MAIL FROM; "" = from
+	implicitTLS            bool          // TLS from the first byte (port 465) instead of STARTTLS
+	interval               time.Duration // pause between messages
+	tlsConfig              *tls.Config   // nil: verify against the system roots
+	dial                   func(addr string) (net.Conn, error)
 }
 
-// mailSendMu makes batches go out one at a time, so the rate limit holds
-// across announcements.
-var mailSendMu sync.Mutex
-
-// mailWG lets tests wait for background sends.
-var mailWG sync.WaitGroup
+// Timeouts for one SMTP connection, short so a slow or hung server costs
+// seconds, not minutes. Variables so tests can shorten them.
+var (
+	mailDialTimeout     = 10 * time.Second
+	mailGreetingTimeout = 20 * time.Second // greeting, EHLO, TLS and login together
+	mailMessageTimeout  = 30 * time.Second // one message, MAIL FROM to the final reply
+)
 
 func mailerFromEnv() *mailer {
 	host := strings.TrimSpace(os.Getenv("SMTP_HOST"))
@@ -211,18 +241,45 @@ func mailerFromEnv() *mailer {
 		return nil
 	}
 	m := &mailer{host: host, port: strings.TrimSpace(os.Getenv("SMTP_PORT")), user: os.Getenv("SMTP_USER"),
-		pass: os.Getenv("SMTP_PASS"), from: strings.TrimSpace(os.Getenv("SMTP_FROM")), interval: time.Second}
+		pass: os.Getenv("SMTP_PASS"), interval: time.Second}
 	if m.port == "" {
 		m.port = "587"
 	}
-	if m.from == "" {
-		m.from = m.user
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("SMTP_TLS"))) {
+	case "implicit", "tls", "ssl":
+		m.implicitTLS = true
+	case "starttls":
+	default:
+		m.implicitTLS = m.port == "465"
 	}
-	if !plainAddress(m.from) {
-		log.Printf("SMTP_FROM %q is not an email address: announcements will not be emailed", m.from)
+	from := strings.TrimSpace(os.Getenv("SMTP_FROM"))
+	if from == "" {
+		from = strings.TrimSpace(m.user)
+	}
+	header, bare, ok := parseFrom(from)
+	if !ok {
+		log.Printf("SMTP_FROM %q is not an email address (like site@lab.in or RRC Lab <site@lab.in>): announcements will not be emailed", from)
 		return nil
 	}
+	m.from, m.envelopeFrom = header, bare
 	return m
+}
+
+// parseFrom reads a From address, bare or with a name ("RRC Lab
+// <site@lab.in>"), and returns the header form and the bare address. Line
+// breaks are refused outright, so it can never add a header.
+func parseFrom(s string) (header, bare string, ok bool) {
+	if s == "" || strings.ContainsAny(s, "\r\n") {
+		return "", "", false
+	}
+	a, err := mail.ParseAddress(s)
+	if err != nil || !plainAddress(a.Address) {
+		return "", "", false
+	}
+	if a.Name == "" {
+		return a.Address, a.Address, true
+	}
+	return a.String(), a.Address, true
 }
 
 // plainAddress accepts a bare address with no characters that could start a
@@ -232,99 +289,317 @@ func plainAddress(a string) bool {
 		!strings.HasPrefix(a, "@") && !strings.HasSuffix(a, "@")
 }
 
-// sendLater emails each address in the background, one message each, a
-// pause apart. Failures are logged.
-func (m *mailer) sendLater(to []string, subject, body string) {
-	mailWG.Add(1)
-	go func() {
-		defer mailWG.Done()
-		mailSendMu.Lock()
-		defer mailSendMu.Unlock()
-		sent := 0
-		for i, addr := range to {
-			if !plainAddress(addr) {
-				continue
-			}
-			if i > 0 && m.interval > 0 {
-				time.Sleep(m.interval)
-			}
-			if err := m.send(addr, subject, body); err != nil {
-				log.Printf("email to %s: %v", addr, err)
-				continue
-			}
-			sent++
-		}
-		log.Printf("Emailed %q to %d people", subject, sent)
-	}()
+func (m *mailer) envelope() string {
+	if m.envelopeFrom != "" {
+		return m.envelopeFrom
+	}
+	return m.from
+}
+
+var (
+	siteMailerOnce sync.Once
+	siteMailerVal  *mailer
+)
+
+// siteMailer is the mailer from the environment, read once: a bad setting
+// is logged at start, not every minute.
+func siteMailer() *mailer {
+	siteMailerOnce.Do(func() { siteMailerVal = mailerFromEnv() })
+	return siteMailerVal
 }
 
 // buildMessage is the RFC 5322 message. Header values have line breaks
-// removed and the subject is encoded, so no text can add a header.
+// removed and the subject is encoded, so no text can add a header. The body
+// is quoted-printable, so no line is ever longer than SMTP allows.
 func (m *mailer) buildMessage(to, subject, body string) []byte {
 	clean := func(s string) string { return strings.NewReplacer("\r", " ", "\n", " ").Replace(s) }
-	var b strings.Builder
+	var b bytes.Buffer
 	b.WriteString("From: " + clean(m.from) + "\r\n")
 	b.WriteString("To: " + clean(to) + "\r\n")
 	b.WriteString("Subject: " + mime.QEncoding.Encode("utf-8", clean(subject)) + "\r\n")
 	b.WriteString("Date: " + time.Now().Format(time.RFC1123Z) + "\r\n")
 	b.WriteString("MIME-Version: 1.0\r\n")
 	b.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
-	b.WriteString("Content-Transfer-Encoding: 8bit\r\n\r\n")
-	b.WriteString(strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\n", "\r\n"))
-	return []byte(b.String())
+	b.WriteString("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
+	qp := quotedprintable.NewWriter(&b)
+	qp.Write([]byte(strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\n", "\r\n")))
+	qp.Close()
+	return b.Bytes()
 }
 
-// send delivers one message. It insists on STARTTLS: credentials and mail
-// never cross the network in the clear.
-func (m *mailer) send(to, subject, body string) error {
-	addr := net.JoinHostPort(m.host, m.port)
+var errNoSTARTTLS = errors.New("the mail server does not offer STARTTLS")
+
+// mailSession is one SMTP connection, logged in, that sends many messages.
+type mailSession struct {
+	m    *mailer
+	conn net.Conn
+	c    *smtp.Client
+}
+
+// open connects, secures the connection (credentials and mail never cross
+// the network in the clear) and logs in.
+func (m *mailer) open() (*mailSession, error) {
 	dial := m.dial
 	if dial == nil {
-		dial = func(addr string) (net.Conn, error) { return net.DialTimeout("tcp", addr, 15*time.Second) }
+		dial = func(addr string) (net.Conn, error) { return net.DialTimeout("tcp", addr, mailDialTimeout) }
 	}
-	conn, err := dial(addr)
+	conn, err := dial(net.JoinHostPort(m.host, m.port))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	conn.SetDeadline(time.Now().Add(time.Minute))
-	c, err := smtp.NewClient(conn, m.host)
-	if err != nil {
-		conn.Close()
-		return err
-	}
-	defer c.Close()
-	if ok, _ := c.Extension("STARTTLS"); !ok {
-		return errors.New("the mail server does not offer STARTTLS")
-	}
+	conn.SetDeadline(time.Now().Add(mailGreetingTimeout))
 	cfg := m.tlsConfig
 	if cfg == nil {
 		cfg = &tls.Config{ServerName: m.host, MinVersion: tls.VersionTLS12}
 	}
-	if err := c.StartTLS(cfg); err != nil {
-		return err
+	raw := conn
+	if m.implicitTLS {
+		tc := tls.Client(conn, cfg)
+		if err := tc.Handshake(); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		conn = tc
+	}
+	c, err := smtp.NewClient(conn, m.host)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	fail := func(err error) (*mailSession, error) {
+		c.Close()
+		return nil, err
+	}
+	if !m.implicitTLS {
+		if ok, _ := c.Extension("STARTTLS"); !ok {
+			return fail(errNoSTARTTLS)
+		}
+		if err := c.StartTLS(cfg); err != nil {
+			return fail(err)
+		}
 	}
 	if m.user != "" {
 		if err := c.Auth(smtp.PlainAuth("", m.user, m.pass, m.host)); err != nil {
-			return err
+			return fail(err)
 		}
 	}
-	if err := c.Mail(m.from); err != nil {
-		return err
+	return &mailSession{m: m, conn: raw, c: c}, nil
+}
+
+// send delivers one message on the session. maybeDelivered is true when the
+// connection broke after the whole message went out but before the server
+// answered: it may have been accepted, so it must not be sent again.
+func (s *mailSession) send(to, subject, body string) (maybeDelivered bool, err error) {
+	s.conn.SetDeadline(time.Now().Add(mailMessageTimeout))
+	if err := s.c.Mail(s.m.envelope()); err != nil {
+		return false, err
 	}
-	if err := c.Rcpt(to); err != nil {
-		return err
+	if err := s.c.Rcpt(to); err != nil {
+		return false, err
 	}
-	w, err := c.Data()
+	w, err := s.c.Data()
+	if err != nil {
+		return false, err
+	}
+	if _, err := w.Write(s.m.buildMessage(to, subject, body)); err != nil {
+		return false, err
+	}
+	if err := w.Close(); err != nil {
+		var reply *textproto.Error
+		return !errors.As(err, &reply), err
+	}
+	return false, nil
+}
+
+func (s *mailSession) close() {
+	s.conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if s.c.Quit() != nil {
+		s.c.Close()
+	}
+}
+
+// send delivers one message on its own connection.
+func (m *mailer) send(to, subject, body string) error {
+	s, err := m.open()
 	if err != nil {
 		return err
 	}
-	if _, err := w.Write(m.buildMessage(to, subject, body)); err != nil {
-		return err
+	defer s.close()
+	_, err = s.send(to, subject, body)
+	return err
+}
+
+// --- THE OUTBOX ---
+
+// OutboxEmail is one email to one person, waiting in the database until it
+// is sent, so a restart never loses the rest of a batch. A message is
+// marked sending before it goes out and sent once the server accepts it; one
+// left sending by a crash may have been delivered, so it is given up rather
+// than sent twice.
+type OutboxEmail struct {
+	ID            uint       `json:"id"`
+	CreatedAt     time.Time  `json:"created_at"`
+	To            string     `json:"to" gorm:"not null"`
+	Subject       string     `json:"subject"`
+	Body          string     `json:"body"`
+	Attempts      int        `json:"attempts" gorm:"not null;default:0"`
+	NextAttemptAt time.Time  `json:"next_attempt_at" gorm:"index"`
+	SendingAt     *time.Time `json:"sending_at"`
+	SentAt        *time.Time `json:"sent_at" gorm:"index"`
+	FailedAt      *time.Time `json:"failed_at" gorm:"index"` // given up
+	LastError     string     `json:"last_error"`
+}
+
+const (
+	outboxBatch          = 300 // messages per run of drainOutbox
+	maxMailConnFailures  = 3   // connection failures in a row before a run stops
+	maxMailAttempts      = 8   // tries of one message before giving up
+	maxOutboxPause       = time.Hour
+	firstOutboxPause     = time.Minute
+	errInterruptedDetail = "Sending was interrupted; it may have been delivered, so it is not sent again."
+)
+
+var (
+	outboxMu    sync.Mutex // one run at a time
+	outboxPause struct {
+		sync.Mutex
+		until time.Time
+		wait  time.Duration
 	}
-	if err := w.Close(); err != nil {
-		return err
+)
+
+// queueEmails puts one message per valid address in the outbox.
+func queueEmails(tx *gorm.DB, to []string, subject, body string, now time.Time) error {
+	rows := make([]OutboxEmail, 0, len(to))
+	for _, addr := range to {
+		if plainAddress(addr) {
+			rows = append(rows, OutboxEmail{To: addr, Subject: subject, Body: body, NextAttemptAt: now})
+		}
 	}
-	return c.Quit()
+	if len(rows) == 0 {
+		return nil
+	}
+	return tx.CreateInBatches(&rows, 500).Error
+}
+
+// retryAfter is the wait before attempt n+1 of one message: 1, 2, 4 … 60 minutes.
+func retryAfter(attempts int) time.Duration {
+	d := time.Minute << min(attempts, 6)
+	return min(d, time.Hour)
+}
+
+// drainOutbox sends what is due in the outbox over one SMTP session
+// (reconnecting if the server drops it), a pause apart, and returns how many
+// went out. After maxMailConnFailures failed connections in a row it stops
+// and pauses the outbox, 1 minute, then 2, 4 … up to an hour, until a
+// message goes through. A message the server refuses for good (5xx) is
+// given up; one refused for now (4xx) is tried again later. Only one run
+// happens at a time; a second caller returns at once.
+func drainOutbox(db *gorm.DB, m *mailer, now time.Time) int {
+	if m == nil || !outboxMu.TryLock() {
+		return 0
+	}
+	defer outboxMu.Unlock()
+	outboxPause.Lock()
+	paused := now.Before(outboxPause.until)
+	outboxPause.Unlock()
+	if paused {
+		return 0
+	}
+	// No run is in progress (we hold outboxMu), so anything still marked
+	// sending was cut off by a crash or restart.
+	db.Model(&OutboxEmail{}).Where("sending_at IS NOT NULL AND sent_at IS NULL AND failed_at IS NULL").
+		Updates(map[string]interface{}{"failed_at": now, "last_error": errInterruptedDetail})
+
+	var due []OutboxEmail
+	db.Where("sent_at IS NULL AND failed_at IS NULL AND sending_at IS NULL AND next_attempt_at <= ?", now).
+		Order("id").Limit(outboxBatch).Find(&due)
+	var s *mailSession
+	defer func() {
+		if s != nil {
+			s.close()
+		}
+	}()
+	sent, connFails := 0, 0
+	retryLater := func(e OutboxEmail, err error) {
+		upd := map[string]interface{}{"sending_at": nil, "attempts": e.Attempts + 1, "last_error": truncate(err.Error(), 500),
+			"next_attempt_at": time.Now().Add(retryAfter(e.Attempts))}
+		if e.Attempts+1 >= maxMailAttempts {
+			upd["failed_at"] = time.Now()
+		}
+		db.Model(&OutboxEmail{}).Where("id = ?", e.ID).Updates(upd)
+	}
+	for i, e := range due {
+		if s == nil {
+			var err error
+			if s, err = m.open(); err != nil {
+				s = nil
+				connFails++
+				log.Printf("email: could not connect to %s: %v", m.host, err)
+				if connFails >= maxMailConnFailures {
+					outboxPause.Lock()
+					outboxPause.wait = min(max(outboxPause.wait*2, firstOutboxPause), maxOutboxPause)
+					outboxPause.until = now.Add(outboxPause.wait)
+					log.Printf("email: %d failed connections in a row; trying again in %s", connFails, outboxPause.wait)
+					outboxPause.Unlock()
+					break
+				}
+				continue
+			}
+		}
+		if i > 0 && m.interval > 0 {
+			time.Sleep(m.interval)
+		}
+		claimed := db.Model(&OutboxEmail{}).Where("id = ? AND sending_at IS NULL AND sent_at IS NULL AND failed_at IS NULL", e.ID).
+			Update("sending_at", time.Now())
+		if claimed.Error != nil || claimed.RowsAffected == 0 {
+			continue
+		}
+		maybe, err := s.send(e.To, e.Subject, e.Body)
+		if err == nil {
+			db.Model(&OutboxEmail{}).Where("id = ?", e.ID).Updates(map[string]interface{}{"sent_at": time.Now(), "last_error": ""})
+			sent++
+			connFails = 0
+			outboxPause.Lock()
+			outboxPause.wait = 0
+			outboxPause.Unlock()
+			continue
+		}
+		var reply *textproto.Error
+		switch {
+		case maybe:
+			db.Model(&OutboxEmail{}).Where("id = ?", e.ID).Updates(map[string]interface{}{"failed_at": time.Now(), "last_error": errInterruptedDetail})
+		case errors.As(err, &reply) && reply.Code >= 500:
+			db.Model(&OutboxEmail{}).Where("id = ?", e.ID).Updates(map[string]interface{}{"sending_at": nil, "failed_at": time.Now(),
+				"attempts": e.Attempts + 1, "last_error": truncate(err.Error(), 500)})
+		default:
+			retryLater(e, err)
+		}
+		if errors.As(err, &reply) && !maybe && s.c.Reset() == nil {
+			continue // the server said no to this message; the session is fine
+		}
+		log.Printf("email to %s: %v", e.To, err)
+		s.c.Close()
+		s = nil
+	}
+	if sent > 0 {
+		log.Printf("Emailed %d people", sent)
+	}
+	return sent
+}
+
+// kickOutbox starts a run in the background, for mail queued just now.
+func kickOutbox(db *gorm.DB, m *mailer) {
+	if m != nil {
+		go drainOutbox(db, m, time.Now())
+	}
+}
+
+func truncate(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n])
+	}
+	return s
 }
 
 // --- ROUTES ---
@@ -382,7 +657,8 @@ func registerAnnouncementRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin 
 			c.JSON(500, gin.H{"error": "Could not post the announcement. Please try again."})
 			return
 		}
-		deliverAnnouncements(db, mailerFromEnv(), now)
+		deliverAnnouncements(db, siteMailer(), now)
+		kickOutbox(db, siteMailer())
 		c.JSON(200, gin.H{"message": "Announcement posted", "id": a.ID})
 	})
 
@@ -411,7 +687,8 @@ func registerAnnouncementRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin 
 			c.JSON(500, gin.H{"error": "Could not save. Please try again."})
 			return
 		}
-		deliverAnnouncements(db, mailerFromEnv(), now)
+		deliverAnnouncements(db, siteMailer(), now)
+		kickOutbox(db, siteMailer())
 		c.JSON(200, gin.H{"message": "Saved"})
 	})
 

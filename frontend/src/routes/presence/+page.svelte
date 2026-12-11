@@ -1,9 +1,9 @@
 <script>
     // Who's In: sign in to a lab when you arrive, out when you leave, and see
     // who is around. /presence?lab=Main%20Lab is what a lab door's QR code
-    // opens: a one-tap sign in or out. Logged-out visitors see only how many
-    // people are in each lab; names need an account, and buddies, emergency
-    // contacts and the history are for staff.
+    // opens: a one-tap sign in or out. Logged-out visitors are asked to log in:
+    // who is in, and how many, needs an account. Buddies, emergency contacts
+    // and the history are for staff.
     import PageHeader from '$lib/ui/PageHeader.svelte';
     import EmptyState from '$lib/ui/EmptyState.svelte';
     import Modal from '$lib/ui/Modal.svelte';
@@ -26,7 +26,7 @@
     import IconHistory from '@tabler/icons-svelte-runes/icons/history';
 
     let user = null;
-    let data = { labs: [], logged_in: false };
+    let data = { labs: [], lab_names: [], logged_in: false };
     let loading = true;
     let busy = false;
     let timer;
@@ -51,9 +51,11 @@
     $: me = data.me || null;
     $: staff = !!data.staff;
     $: afterHoursNow = !!data.after_hours_now;
-    $: labNames = data.labs.map((l) => l.name);
-    $: total = data.labs.reduce((n, l) => n + l.count, 0);
-    $: if (!pickLab && labNames.length) pickLab = doorLab && labNames.includes(doorLab) ? doorLab : labNames[0];
+    $: labNames = data.lab_names?.length ? data.lab_names : data.labs.map((l) => l.name);
+    // The door card only for a lab that exists, so a made-up ?lab= link
+    // can't put any text it likes on the page.
+    $: doorKnown = !!doorLab && labNames.includes(doorLab);
+    $: if (!pickLab && labNames.length) pickLab = doorKnown ? doorLab : labNames[0];
 
     onMount(async () => {
         const params = new URLSearchParams(location.search);
@@ -254,7 +256,7 @@
 {#if loading}
     <div class="empty"><p class="empty-title">Loading…</p></div>
 {:else}
-    {#if doorLab}
+    {#if doorKnown}
         <!-- The lab door's QR code lands here -->
         <div class="card mb-3 border-primary">
             <div class="card-body text-center py-4">
@@ -300,7 +302,7 @@
 
     {#if tab === 'now'}
         <div class="row row-cards">
-            {#if data.logged_in && data.can_sign && !doorLab}
+            {#if data.logged_in && data.can_sign && !doorKnown}
                 <div class="col-12">
                     <div class="card">
                         <div class="card-body">
@@ -347,11 +349,11 @@
                 </div>
             {/if}
 
-            {#if !data.logged_in}
+            {#if !data.logged_in && !doorKnown}
                 <div class="col-12">
-                    <div class="alert alert-info mb-0">
-                        {people(total)} signed in right now. <a href={loginUrl()}>Log in</a> to see who, or to sign in yourself.
-                    </div>
+                    <EmptyState card icon={IconUsers} title="Log in to see who's in" subtitle="Who is in each lab, and how many, is shown to people with an account.">
+                        <a slot="action" class="btn btn-primary" href={loginUrl()}>Log in</a>
+                    </EmptyState>
                 </div>
             {/if}
 

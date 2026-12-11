@@ -11,6 +11,7 @@
     import { onMount } from 'svelte';
     import { api, can, getUser, loginUrl, refreshUser } from '$lib/auth.js';
     import { toast } from '$lib/toast.js';
+    import { itemHref } from '$lib/items/catalogue.js';
     import IconCart from '@tabler/icons-svelte-runes/icons/shopping-cart';
     import IconPlus from '@tabler/icons-svelte-runes/icons/plus';
     import IconTrash from '@tabler/icons-svelte-runes/icons/trash';
@@ -36,13 +37,13 @@
     // One request in detail
     let detail = null; // { request, actions }
     let detailOpen = false;
-    let step = ''; // the action being filled in: approve, reject, order, receive
+    let step = ''; // the action being filled in: approve, reject, order, receive, cancel
     let comment = '';
     let order = { order_ref: '', vendor: '', actual_cost: '' };
     let receipt = {}; // line id -> { quantity, cost }
     let created = []; // items the last receipt made
 
-    const STATUSES = ['submitted', 'approved', 'rejected', 'ordered', 'partially_received', 'received', 'closed', 'withdrawn'];
+    const STATUSES = ['submitted', 'approved', 'rejected', 'ordered', 'partially_received', 'received', 'closed', 'withdrawn', 'cancelled'];
     const URGENCY = { low: 'Low', normal: 'Normal', urgent: 'Urgent' };
 
     $: approver = can(user, 'approve_purchases');
@@ -276,6 +277,12 @@
             .map((l) => ({ line_id: l.id, quantity: Number(receipt[l.id]?.quantity) || 0, actual_unit_cost_paise: toPaise(receipt[l.id]?.cost || '') }))
             .filter((l) => l.quantity > 0);
         act('receive', { lines });
+    }
+
+    // Why it was cancelled: the comment on the step that cancelled it.
+    function cancelReason(r) {
+        const e = (r.events || []).filter((x) => x.to === 'cancelled').pop();
+        return e?.comment || '';
     }
 
     function intoLabel(l) {
@@ -550,7 +557,12 @@
                 <dt class="col-sm-4">Order</dt>
                 <dd class="col-sm-8">
                     {r.order_ref || 'No reference'}{r.vendor ? `, ${r.vendor}` : ''}{#if r.actual_cost_paise}, <span class="tabular">{money(r.actual_cost_paise)}</span>{/if}
+                    {#if r.cost_from_receipts}<div class="small text-secondary">Added up from the actual costs entered when things arrived.</div>{/if}
                 </dd>
+            {/if}
+            {#if r.status === 'cancelled' && cancelReason(r)}
+                <dt class="col-sm-4">Cancelled because</dt>
+                <dd class="col-sm-8 pre-line">{cancelReason(r)}</dd>
             {/if}
             {#if r.decision_comment}
                 <dt class="col-sm-4">{r.status === 'rejected' ? 'Declined because' : 'Comment'}</dt>
@@ -593,14 +605,15 @@
         {#if created.length}
             <div class="alert alert-success">
                 Added to the inventory:
-                {#each created as it, i}{i ? ', ' : ' '}<a href="/items/{it.id}">{it.name}{it.asset_tag ? ` (${it.asset_tag})` : ''}</a>{/each}.
+                {#each created as it, i}{i ? ', ' : ' '}<a href={itemHref(it)}>{it.name}{it.asset_tag && !it.name.endsWith(`(${it.asset_tag})`) ? ` (${it.asset_tag})` : ''}</a>{/each}.
                 Open each one to add its location and details.
             </div>
         {/if}
 
-        {#if step === 'approve' || step === 'reject'}
-            <label class="form-label" for="decision-comment">{step === 'reject' ? 'Why it is declined' : 'Comment for the requester (optional)'}</label>
-            <textarea id="decision-comment" class="form-control mb-2" rows="2" bind:value={comment} maxlength="2000" required={step === 'reject'}></textarea>
+        {#if step === 'approve' || step === 'reject' || step === 'cancel'}
+            <label class="form-label" for="decision-comment">{step === 'reject' ? 'Why it is declined' : step === 'cancel' ? 'Why it is cancelled' : 'Comment for the requester (optional)'}</label>
+            <textarea id="decision-comment" class="form-control mb-2" rows="2" bind:value={comment} maxlength="2000" required={step !== 'approve'}></textarea>
+            {#if step === 'cancel'}<div class="form-hint mb-2">The requester is told why. A cancelled request no longer counts towards spending.</div>{/if}
         {:else if step === 'order'}
             <div class="row g-2 mb-2">
                 <div class="col-12 col-sm-4">
@@ -641,6 +654,8 @@
                 <button class="btn btn-primary" type="button" on:click={sendOrder} disabled={busy}>Mark as ordered</button>
             {:else if step === 'receive'}
                 <button class="btn btn-primary" type="button" on:click={sendReceipt} disabled={busy}>Record what arrived</button>
+            {:else if step === 'cancel'}
+                <button class="btn btn-danger" type="button" on:click={() => act('cancel', { comment })} disabled={busy || !comment.trim()}>Cancel request</button>
             {/if}
         {:else}
             <button class="btn me-auto" type="button" on:click={close}>Close</button>
@@ -651,6 +666,7 @@
             {#if has('approve')}<button class="btn btn-success" type="button" on:click={() => (step = 'approve')}>Approve</button>{/if}
             {#if has('order')}<button class="btn btn-primary" type="button" on:click={() => (step = 'order')}>Mark as ordered</button>{/if}
             {#if has('receive')}<button class="btn btn-primary" type="button" on:click={() => (step = 'receive')}>Record what arrived</button>{/if}
+            {#if has('cancel')}<button class="btn btn-outline-danger" type="button" on:click={() => (step = 'cancel')}>Cancel request</button>{/if}
             {#if has('close')}<button class="btn" type="button" on:click={() => act('close')} disabled={busy}>Close request</button>{/if}
         {/if}
     </svelte:fragment>
