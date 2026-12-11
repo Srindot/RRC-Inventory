@@ -336,16 +336,29 @@ an item or send a print that needs a training.
   quantity, estimated cost each), why, an optional research thread you are a
   member of, the funding source or grant, and how urgent it is. Save it as a
   draft or send it for approval; you can withdraw it until it is decided.
+  Drafts are yours alone until you send them. One person can make up to 20
+  requests a day.
 - Profs and Lab Admins (*Approve purchases*) approve or decline it (declining needs a
   reason), mark it ordered (order reference, vendor, actual cost), record what
   arrives (part of a line at a time is fine) and close it. Every step is
   recorded with who did it and when; the requester is notified of each one and
   approvers of each new request. Nobody approves their own request unless they
   are the only approver.
+- An approver can cancel an approved or ordered request, with a reason (the
+  requester is told). Cancelled requests don't count towards spending.
+- The actual cost is the order total typed in when it is ordered. Without
+  one, it is added up from the actual cost each entered when things arrive
+  (quantity received × actual cost each).
 - When something arrives: a line linked to a consumable raises its stock and
-  logs a restock on the item; a line for new equipment adds one item per unit
-  (each with its own asset tag) and a line for a new consumable adds one
-  stocked item, with cost, purchase date and funding source filled in.
+  logs a restock on the item; a line linked to pooled equipment (a total
+  quantity above 1) raises that total; a line for new equipment, or more of
+  per-unit equipment, adds one item per unit (each with its own asset tag,
+  at most 100 a line and 200 new items a receipt); a line for a new
+  consumable adds one stocked item. Cost, purchase date and funding source
+  are filled in. Names stay unique so every item can be edited: units bought
+  together are named after their tags, "Oscilloscope (RRC-0153)".
+- A linked item that was merged into another is followed to it; one deleted
+  since is made again from the line.
 - Staff see all requests with filters (status, thread, funding source), a CSV
   export, and spending per research thread and per funding source.
 
@@ -362,9 +375,17 @@ Staff with *Post announcements* post them with a title, plain text, a level
   email if email is set up (below).
 
 Email is optional and used only for announcements. Set `SMTP_HOST`,
-`SMTP_PORT` (default 587), `SMTP_USER`, `SMTP_PASS` and `SMTP_FROM` in `.env`;
-the server must offer STARTTLS. Emails go out in the background, one a second.
-Without `SMTP_HOST` nothing is emailed.
+`SMTP_PORT` (default 587), `SMTP_USER`, `SMTP_PASS` and `SMTP_FROM` (an
+address, or `RRC Lab <rrc-lab@example.org>`) in `.env`. Mail is always
+encrypted: STARTTLS, or TLS from the start on port 465 (`SMTP_TLS=implicit`
+or `starttls` overrides the guess). Without `SMTP_HOST` nothing is emailed.
+
+Each email waits in an outbox table until it is sent, so a restart doesn't
+lose the rest of a batch. The background loop sends them over one
+connection, one a second. If the mail server can't be reached three times in
+a row it stops and tries again after 1 minute, then 2, 4 … up to an hour. A
+message refused for good is given up; one cut off mid-send by a restart is
+not sent again, because it may already have been delivered.
 
 ### Who's In
 
@@ -372,8 +393,8 @@ Without `SMTP_HOST` nothing is emailed.
 signs in to a lab on arrival and out on leaving; signing in elsewhere signs
 you out of the first lab.
 
-- Logged-out visitors see only how many people are in each lab; names need an
-  account. Staff (manage users, manage inventory or view reports) also see
+- Who is in each lab, and how many, needs an account; logged-out visitors are
+  asked to log in. Staff (manage users, manage inventory or view reports) also see
   after-hours buddies and personal emergency contacts, can sign someone out,
   and get the after-hours list and the history (who was in a lab at a given
   time, with CSV export).
@@ -382,6 +403,8 @@ you out of the first lab.
   and shown on the after-hours list; nobody is notified.
 - Anyone who forgets is signed out after `PRESENCE_MAX_HOURS` (default 14),
   or at `PRESENCE_SIGN_OUT_AT` (e.g. `23:59`) if set, marked as automatic.
+  The fixed time doesn't apply to sessions started after hours; they get
+  only the maximum stay. One person can sign in up to 30 times an hour.
 - Staff print a QR code for each lab door (Door QR Codes tab); scanning it
   opens a one-tap sign in or out for that lab.
 - The emergency contact list on the page is kept by staff. Everyone can add

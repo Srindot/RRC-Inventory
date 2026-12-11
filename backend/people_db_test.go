@@ -5,11 +5,14 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 func newPeopleTest(t *testing.T) *labTest {
@@ -61,12 +64,12 @@ func TestDBPurchaseWorkflowAndPerms(t *testing.T) {
 	}
 	path := func(action string) string { return fmt.Sprintf("/api/purchases/%d/%s", id, action) }
 
-	// Others can't see or move it; approvers can't approve a draft.
+	// Others can't see or move it; to approvers a draft isn't there yet.
 	if code, _ := lt.do("GET", fmt.Sprintf("/api/purchases/%d", id), bToken, nil); code != 404 {
 		t.Fatalf("another student reading it: got %d, want 404", code)
 	}
-	if code, _ := lt.do("POST", path("approve"), mToken, nil); code != 409 {
-		t.Fatalf("approving a draft: got %d, want 409", code)
+	if code, _ := lt.do("POST", path("approve"), mToken, nil); code != 404 {
+		t.Fatalf("approving a draft: got %d, want 404", code)
 	}
 	if code, _ := lt.do("POST", path("submit"), aToken, nil); code != 200 {
 		t.Fatalf("submit: %d", code)
@@ -192,7 +195,7 @@ func TestDBPurchaseReceiptRestocksAndCreatesItems(t *testing.T) {
 	}
 	lt.db.First(&solder, solder.ID)
 	var count int64
-	lt.db.Model(&Item{}).Where("name = ?", "Oscilloscope").Count(&count)
+	lt.db.Model(&Item{}).Where("name LIKE ?", "Oscilloscope%").Count(&count)
 	if solder.StockLevel != 13 || count != 0 {
 		t.Fatalf("a refused receipt changed things: stock %d, %d scopes", solder.StockLevel, count)
 	}
@@ -207,10 +210,16 @@ func TestDBPurchaseReceiptRestocksAndCreatesItems(t *testing.T) {
 		t.Fatalf("receive: %d %v", code, out)
 	}
 	var scopes []Item
-	lt.db.Where("name = ?", "Oscilloscope").Order("id").Find(&scopes)
+	lt.db.Where("name LIKE ?", "Oscilloscope%").Order("id").Find(&scopes)
 	if len(scopes) != 2 || scopes[0].AssetTag == nil || *scopes[0].AssetTag == *scopes[1].AssetTag ||
 		scopes[0].PurchaseCostPaise != 3000000 || scopes[0].FundingSource != "Lab budget" || scopes[0].PurchaseDate == nil {
 		t.Fatalf("new equipment: %+v", scopes)
+	}
+	// Two of the same: each is named after its own tag, so both can be edited.
+	for _, s := range scopes {
+		if s.Name != "Oscilloscope ("+*s.AssetTag+")" {
+			t.Fatalf("unit name %q for %s", s.Name, *s.AssetTag)
+		}
 	}
 	if evs := lt.events(scopes[0].ID); len(evs) != 1 || evs[0].Kind != EventCreated || evs[0].Detail != fmt.Sprintf("Received from purchase request #%d", id) {
 		t.Fatalf("new item history: %+v", evs)
@@ -313,19 +322,120 @@ func TestDBAnnouncementEmailsThroughFakeSMTP(t *testing.T) {
 	lt := newPeopleTest(t)
 	lt.user("asha", "Student")
 	maya, _ := lt.user("maya", "Lab Admin")
+	lt.user("bilal", "Student")
+	lt.user("nobody", "Student") // the fake server refuses nobody@…
 	f := newFakeSMTP(t)
 	m := f.mailer()
 	lt.db.Create(&Announcement{Title: "Power cut", Body: "Save your work.", Severity: SeverityWarning, StartsAt: time.Now(), AuthorID: maya.ID, AuthorName: "maya"})
-	deliverAnnouncements(lt.db, m, time.Now())
-	mailWG.Wait()
+	now := time.Now()
+	deliverAnnouncements(lt.db, m, now)
+	deliverAnnouncements(lt.db, m, now) // a second run queues nothing more
+	var queued int64
+	lt.db.Model(&OutboxEmail{}).Count(&queued)
+	if queued != 4 || len(f.got()) != 0 {
+		t.Fatalf("queued %d, sent %d before the outbox ran; want 4 queued, none sent", queued, len(f.got()))
+	}
+	// A message cut off by a restart while sending may have gone out: it is
+	// given up, never sent twice.
+	var cut OutboxEmail
+	lt.db.Where("\"to\" LIKE ?", "bilal@%").First(&cut)
+	lt.db.Model(&cut).Update("sending_at", now)
+
+	if n := drainOutbox(lt.db, m, now); n != 2 {
+		t.Fatalf("drain sent %d, want 2", n)
+	}
 	got := f.got()
-	if len(got) != 2 {
-		t.Fatalf("want 2 emails, got %d", len(got))
+	if len(got) != 2 || f.connections() != 1 {
+		t.Fatalf("want 2 emails over 1 connection, got %d over %d", len(got), f.connections())
 	}
 	for _, g := range got {
 		if !g.tls || !strings.Contains(g.data, "Subject: [RRC] Power cut") || !strings.Contains(g.data, "Save your work.") {
 			t.Fatalf("email: %+v", g)
 		}
+	}
+	lt.db.First(&cut, cut.ID)
+	if cut.SentAt != nil || cut.FailedAt == nil {
+		t.Fatalf("interrupted message: %+v", cut)
+	}
+	var refused OutboxEmail
+	lt.db.Where("\"to\" LIKE ?", "nobody@%").First(&refused)
+	if refused.FailedAt == nil || !strings.Contains(refused.LastError, "550") {
+		t.Fatalf("refused recipient: %+v", refused)
+	}
+	// Nothing is sent twice.
+	if n := drainOutbox(lt.db, m, now.Add(time.Hour)); n != 0 || len(f.got()) != 2 {
+		t.Fatalf("second drain sent %d", n)
+	}
+}
+
+// A hung mail server: the run stops after a few failed connections instead
+// of waiting on every recipient, keeps the messages, pauses, and sends them
+// once the server is back.
+func TestDBOutboxHungServerBacksOff(t *testing.T) {
+	lt := newPeopleTest(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var mu sync.Mutex
+	dials := 0
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close() // silent
+		}
+	}()
+	old := mailGreetingTimeout
+	mailGreetingTimeout = 100 * time.Millisecond
+	defer func() { mailGreetingTimeout = old }()
+	outboxPause.Lock()
+	outboxPause.until, outboxPause.wait = time.Time{}, 0
+	outboxPause.Unlock()
+	defer func() {
+		outboxPause.Lock()
+		outboxPause.until, outboxPause.wait = time.Time{}, 0
+		outboxPause.Unlock()
+	}()
+
+	hung := &mailer{host: "localhost", port: "25", from: "site@lab.in",
+		dial: func(string) (net.Conn, error) {
+			mu.Lock()
+			dials++
+			mu.Unlock()
+			return net.Dial("tcp", ln.Addr().String())
+		}}
+	now := time.Now()
+	to := []string{}
+	for i := 0; i < 20; i++ {
+		to = append(to, fmt.Sprintf("p%d@lab.in", i))
+	}
+	if err := queueEmails(lt.db, to, "Hi", "Hello", now); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if n := drainOutbox(lt.db, hung, now); n != 0 {
+		t.Fatalf("sent %d through a hung server", n)
+	}
+	if d := time.Since(start); d > 5*time.Second || dials != maxMailConnFailures {
+		t.Fatalf("took %s and %d connections, want under 5s and %d", d, dials, maxMailConnFailures)
+	}
+	// Paused: the next minute's run doesn't try again.
+	if drainOutbox(lt.db, hung, now.Add(30*time.Second)); dials != maxMailConnFailures {
+		t.Fatalf("tried again during the pause: %d connections", dials)
+	}
+	var waiting int64
+	lt.db.Model(&OutboxEmail{}).Where("sent_at IS NULL AND failed_at IS NULL").Count(&waiting)
+	if waiting != 20 {
+		t.Fatalf("%d messages still waiting, want 20", waiting)
+	}
+	// The server is back: after the pause everything goes, on one connection.
+	f := newFakeSMTP(t)
+	if n := drainOutbox(lt.db, f.mailer(), now.Add(2*time.Minute)); n != 20 || f.connections() != 1 {
+		t.Fatalf("after the pause: sent %d over %d connections", n, f.connections())
 	}
 }
 
@@ -359,10 +469,13 @@ func TestDBPresenceSignInOut(t *testing.T) {
 		t.Fatal("a second open session was saved")
 	}
 
-	// Logged out: counts only. Logged in: names. Staff: emergency contacts.
+	// Logged out: lab names only, no names or counts. Logged in: names.
+	// Staff: emergency contacts.
 	lt.db.Create(&UserEmergencyContact{UserID: asha.ID, Name: "Amma", Phone: "98765 43210"})
 	code, out := lt.do("GET", "/api/presence", "", nil)
-	if code != 200 || strings.Contains(fmt.Sprint(out), "asha") || strings.Contains(fmt.Sprint(out), "Amma") {
+	if code != 200 || strings.Contains(fmt.Sprint(out), "asha") || strings.Contains(fmt.Sprint(out), "Amma") ||
+		strings.Contains(fmt.Sprint(out), "count") || len(out["labs"].([]interface{})) != 0 ||
+		!strings.Contains(fmt.Sprint(out["lab_names"]), "Mech Lab") {
 		t.Fatalf("anonymous view: %d %v", code, out)
 	}
 	_, out = lt.do("GET", "/api/presence", aToken, nil)
@@ -430,5 +543,321 @@ func TestDBPresenceAfterHoursAndAutoSignOut(t *testing.T) {
 	}
 	if n := lt.notes(asha.ID); len(n) != 1 {
 		t.Fatalf("person not told about the auto sign-out: %v", n)
+	}
+
+	// With PRESENCE_SIGN_OUT_AT 23:59, someone who signed in at 22:30 is
+	// still in at midnight; a daytime session ends at 23:59.
+	cfg.signOutAt = 23*60 + 59
+	at2230 := time.Date(2026, 12, 9, 22, 30, 0, 0, time.Local)
+	if _, _, err := signIn(lt.db, cfg, asha, signInInput{Lab: "Main Lab", Alone: true}, at2230); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := signIn(lt.db, cfg, bilal, signInInput{Lab: "Main Lab"}, at2230.Add(-10*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if n := autoSignOut(lt.db, cfg, at2230.Add(2*time.Hour)); n != 1 {
+		t.Fatalf("at 00:30 signed out %d, want 1 (the daytime session)", n)
+	}
+	var stillIn int64
+	lt.db.Model(&PresenceSession{}).Where("user_id = ? AND signed_out_at IS NULL", asha.ID).Count(&stillIn)
+	if stillIn != 1 {
+		t.Fatal("the after-hours session was ended at 23:59")
+	}
+}
+
+func TestDBPresenceSignInRateLimit(t *testing.T) {
+	lt := newPeopleTest(t)
+	asha, _ := lt.user("asha", "Student")
+	cfg := presenceConfig{maxStay: 14 * time.Hour, signOutAt: -1}
+	noon := time.Date(2026, 12, 8, 12, 0, 0, 0, time.Local)
+	labs := []string{"Main Lab", "Mech Lab"}
+	for i := 0; i < maxSignInsPerHour; i++ {
+		if _, _, err := signIn(lt.db, cfg, asha, signInInput{Lab: labs[i%2]}, noon.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatalf("sign-in %d: %v", i+1, err)
+		}
+	}
+	if _, _, err := signIn(lt.db, cfg, asha, signInInput{Lab: labs[maxSignInsPerHour%2]}, noon.Add(time.Minute)); err != errSignInLimit {
+		t.Fatalf("sign-in over the limit: %v", err)
+	}
+	if _, _, err := signIn(lt.db, cfg, asha, signInInput{Lab: labs[maxSignInsPerHour%2]}, noon.Add(61*time.Minute)); err != nil {
+		t.Fatalf("an hour later: %v", err)
+	}
+}
+
+// --- Purchase review fixes ---
+
+// orderedPurchase makes a request with lines, approved and ordered (with
+// orderBody), and returns it with its lines.
+func (lt *labTest) orderedPurchase(aToken, mToken string, orderBody map[string]interface{}, lines ...map[string]interface{}) (uint, []PurchaseLine) {
+	lt.t.Helper()
+	id := lt.purchase(aToken, map[string]interface{}{"reason": "Needed", "funding_source": "Grant A", "submit": true, "lines": lines})
+	if code, out := lt.do("POST", fmt.Sprintf("/api/purchases/%d/approve", id), mToken, nil); code != 200 {
+		lt.t.Fatalf("approve: %d %v", code, out)
+	}
+	if code, out := lt.do("POST", fmt.Sprintf("/api/purchases/%d/order", id), mToken, orderBody); code != 200 {
+		lt.t.Fatalf("order: %d %v", code, out)
+	}
+	var ls []PurchaseLine
+	lt.db.Where("request_id = ?", id).Order("id").Find(&ls)
+	return id, ls
+}
+
+func (lt *labTest) receive(token string, id uint, got ...map[string]interface{}) (int, map[string]interface{}) {
+	return lt.do("POST", fmt.Sprintf("/api/purchases/%d/receive", id), token, map[string]interface{}{"lines": got})
+}
+
+// Received items, and the item they were more of, can be edited in both
+// item editors (the catalogue's and the old admin one).
+func TestDBPurchaseReceivedItemsAreEditable(t *testing.T) {
+	lt := newPeopleTest(t)
+	_, aToken := lt.user("asha", "Student")
+	_, mToken := lt.user("maya", "Lab Admin")
+	scope := Item{Name: "Oscilloscope", NameKey: itemKey("Oscilloscope"), Kind: ItemKindEquipment, TotalQuantity: 1, Category: "Test gear"}
+	lt.db.Create(&scope)
+	lt.db.Create(&Item{Name: "Drill", NameKey: itemKey("Drill"), Kind: ItemKindEquipment})
+	id, lines := lt.orderedPurchase(aToken, mToken, map[string]interface{}{"order_ref": "PO-2"},
+		map[string]interface{}{"description": "Oscilloscope", "quantity": 2, "unit_cost_paise": 100, "item_id": scope.ID},
+		map[string]interface{}{"description": "Drill", "quantity": 1, "unit_cost_paise": 100, "into": "equipment"},
+		map[string]interface{}{"description": "Hot glue", "quantity": 1, "unit_cost_paise": 100, "into": "equipment"})
+	code, out := lt.receive(mToken, id, map[string]interface{}{"line_id": lines[0].ID, "quantity": 2},
+		map[string]interface{}{"line_id": lines[1].ID, "quantity": 1}, map[string]interface{}{"line_id": lines[2].ID, "quantity": 1})
+	if code != 200 {
+		t.Fatalf("receive: %d %v", code, out)
+	}
+	var made []Item
+	lt.db.Where("notes LIKE ?", "From purchase request%").Order("id").Find(&made)
+	if len(made) != 4 {
+		t.Fatalf("made %d items, want 4", len(made))
+	}
+	names := map[string]bool{}
+	for _, it := range made {
+		names[it.Name] = true
+	}
+	if !names["Hot glue"] || names["Drill"] || names["Oscilloscope"] || made[0].Category != "Test gear" {
+		t.Fatalf("names: %v", names)
+	}
+	for _, it := range append(made, scope) {
+		if code, out := lt.do("PUT", fmt.Sprintf("/api/catalogue/items/%d", it.ID), mToken, map[string]interface{}{"name": it.Name, "notes": "checked"}); code != 200 {
+			t.Fatalf("catalogue edit of %q: %d %v", it.Name, code, out)
+		}
+		if code, out := lt.do("PUT", fmt.Sprintf("/api/admin/items/%d", it.ID), mToken, map[string]interface{}{"name": it.Name, "notes": "checked again"}); code != 200 {
+			t.Fatalf("admin edit of %q: %d %v", it.Name, code, out)
+		}
+	}
+	// The links on the page go to each item.
+	for _, c := range out["created_items"].([]interface{}) {
+		if c.(map[string]interface{})["id"].(float64) == 0 {
+			t.Fatalf("created item without an id: %v", c)
+		}
+	}
+}
+
+// More of pooled equipment raises its count; more of per-unit equipment has
+// the 100-a-line cap, checked when the request is made; a receipt makes at
+// most maxItemsPerReceipt new items.
+func TestDBPurchaseEquipmentCapsAndPools(t *testing.T) {
+	lt := newPeopleTest(t)
+	_, aToken := lt.user("asha", "Student")
+	_, mToken := lt.user("maya", "Lab Admin")
+	pool := Item{Name: "Jumper wire kit", NameKey: itemKey("Jumper wire kit"), Kind: ItemKindEquipment, TotalQuantity: 10}
+	single := Item{Name: "UR5", NameKey: itemKey("UR5"), Kind: ItemKindEquipment, TotalQuantity: 1}
+	lt.db.Create(&pool)
+	lt.db.Create(&single)
+	tooMany := map[string]interface{}{"reason": "x", "lines": []map[string]interface{}{{"description": "UR5", "quantity": 3000, "item_id": single.ID}}}
+	if code, out := lt.do("POST", "/api/purchases", aToken, tooMany); code != 400 || !strings.Contains(fmt.Sprint(out["error"]), "at most 100") {
+		t.Fatalf("3000 more of per-unit equipment: %d %v", code, out)
+	}
+	id, lines := lt.orderedPurchase(aToken, mToken, map[string]interface{}{},
+		map[string]interface{}{"description": "Jumper wire kit", "quantity": 3000, "item_id": pool.ID})
+	if code, out := lt.receive(mToken, id, map[string]interface{}{"line_id": lines[0].ID, "quantity": 3000}); code != 200 || len(out["created_items"].([]interface{})) != 0 {
+		t.Fatalf("receiving a pool: %d %v", code, out)
+	}
+	var items int64
+	lt.db.Model(&Item{}).Count(&items)
+	lt.db.First(&pool, pool.ID)
+	if items != 2 || pool.TotalQuantity != 3010 {
+		t.Fatalf("%d items, pool of %d; want 2 items and 3010", items, pool.TotalQuantity)
+	}
+	if evs := lt.events(pool.ID); len(evs) != 1 || evs[0].QuantityDelta != 3000 {
+		t.Fatalf("pool history: %+v", evs)
+	}
+
+	// 3 lines of 100 new units: one receipt of all 300 is refused, whole.
+	big := map[string]interface{}{"description": "Servo", "quantity": 100, "into": "equipment"}
+	id, lines = lt.orderedPurchase(aToken, mToken, map[string]interface{}{}, big, big, big)
+	all := []map[string]interface{}{}
+	for _, l := range lines {
+		all = append(all, map[string]interface{}{"line_id": l.ID, "quantity": 100})
+	}
+	if code, out := lt.receive(mToken, id, all...); code != 400 || !strings.Contains(fmt.Sprint(out["error"]), "at most") {
+		t.Fatalf("300 new items in one receipt: %d %v", code, out)
+	}
+	if code, out := lt.receive(mToken, id, all[:2]...); code != 200 || len(out["created_items"].([]interface{})) != 200 {
+		t.Fatalf("200 in one receipt: %d", code)
+	}
+	var tags []string
+	lt.db.Model(&Item{}).Where("name LIKE ?", "Servo (%").Order("asset_tag").Pluck("asset_tag", &tags)
+	seen := map[string]bool{}
+	for _, tag := range tags {
+		seen[tag] = true
+	}
+	if len(tags) != 200 || len(seen) != 200 {
+		t.Fatalf("%d servos with %d distinct tags", len(tags), len(seen))
+	}
+	// The next item anyone adds still gets a fresh tag.
+	var next Item
+	lt.db.Transaction(func(tx *gorm.DB) error { return tx.Create(&Item{Name: "After", NameKey: "after"}).Error })
+	lt.db.Where("name = ?", "After").First(&next)
+	if seen[*next.AssetTag] {
+		t.Fatalf("tag %s handed out twice", *next.AssetTag)
+	}
+}
+
+// A linked item merged into another is followed; one deleted for good is
+// replaced by a new item, so the request can still be received and closed.
+func TestDBPurchaseLinkedItemMergedOrDeleted(t *testing.T) {
+	lt := newPeopleTest(t)
+	_, aToken := lt.user("asha", "Student")
+	_, mToken := lt.user("maya", "Lab Admin")
+	dup := Item{Name: "Solder", NameKey: itemKey("Solder"), Kind: ItemKindConsumable, StockLevel: 1}
+	real := Item{Name: "Solder wire", NameKey: itemKey("Solder wire"), Kind: ItemKindConsumable, StockLevel: 5}
+	gone := Item{Name: "Flux pen", NameKey: itemKey("Flux pen"), Kind: ItemKindConsumable, StockLevel: 2, Unit: "pens"}
+	for _, it := range []*Item{&dup, &real, &gone} {
+		lt.db.Create(it)
+	}
+	id, lines := lt.orderedPurchase(aToken, mToken, map[string]interface{}{},
+		map[string]interface{}{"description": "Solder", "quantity": 4, "item_id": dup.ID},
+		map[string]interface{}{"description": "Flux pen", "quantity": 3, "item_id": gone.ID})
+	if code, out := lt.do("POST", fmt.Sprintf("/api/admin/items/%d/merge", dup.ID), mToken, map[string]interface{}{"into_id": real.ID}); code != 200 {
+		t.Fatalf("merge: %d %v", code, out)
+	}
+	if code, out := lt.do("DELETE", fmt.Sprintf("/api/admin/items/%d", gone.ID), mToken, nil); code != 200 {
+		t.Fatalf("delete: %d %v", code, out)
+	}
+	code, out := lt.receive(mToken, id, map[string]interface{}{"line_id": lines[0].ID, "quantity": 4}, map[string]interface{}{"line_id": lines[1].ID, "quantity": 3})
+	if code != 200 {
+		t.Fatalf("receive after merge and delete: %d %v", code, out)
+	}
+	lt.db.First(&real, real.ID)
+	if real.StockLevel != 9 {
+		t.Fatalf("merged-into item has %d, want 9", real.StockLevel)
+	}
+	var again Item
+	if err := lt.db.Where("name = ? AND id <> ?", "Flux pen", gone.ID).First(&again).Error; err != nil || again.StockLevel != 3 || again.Kind != ItemKindConsumable || again.Unit != "pens" {
+		t.Fatalf("replacement for the deleted item: %+v %v", again, err)
+	}
+	lt.db.Where("request_id = ?", id).Order("id").Find(&lines)
+	if *lines[0].ItemID != real.ID || *lines[1].ItemID != again.ID {
+		t.Fatalf("lines not re-linked: %v %v", *lines[0].ItemID, *lines[1].ItemID)
+	}
+	if code, _ := lt.do("POST", fmt.Sprintf("/api/purchases/%d/close", id), mToken, nil); code != 200 {
+		t.Fatalf("close: %d", code)
+	}
+}
+
+// Cancel after approval: approvers only, with a reason; the requester is
+// told; it leaves the queue and the spending.
+func TestDBPurchaseCancel(t *testing.T) {
+	lt := newPeopleTest(t)
+	asha, aToken := lt.user("asha", "Student")
+	_, mToken := lt.user("maya", "Lab Admin")
+	id, _ := lt.orderedPurchase(aToken, mToken, map[string]interface{}{"actual_cost_paise": 5000},
+		map[string]interface{}{"description": "Lidar", "quantity": 1, "unit_cost_paise": 5000})
+	path := fmt.Sprintf("/api/purchases/%d/cancel", id)
+	if code, _ := lt.do("POST", path, aToken, map[string]string{"comment": "no"}); code != 403 {
+		t.Fatalf("requester cancelling: %d", code)
+	}
+	if code, _ := lt.do("POST", path, mToken, nil); code != 400 {
+		t.Fatalf("cancel without a reason: %d", code)
+	}
+	_, detail := lt.do("GET", fmt.Sprintf("/api/purchases/%d", id), mToken, nil)
+	if !strings.Contains(fmt.Sprint(detail["actions"]), "cancel") {
+		t.Fatalf("cancel not offered: %v", detail["actions"])
+	}
+	if code, out := lt.do("POST", path, mToken, map[string]string{"comment": "Vendor out of stock"}); code != 200 || lt.purchaseStatus(id) != PurchaseCancelled {
+		t.Fatalf("cancel: %d %v", code, out)
+	}
+	if n := lt.notes(asha.ID); !strings.Contains(n[len(n)-1], "cancelled") || !strings.Contains(n[len(n)-1], "Vendor out of stock") {
+		t.Fatalf("requester notes: %v", n)
+	}
+	if s, _ := purchaseSpending(lt.db, time.Time{}, time.Time{}); s.ApprovedPaise != 0 || s.SpentPaise != 0 {
+		t.Fatalf("cancelled request counted in spending: %+v", s)
+	}
+	if code, raw, _ := lt.send("GET", "/api/purchases?scope=approvals", mToken, "", nil); code != 200 || strings.Contains(string(raw), "Lidar") {
+		t.Fatalf("cancelled request still in the approvals queue: %d %s", code, raw)
+	}
+	if code, _ := lt.do("POST", fmt.Sprintf("/api/purchases/%d/receive", id), mToken, map[string]interface{}{"lines": []interface{}{}}); code != 409 {
+		t.Fatalf("receiving a cancelled request: %d", code)
+	}
+}
+
+// Actual unit costs from receipts add up to the request's actual cost when
+// no order total was given; a typed-in order total wins.
+func TestDBPurchaseActualCostFromReceipts(t *testing.T) {
+	lt := newPeopleTest(t)
+	_, aToken := lt.user("asha", "Student")
+	_, mToken := lt.user("maya", "Lab Admin")
+	line := func() map[string]interface{} {
+		return map[string]interface{}{"description": "Motor", "quantity": 4, "unit_cost_paise": 1000}
+	}
+	id, lines := lt.orderedPurchase(aToken, mToken, map[string]interface{}{}, line(), line())
+	lt.receive(mToken, id, map[string]interface{}{"line_id": lines[0].ID, "quantity": 2, "actual_unit_cost_paise": 1200})
+	var r PurchaseRequest
+	lt.db.First(&r, id)
+	if r.ActualCostPaise != 2400 || !r.CostFromReceipts {
+		t.Fatalf("after 2 at ₹12: %d %v", r.ActualCostPaise, r.CostFromReceipts)
+	}
+	lt.receive(mToken, id, map[string]interface{}{"line_id": lines[0].ID, "quantity": 2}, map[string]interface{}{"line_id": lines[1].ID, "quantity": 4, "actual_unit_cost_paise": 900})
+	lt.db.First(&r, id)
+	if r.ActualCostPaise != 4800+3600 {
+		t.Fatalf("after all: %d", r.ActualCostPaise)
+	}
+	if s, _ := purchaseSpending(lt.db, time.Time{}, time.Time{}); s.SpentPaise != 8400 {
+		t.Fatalf("spending: %+v", s)
+	}
+
+	// With an order total, receipts don't change it.
+	id, lines = lt.orderedPurchase(aToken, mToken, map[string]interface{}{"actual_cost_paise": 5000}, line())
+	lt.receive(mToken, id, map[string]interface{}{"line_id": lines[0].ID, "quantity": 4, "actual_unit_cost_paise": 1500})
+	r = PurchaseRequest{}
+	lt.db.First(&r, id)
+	if r.ActualCostPaise != 5000 || r.CostFromReceipts {
+		t.Fatalf("order total overwritten: %d", r.ActualCostPaise)
+	}
+}
+
+// Approve and Decline aren't offered on your own request (unless you are
+// the only approver); other people's drafts are not found; requests per
+// day are capped.
+func TestDBPurchaseOwnRequestDraftsAndRateLimit(t *testing.T) {
+	lt := newPeopleTest(t)
+	_, aToken := lt.user("asha", "Student")
+	_, mToken := lt.user("maya", "Lab Admin")
+	lt.user("kiran", "Lab Admin")
+	body := func(submit bool) map[string]interface{} {
+		return map[string]interface{}{"reason": "x", "submit": submit, "lines": []map[string]interface{}{{"description": "Cable", "quantity": 1}}}
+	}
+	own := lt.purchase(mToken, body(true))
+	_, out := lt.do("GET", fmt.Sprintf("/api/purchases/%d", own), mToken, nil)
+	if acts := fmt.Sprint(out["actions"]); strings.Contains(acts, "approve") || strings.Contains(acts, "reject") {
+		t.Fatalf("own request offers %s", acts)
+	}
+	if code, _ := lt.do("POST", fmt.Sprintf("/api/purchases/%d/approve", own), mToken, nil); code != 403 {
+		t.Fatalf("approving own: %d", code)
+	}
+
+	draft := lt.purchase(aToken, body(false))
+	if code, _ := lt.do("GET", fmt.Sprintf("/api/purchases/%d", draft), mToken, nil); code != 404 {
+		t.Fatalf("an approver reading someone's draft: %d", code)
+	}
+	if code, _ := lt.do("GET", fmt.Sprintf("/api/purchases/%d", draft), aToken, nil); code != 200 {
+		t.Fatalf("the requester reading their draft: %d", code)
+	}
+
+	for i := 1; i < maxPurchasesPerDay; i++ { // one already made
+		lt.purchase(aToken, body(false))
+	}
+	if code, out := lt.do("POST", "/api/purchases", aToken, body(false)); code != 429 || !strings.Contains(fmt.Sprint(out["error"]), "Try again tomorrow") {
+		t.Fatalf("request %d of the day: %d %v", maxPurchasesPerDay+1, code, out)
 	}
 }
