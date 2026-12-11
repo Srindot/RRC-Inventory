@@ -550,6 +550,8 @@
                 {/if}
                 {#if status && !status.queue_ready}
                     <div class="small text-secondary">The print queue is starting up. Try again in a minute.</div>
+                {:else if status?.state === 'asleep'}
+                    <div class="small text-secondary">The printer is waking up. Your document will print once it's ready.</div>
                 {:else if status && !status.online}
                     <div class="small text-secondary">The printer is offline. Your document will wait in the queue until it is back.</div>
                 {/if}

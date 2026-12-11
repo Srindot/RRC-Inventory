@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path"
@@ -151,6 +152,8 @@ type PaperPrinter struct {
 	cfg    PaperConfig
 	db     *gorm.DB
 	client *http.Client
+	// wakeAddr is where wake knocks; empty means the printer's port 80.
+	wakeAddr string
 
 	mu     sync.Mutex
 	status PaperStatus
@@ -232,11 +235,44 @@ func (pp *PaperPrinter) Status(ctx context.Context) PaperStatus {
 			st.State, st.Message, st.Reasons = "offline", "", []string{}
 		}
 	}
+	if !st.Online && pp.wake(ctx) {
+		st.State, st.Message = "asleep", "The printer is waking up. Jobs wait in the queue and print once it's ready."
+	}
 
 	pp.mu.Lock()
 	pp.status = st
 	pp.mu.Unlock()
 	return st
+}
+
+// wake knocks on the printer's web page. The Brother drops off IPP in deep
+// sleep but still answers on port 80, and that request wakes it; IPP is back
+// a few seconds later. True means something answered, so it is asleep rather
+// than switched off or unplugged.
+func (pp *PaperPrinter) wake(ctx context.Context) bool {
+	addr := pp.wakeAddr
+	if addr == "" {
+		host, _, err := net.SplitHostPort(pp.cfg.Host)
+		if err != nil {
+			host = pp.cfg.Host
+		}
+		if host == "" {
+			return false
+		}
+		addr = net.JoinHostPort(host, "80")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := pp.client.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return true
 }
 
 func applyPrinterAttrs(st *PaperStatus, r ippResponse) {

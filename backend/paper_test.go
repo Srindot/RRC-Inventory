@@ -776,3 +776,19 @@ func TestCancelRefusedKeepsRealState(t *testing.T) {
 		t.Errorf("state = %q, want done", job.State)
 	}
 }
+
+// A printer that doesn't answer IPP but answers on its web page is asleep
+// (the Brother's deep sleep), not offline; one that answers nothing is offline.
+func TestPaperStatusAsleepWhenWebAnswers(t *testing.T) {
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer web.Close()
+	dead := "http://127.0.0.1:1/ipp/print" // nothing listens on port 1
+	for _, tc := range []struct {
+		wake, want string
+	}{{strings.TrimPrefix(web.URL, "http://"), "asleep"}, {"127.0.0.1:1", "offline"}} {
+		pp := &PaperPrinter{cfg: PaperConfig{CupsURL: dead, PrinterURL: dead}, client: web.Client(), wakeAddr: tc.wake}
+		if st := pp.Status(context.Background()); st.State != tc.want || st.Online {
+			t.Errorf("wake %s: state %q online %v, want %q", tc.wake, st.State, st.Online, tc.want)
+		}
+	}
+}
