@@ -6,6 +6,9 @@ import { api } from '$lib/auth.js';
 
 export const CATALOGUE_API = '/api/catalogue';
 
+/** The labs, for "home lab" choices. Same list as defaultLabs in backend/presence.go. */
+export const LABS = ['Main Lab', 'Mech Lab', 'MoCap Lab', 'Control Lab'];
+
 /** Kinds of item, for selects. */
 export const KINDS = [
     { value: 'equipment', label: 'Equipment' },
@@ -154,5 +157,13 @@ export function locationTree(locations) {
     walk(0, 0);
     // Orphans (a parent that was deleted) go last, at the top level.
     for (const l of locations) if (!seen.has(l.ID) && !ids.has(l.parent_id)) walk(l.parent_id, 0);
+    // Anything still unseen is in a loop (A inside B inside A): show it at
+    // the top level too, so it can be opened and moved somewhere sensible.
+    for (const l of locations) {
+        if (seen.has(l.ID)) continue;
+        seen.add(l.ID);
+        out.push({ ...l, depth: 0, loop: true });
+        walk(l.ID, 1);
+    }
     return out;
 }

@@ -37,6 +37,12 @@
     $: manager = can(user, 'manage_inventory');
     $: tree = locationTree(locations);
     $: selected = locations.find((l) => l.ID === selectedId) || null;
+    // Ticked items belong to the location on show: picking another clears them
+    let shownId = 0;
+    $: if (selectedId !== shownId) {
+        shownId = selectedId;
+        checked = new Set();
+    }
     $: inside = selectedId ? insideOf(selectedId) : new Set();
     $: here = items.filter((i) => inside.has(i.location_id));
     $: unplaced = items.filter((i) => !i.location_id && i.status !== 'retired').length;
@@ -147,7 +153,7 @@
             <div class="card">
                 <div class="card-header">
                     <h2 class="card-title">All Locations</h2>
-                    {#if unplaced}<div class="card-actions small text-secondary"><span class="tabular">{unplaced}</span> items have no location</div>{/if}
+                    {#if unplaced}<div class="card-actions small text-secondary"><span class="tabular">{unplaced}</span> {unplaced === 1 ? 'item has' : 'items have'} no location</div>{/if}
                 </div>
                 {#if tree.length}
                     <div class="list-group list-group-flush">

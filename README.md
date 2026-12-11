@@ -95,11 +95,17 @@ number, return the item with that phone, and an overdue loan on that phone
 pauses further borrowing. Borrows without an account are rate limited per
 network, and items that need approval need an account. Pick an item, or type its name: a name the system has
 not seen before is added to the catalogue, so the catalogue grows as people
-borrow. Names match regardless of case, spaces and punctuation ("RealSense
+borrow. Because a new name could be a training-gated item under another name
+("Hot air station (blue)"), borrowing something new sends a request that a
+staff member with *approve loans* checks first (inventory managers' own
+borrows go straight through), and it needs an account. Names match regardless of case, spaces and punctuation ("RealSense
 D435i" and "realsense-d435i" are the same item). A loan is an item, a quantity
 and a return day. Current loans appear at the top of the home page with an
 **I've returned it** button. A request for an item that needs approval can be
-withdrawn from the **Account** page until it is decided. Loans made without an
+withdrawn from the **Account** page until it is decided. The same rules
+(status, training, consumables) are checked when borrowing, on both steps of a
+hand-over (against the person taking it over) and when a request is approved:
+retired and out-of-service items can't go out, and items needing repair warn. Loans made without an
 account are returned with the phone number they were made with.
 
 **What's in the lab** (`/items`) lists every item and who has it. If someone
@@ -120,7 +126,10 @@ Inventory managers can set rules per item:
 
 Merging a duplicate into another item keeps the duplicate's name as an alias,
 so typing it again finds the real item instead of recreating the duplicate. The
-real item takes over any rules, custodian and counted quantity it lacked.
+real item takes over any rules (training included), custodian, photo and
+location it lacked, the counted quantity (stock, for consumables), the worse of
+the two conditions, and the duplicate's documents and maintenance records; the
+duplicate's asset tag keeps opening it. Only items of the same kind merge.
 
 **Overdue loans.** Borrowers are reminded the day before an item is due, once
 it is overdue, and again every week while it stays overdue. They answer on
@@ -143,7 +152,9 @@ page through `frontend/src/lib/items/sections.js`.
 Every item gets an **asset tag** (RRC-0001 upwards). Staff with *manage
 inventory* can type a different one to match a label already on the item
 (RRC-142 becomes RRC-0142; other short labels such as MECH-17 are kept); a
-tag is never used twice, not even after its item is deleted. They can also:
+tag is never used twice, not even after its item is deleted or retagged: an
+old tag keeps opening its item. RRC numbers go up to RRC-999999, and a typed
+tag can't contain "/". They can also:
 
 - add, edit and **retire** items (with photo, manufacturer, model and serial
   numbers, purchase cost and date, funding source, and for consumables the
@@ -152,16 +163,25 @@ tag is never used twice, not even after its item is deleted. They can also:
   shelves bins. Rename and move places, delete them once empty, and move
   items between them. Moves are logged in each item's history;
 - attach **documents**: PDFs or pictures up to 10MB (checked by their
-  content, not their name) or links;
+  content, not their name) or links. Files start *staff only* (invoices,
+  quotes) and can be opened up to everyone logged in; opening any file needs
+  an account. Purchase cost, date and funding, serial numbers, notes and what
+  an edit changed are shown only to inventory staff (cost, date and funding
+  also to purchase approvers);
 - **print labels** (`/labels`): an A4 sheet of QR stickers (24, 14 or 40 per
   sheet) for chosen items, a location, or everything not printed yet. Print
-  at actual size with no margins. Each item page prints its own label too;
+  at actual size with no margins. Labels encode `SITE_URL` (set it in `.env`
+  to the address phones reach the site on); without it, the page's own
+  address, with a warning if that looks like localhost or plain http. Each item page prints its own label too;
 - **import and export** a CSV (`/items/import`). Choosing a file runs a dry
   run: columns are matched to fields (change any that are wrong) and each row
   says whether it adds an item, updates one, changes nothing or has an error.
   Rows find their item by asset tag, then by name; empty cells change nothing;
   locations are paths ("Main Lab > Room 2 > Shelf B") and are created when
-  missing. Importing then applies every row in one go, or nothing if any row
+  missing (a new top-level place is a room unless it names a lab, so a
+  spreadsheet never adds labs to Who's In). Changing the columns doesn't re-run
+  the dry run until you press **Check again**. Files can have up to 2000 rows.
+  Importing then applies every row in one go, or nothing if any row
   has an error (unless you choose to skip those rows). A template and an
   export in the same columns are on the same page.
 

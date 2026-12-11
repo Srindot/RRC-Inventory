@@ -10,7 +10,7 @@
     import { page } from '$app/stores';
     import { api, can, getUser, loginUrl, refreshUser } from '$lib/auth.js';
     import { handoverRequest } from '$lib/handover.js';
-    import { normaliseTag } from '$lib/qr.js';
+    import { cleanTag } from '$lib/qr.js';
     import { toast } from '$lib/toast.js';
     import PageHeader from '$lib/ui/PageHeader.svelte';
     import EmptyState from '$lib/ui/EmptyState.svelte';
@@ -56,7 +56,7 @@
     $: categories = [...new Set(items.map((i) => i.category).filter(Boolean))].sort((a, b) => a.localeCompare(b));
     $: insideLocation = locationId ? within(locationId) : null;
 
-    const freeOf = (i) => (i.total_quantity ? Math.max(i.total_quantity - outCount(i), 0) : outCount(i) ? 0 : 1);
+    const freeOf = (i) => (i.total_quantity ? (i.free ?? Math.max(i.total_quantity - outCount(i), 0)) : outCount(i) ? 0 : 1);
 
     // A location and everything inside it
     function within(id) {
@@ -71,7 +71,7 @@
 
     function matchesQuery(i, q) {
         if (!q) return true;
-        const tag = normaliseTag(q);
+        const tag = cleanTag(q);
         if (tag && i.asset_tag === tag) return true;
         const lower = q.toLowerCase();
         const key = itemKey(q);
@@ -199,7 +199,7 @@
             {item.stock_level} {item.unit || 'in stock'}
         </span>
     {:else if item.total_quantity}
-        {@const free = Math.max(item.total_quantity - out, 0)}
+        {@const free = item.free ?? Math.max(item.total_quantity - out, 0)}
         <span class="badge text-nowrap {free > 0 ? 'bg-success-lt' : 'bg-danger-lt'}">{free} of {item.total_quantity} free</span>
     {:else}
         <span class="badge text-nowrap {out ? 'bg-danger-lt' : 'bg-success-lt'}">{out ? `${out} out` : 'In the lab'}</span>
@@ -238,7 +238,7 @@
                         class="btn btn-sm btn-outline-secondary flex-shrink-0"
                         type="button"
                         on:click={() => confirm(`Mark the problem with ${item.name} as fixed?`) && saveIssue(item, '')}
-                    >Fixed</button>
+                    >Mark as fixed</button>
                 {/if}
             </div>
         </div>

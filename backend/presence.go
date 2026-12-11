@@ -37,15 +37,24 @@ import (
 // names on loans and items.
 var defaultLabs = []string{"Main Lab", "Mech Lab", "MoCap Lab", "Control Lab"}
 
-// knownLabs is the one list of lab names: the top-level lab locations if
-// any exist, otherwise defaultLabs.
+// knownLabs is the one list of lab names: defaultLabs, then any other
+// top-level lab locations by name. Adding a location never takes a lab
+// away (names compare without regard to case).
 func knownLabs(db *gorm.DB) []string {
 	var names []string
 	db.Model(&Location{}).Where("kind = ? AND parent_id IS NULL", LocationLab).Order("name").Pluck("name", &names)
-	if len(names) == 0 {
-		return append([]string{}, defaultLabs...)
+	out := append([]string{}, defaultLabs...)
+	seen := map[string]bool{}
+	for _, l := range out {
+		seen[strings.ToLower(l)] = true
 	}
-	return names
+	for _, n := range names {
+		if !seen[strings.ToLower(n)] {
+			seen[strings.ToLower(n)] = true
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func isKnownLab(db *gorm.DB, name string) bool {

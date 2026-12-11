@@ -299,7 +299,18 @@ func TestDBDocumentsAreSniffed(t *testing.T) {
 	if doc.ContentType != "application/pdf" || strings.Contains(doc.StoredName, "/") || doc.OriginalName != "passwd.pdf" || doc.Title != "User manual" {
 		t.Errorf("stored document: %+v", doc)
 	}
-	code, raw, hdr := lt.send("GET", fmt.Sprintf("/api/catalogue/documents/%d", doc.ID), "", "", nil)
+	if !doc.StaffOnly {
+		t.Errorf("an uploaded file should start staff-only: %+v", doc)
+	}
+	_, student := lt.user("asha", "Student")
+	docPath := fmt.Sprintf("/api/catalogue/documents/%d", doc.ID)
+	if code, _, _ := lt.send("GET", docPath, "", "", nil); code != 401 {
+		t.Errorf("download without logging in: got %d, want 401", code)
+	}
+	if code, _, _ := lt.send("GET", docPath, student, "", nil); code != 404 {
+		t.Errorf("a staff-only file as a student: got %d, want 404", code)
+	}
+	code, raw, hdr := lt.send("GET", docPath, admin, "", nil)
 	if code != 200 || string(raw) != "%PDF-1.4\nhello" || !strings.HasPrefix(hdr.Get("Content-Disposition"), "attachment") || hdr.Get("Content-Type") != "application/pdf" {
 		t.Errorf("download: %d %q %v", code, raw, hdr)
 	}
@@ -314,9 +325,20 @@ func TestDBDocumentsAreSniffed(t *testing.T) {
 	if n := strings.Count(fmt.Sprint(eventKinds(evs)), EventDocAdded); n != 2 {
 		t.Errorf("doc_added events: %v", eventKinds(evs))
 	}
-	_, detail := lt.do("GET", fmt.Sprintf("/api/catalogue/items/%d", it.ID), "", nil)
+	_, detail := lt.do("GET", fmt.Sprintf("/api/catalogue/items/%d", it.ID), admin, nil)
 	if docs := detail["documents"].([]interface{}); len(docs) != 2 {
-		t.Errorf("documents on the item: %v", docs)
+		t.Errorf("documents on the item for staff: %v", docs)
+	}
+	_, detail = lt.do("GET", fmt.Sprintf("/api/catalogue/items/%d", it.ID), "", nil)
+	if docs := detail["documents"].([]interface{}); len(docs) != 1 {
+		t.Errorf("documents on the item for everyone (the link only): %v", docs)
+	}
+	// Opened up, a student can read it.
+	if code, out := lt.do("PUT", docPath, admin, map[string]interface{}{"staff_only": false}); code != 200 {
+		t.Fatalf("open up a document: %d %v", code, out)
+	}
+	if code, _, _ := lt.send("GET", docPath, student, "", nil); code != 200 {
+		t.Errorf("an opened-up file as a student: got %d, want 200", code)
 	}
 }
 

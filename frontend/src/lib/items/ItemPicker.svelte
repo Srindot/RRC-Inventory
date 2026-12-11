@@ -14,6 +14,7 @@
     // names the picked item. Pass `items` if the page has them already;
     // otherwise they are loaded from /api/catalogue/items.
     import { createEventDispatcher, onMount } from 'svelte';
+    import { api } from '$lib/auth.js';
     import { normaliseTag } from '$lib/qr.js';
     import { statusLabel, statusClass } from '$lib/ui/status.js';
     import { CATALOGUE_API, itemKey, outCount } from './catalogue.js';
@@ -38,12 +39,17 @@
     const MAX = 8;
     let open = false;
     let active = 0;
+    // Enter picks the highlighted item only once someone has moved to it
+    // (arrow keys or the mouse), or when it is an exact match (its tag or
+    // its whole name): never a partial match they may not have noticed.
+    let navigated = false;
     let loaded = items;
 
     onMount(async () => {
         if (items) return;
         try {
-            const r = await fetch(`${CATALOGUE_API}/items`);
+            // With the session, so staff can search by serial number too
+            const r = await api(`${CATALOGUE_API}/items`);
             if (r.ok) loaded = await r.json();
         } catch {
             loaded = [];
@@ -80,6 +86,12 @@
             .map(([, it]) => it);
     }
 
+    function exact(it) {
+        if (!it) return false;
+        const typed = String(text || '').trim().toUpperCase();
+        return (!!it.asset_tag && (it.asset_tag === normaliseTag(typed) || it.asset_tag === typed)) || fold(it.name) === fold(text);
+    }
+
     function pick(it) {
         value = it;
         text = it.name;
@@ -93,14 +105,17 @@
         if (e.key === 'ArrowDown') {
             e.preventDefault();
             open = true;
+            navigated = true;
             active = (active + 1) % matches.length;
         } else if (e.key === 'ArrowUp') {
             e.preventDefault();
             open = true;
+            navigated = true;
             active = (active - 1 + matches.length) % matches.length;
-        } else if (e.key === 'Enter' && open) {
+        } else if (e.key === 'Enter' && open && !(value && matches.length === 1 && matches[0].ID === value.ID)) {
+            // Half a name doesn't submit the form either: the list stays open.
             e.preventDefault();
-            pick(matches[active]);
+            if (navigated || exact(matches[active])) pick(matches[active]);
         } else if (e.key === 'Escape') {
             open = false;
         }
@@ -109,7 +124,7 @@
     const availability = (it) => {
         const out = outCount(it);
         if (it.kind === 'consumable') return `${it.stock_level ?? 0} ${it.unit || 'in stock'}`;
-        if (it.total_quantity) return `${Math.max(it.total_quantity - out, 0)} of ${it.total_quantity} free`;
+        if (it.total_quantity) return `${it.free ?? Math.max(it.total_quantity - out, 0)} of ${it.total_quantity} free`;
         return out ? `${out} out` : 'In the lab';
     };
 </script>
@@ -130,7 +145,10 @@
             aria-controls="{id}-list"
             aria-autocomplete="list"
             aria-activedescendant={open && matches.length ? `${id}-opt-${active}` : undefined}
-            on:input={() => (open = true)}
+            on:input={() => {
+                open = true;
+                navigated = false;
+            }}
             on:focus={() => (open = true)}
             on:blur={() => setTimeout(() => (open = false), 150)}
             on:keydown={onKeydown}
@@ -147,7 +165,10 @@
                     class="dropdown-item d-flex align-items-start gap-2"
                     class:active={i === active}
                     on:mousedown|preventDefault={() => pick(it)}
-                    on:mouseenter={() => (active = i)}
+                    on:mouseenter={() => {
+                        active = i;
+                        navigated = true;
+                    }}
                 >
                     <div class="flex-fill min-w-0">
                         <div class="text-truncate fw-medium">{it.name}</div>

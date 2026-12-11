@@ -50,7 +50,7 @@ func (it *Item) BeforeCreate(tx *gorm.DB) error {
 	if it.Status == "" {
 		it.Status = ItemWorking
 	}
-	if it.AssetTag == nil {
+	if it.AssetTag == nil || *it.AssetTag == "" {
 		tag, err := nextAssetTag(tx)
 		if err != nil {
 			return err
@@ -69,28 +69,71 @@ const (
 
 var errNotInTransaction = errors.New("nextAssetTag must run inside a transaction")
 
-// nextAssetTag returns the next free tag, "RRC-0001" upwards (five digits
-// past 9999). It must run inside a transaction and the tag must be saved in
-// that same transaction: the advisory lock it takes is held until commit,
-// so two concurrent callers never get the same tag. Tags on deleted items
-// count too, so a printed label is never reused for something else. Tags
-// typed in by hand ("RRC-0142" from an old label) are respected as long as
-// they follow the RRC-<digits> pattern.
-func nextAssetTag(tx *gorm.DB) (string, error) {
+// maxAssetTagNumber is the highest RRC number handed out or typed in by
+// hand. nextAssetTag counts only tags up to here, so one mistyped
+// "RRC-999999999999" can't push every later tag out of range.
+const maxAssetTagNumber = 999_999
+
+// assetTagDigits is how many digits maxAssetTagNumber has.
+const assetTagDigits = 6
+
+// errAssetTagsExhausted means every RRC number up to maxAssetTagNumber is used.
+var errAssetTagsExhausted = inputError("Every asset tag up to RRC-999999 is used. Type a tag from an older label instead.")
+
+// TagAlias is an asset tag an item no longer carries: its old tag after a
+// retag, or the tag of an item merged into it. Lookups follow it, so a label
+// already printed still opens the right item, and nextAssetTag never hands
+// the number out again.
+type TagAlias struct {
+	ID        uint      `json:"id"`
+	Tag       string    `json:"tag" gorm:"uniqueIndex;not null"`
+	ItemID    uint      `json:"item_id" gorm:"index;not null"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// highestAssetTag is the highest RRC number in use, up to
+// maxAssetTagNumber: on items (deleted ones too, so a printed label is never
+// reused) and on retired tags (TagAlias).
+func highestAssetTag(db *gorm.DB) (int64, error) {
+	var highest int64
+	// The offset and pattern are constants, written into the SQL: SUBSTRING
+	// won't take the offset as a bound parameter.
+	from := len(assetTagPrefix) + 1
+	pattern := fmt.Sprintf("^%s[0-9]{1,%d}$", assetTagPrefix, assetTagDigits)
+	query := fmt.Sprintf(`SELECT COALESCE(MAX(n), 0) FROM (
+		SELECT SUBSTRING(asset_tag FROM %d)::bigint AS n FROM items WHERE asset_tag ~ '%s'
+		UNION ALL
+		SELECT SUBSTRING(tag FROM %d)::bigint FROM tag_aliases WHERE tag ~ '%s'
+	) AS used`, from, pattern, from, pattern)
+	err := db.Session(&gorm.Session{NewDB: true}).Raw(query).Scan(&highest).Error
+	return highest, err
+}
+
+// lockAssetTags takes the lock that serialises handing out tags. It is held
+// until tx commits, so tx must save the tags it hands out before then.
+func lockAssetTags(tx *gorm.DB) error {
 	if _, ok := tx.Statement.ConnPool.(gorm.TxCommitter); !ok {
-		return "", errNotInTransaction
+		return errNotInTransaction
 	}
-	s := tx.Session(&gorm.Session{NewDB: true})
-	if err := s.Exec("SELECT pg_advisory_xact_lock(?::int, 0)", assetTagLockKey).Error; err != nil {
+	return tx.Session(&gorm.Session{NewDB: true}).Exec("SELECT pg_advisory_xact_lock(?::int, 0)", assetTagLockKey).Error
+}
+
+// nextAssetTag returns the next free tag, "RRC-0001" upwards (more digits
+// past 9999, up to maxAssetTagNumber). It must run inside a transaction and
+// the tag must be saved in that same transaction: the advisory lock it takes
+// is held until commit, so two concurrent callers never get the same tag.
+// Tags on deleted items and retired tags count too, so a printed label is
+// never reused for something else.
+func nextAssetTag(tx *gorm.DB) (string, error) {
+	if err := lockAssetTags(tx); err != nil {
 		return "", err
 	}
-	var highest int64
-	// The offset is a constant, written into the SQL: SUBSTRING won't take
-	// it as a bound parameter.
-	query := fmt.Sprintf(`SELECT COALESCE(MAX(SUBSTRING(asset_tag FROM %d)::bigint), 0) FROM items WHERE asset_tag ~ ?`, len(assetTagPrefix)+1)
-	err := s.Raw(query, "^"+assetTagPrefix+"[0-9]{1,12}$").Scan(&highest).Error
+	highest, err := highestAssetTag(tx)
 	if err != nil {
 		return "", err
+	}
+	if highest >= maxAssetTagNumber {
+		return "", errAssetTagsExhausted
 	}
 	return formatAssetTag(highest + 1), nil
 }
