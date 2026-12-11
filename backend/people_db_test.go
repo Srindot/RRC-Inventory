@@ -739,8 +739,9 @@ func TestDBPurchaseLinkedItemMergedOrDeleted(t *testing.T) {
 		t.Fatalf("receive after merge and delete: %d %v", code, out)
 	}
 	lt.db.First(&real, real.ID)
-	if real.StockLevel != 9 {
-		t.Fatalf("merged-into item has %d, want 9", real.StockLevel)
+	// 5 of its own + 1 carried over by the merge + 4 received.
+	if real.StockLevel != 10 {
+		t.Fatalf("merged-into item has %d, want 10", real.StockLevel)
 	}
 	var again Item
 	if err := lt.db.Where("name = ? AND id <> ?", "Flux pen", gone.ID).First(&again).Error; err != nil || again.StockLevel != 3 || again.Kind != ItemKindConsumable || again.Unit != "pens" {

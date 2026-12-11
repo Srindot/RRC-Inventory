@@ -230,8 +230,10 @@ func suggestedReorder(item Item) int {
 
 // consumableView is a consumable as the pages show it. It carries "id" as
 // well as the embedded model's "ID", so pages can use item.id.
+// consumableView embeds publicItem, not Item, so cost, funding and serial
+// numbers reach only the staff allowed to see them (viewer in catalogue.go).
 type consumableView struct {
-	Item
+	publicItem
 	ID           uint   `json:"id"`
 	LocationPath string `json:"location_path"`
 	StockStatus  string `json:"stock_status"`
@@ -243,18 +245,18 @@ type reorderRow struct {
 	LastRestockedAt   *time.Time `json:"last_restocked_at"`
 }
 
-func consumableViews(db *gorm.DB, items []Item) []consumableView {
+func consumableViews(db *gorm.DB, items []Item, v viewer) []consumableView {
 	paths, err := locationPaths(db)
 	if err != nil {
 		log.Printf("consumables: location paths: %v", err)
 	}
 	out := make([]consumableView, 0, len(items))
 	for _, it := range items {
-		v := consumableView{Item: it, ID: it.ID, StockStatus: stockStatus(it.StockLevel, it.ReorderLevel)}
+		cv := consumableView{publicItem: publicItemFor(it, v), ID: it.ID, StockStatus: stockStatus(it.StockLevel, it.ReorderLevel)}
 		if it.LocationID != nil {
-			v.LocationPath = paths[*it.LocationID]
+			cv.LocationPath = paths[*it.LocationID]
 		}
-		out = append(out, v)
+		out = append(out, cv)
 	}
 	return out
 }
@@ -279,9 +281,14 @@ func reorderRows(db *gorm.DB) ([]reorderRow, error) {
 	for _, r := range restocks {
 		last[r.ItemID] = r.At
 	}
+	byID := make(map[uint]Item, len(items))
+	for _, it := range items {
+		byID[it.ID] = it
+	}
 	rows := make([]reorderRow, 0, len(items))
-	for _, v := range consumableViews(db, items) {
-		r := reorderRow{consumableView: v, SuggestedQuantity: suggestedReorder(v.Item)}
+	// Only inventory managers reach the reorder list, so they see it all.
+	for _, v := range consumableViews(db, items, viewer{inventory: true, money: true}) {
+		r := reorderRow{consumableView: v, SuggestedQuantity: suggestedReorder(byID[v.ID])}
 		if at, ok := last[v.ID]; ok {
 			r.LastRestockedAt = &at
 		}
@@ -346,7 +353,7 @@ func registerStockRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.Han
 			c.JSON(500, gin.H{"error": "Could not load the consumables. Please try again."})
 			return
 		}
-		c.JSON(200, consumableViews(db, items))
+		c.JSON(200, consumableViews(db, items, viewerFor(currentUser(c), true)))
 	})
 
 	// reply finishes a stock change: the alert if one is due, then the item.
@@ -354,7 +361,7 @@ func registerStockRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.Han
 		if alert {
 			sendStockAlert(db, item)
 		}
-		c.JSON(200, gin.H{"message": message, "item": consumableViews(db, []Item{item})[0]})
+		c.JSON(200, gin.H{"message": message, "item": consumableViews(db, []Item{item}, viewerFor(currentUser(c), true))[0]})
 	}
 
 	// Take some, for yourself or a research thread.

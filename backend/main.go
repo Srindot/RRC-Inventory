@@ -545,6 +545,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to connect to database: %v", err)
 	}
+	// Stay well under Postgres's 100 connections, so a burst of requests
+	// waits for a free connection instead of being refused (and backups or
+	// psql can still get in).
+	if sqlDB, err := db.DB(); err == nil {
+		sqlDB.SetMaxOpenConns(50)
+		sqlDB.SetMaxIdleConns(10)
+		sqlDB.SetConnMaxLifetime(30 * time.Minute)
+	}
 
 	// Maintenance commands run against the database and exit without
 	// starting the server, e.g. `main reset-admin <login>`.

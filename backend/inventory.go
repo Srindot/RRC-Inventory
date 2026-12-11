@@ -1568,12 +1568,28 @@ func sendReminders(db *gorm.DB, now time.Time) {
 // requestUser is the logged-in user if the request carries a valid session,
 // for routes that also work without one.
 func requestUser(db *gorm.DB, sessions *sessionStore, c *gin.Context) (authUser, bool) {
-	id, ok := sessions.lookup(bearerToken(c))
-	var u User
-	if !ok || db.First(&u, id).Error != nil || u.Status != UserActive {
-		return authUser{}, false
+	u, ok, _ := requestUserErr(db, sessions, c)
+	return u, ok
+}
+
+// requestUserErr is requestUser that also reports a database failure, so
+// authMiddleware can answer "try again" instead of logging the person out.
+func requestUserErr(db *gorm.DB, sessions *sessionStore, c *gin.Context) (authUser, bool, error) {
+	id, ok, err := sessions.lookupErr(bearerToken(c))
+	if err != nil || !ok {
+		return authUser{}, false, err
 	}
-	return loadAuthUser(db, u), true
+	var u User
+	if err := db.First(&u, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return authUser{}, false, nil
+		}
+		return authUser{}, false, err
+	}
+	if u.Status != UserActive {
+		return authUser{}, false, nil
+	}
+	return loadAuthUser(db, u), true, nil
 }
 
 // tagOf is the item's asset tag, or "no tag".

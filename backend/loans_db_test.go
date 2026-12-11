@@ -46,6 +46,12 @@ func newLabTest(t *testing.T) *labTest {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Each test gets its own pool; close it afterwards, or the suite runs
+	// Postgres out of connections ("too many clients") part way through.
+	if sqlDB, err := db.DB(); err == nil {
+		sqlDB.SetMaxOpenConns(20)
+		t.Cleanup(func() { sqlDB.Close() })
+	}
 	if err := db.Exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public").Error; err != nil {
 		t.Fatal(err)
 	}
@@ -568,5 +574,23 @@ func TestDBCustodianCheck(t *testing.T) {
 	lt.do("POST", fmt.Sprintf("/api/items/%d/verify", tracked.ID), token, map[string]string{"answer": "no"})
 	if got := len(lt.notes(managers[0])) - before; got != 1 {
 		t.Fatalf("two \"can't find it\" answers sent %d notifications, want 1", got)
+	}
+}
+
+// When the database can't be reached, a logged-in request gets 503 ("try
+// again"), not 401: the browser forgets the login on a 401.
+func TestDBAuthDatabaseErrorIsNotALogout(t *testing.T) {
+	lt := newLabTest(t)
+	_, token := lt.user("asha", "Student")
+	if code, _ := lt.do("GET", "/api/loans/mine", token, nil); code != 200 {
+		t.Fatalf("before: %d", code)
+	}
+	sqlDB, err := lt.db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.Close()
+	if code, out := lt.do("GET", "/api/loans/mine", token, nil); code != 503 {
+		t.Fatalf("with the database gone: %d %v, want 503", code, out)
 	}
 }

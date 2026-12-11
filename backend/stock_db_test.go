@@ -345,3 +345,28 @@ func TestDBStockTakeApply(t *testing.T) {
 		t.Errorf("alerts %v", notes)
 	}
 }
+
+// The consumables list is for every logged-in user, so it must not carry
+// cost, funding or serial numbers to people who may not see them.
+func TestDBConsumablesHidePrivateFields(t *testing.T) {
+	lt := newLabTest(t)
+	_, student := lt.user("asha", "Student")
+	_, admin := lt.user("meera", labAdminGroup)
+	item := lt.consumable("Solder wire", 5, 2, nil)
+	if err := lt.db.Model(&Item{}).Where("id = ?", item.ID).Updates(map[string]interface{}{
+		"serial_number": "SN-SOLDER-9", "funding_source": "GRANT-SOLDER", "purchase_cost_paise": 987654321}).Error; err != nil {
+		t.Fatal(err)
+	}
+	_, raw, _ := lt.send("GET", "/api/consumables", student, "", nil)
+	for _, s := range []string{"SN-SOLDER-9", "GRANT-SOLDER", "987654321"} {
+		if strings.Contains(string(raw), s) {
+			t.Errorf("a student's consumables list shows %q: %s", s, raw)
+		}
+	}
+	if !strings.Contains(string(raw), "Solder wire") || !strings.Contains(string(raw), `"id":`) {
+		t.Errorf("the student's list lost the item or its id: %s", raw)
+	}
+	if _, raw, _ := lt.send("GET", "/api/consumables", admin, "", nil); !strings.Contains(string(raw), "SN-SOLDER-9") || !strings.Contains(string(raw), "987654321") {
+		t.Errorf("staff should see the private fields: %s", raw)
+	}
+}

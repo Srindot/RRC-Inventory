@@ -411,19 +411,29 @@ func (s *sessionStore) create(userID uint) (string, error) {
 }
 
 func (s *sessionStore) lookup(token string) (uint, bool) {
+	id, ok, _ := s.lookupErr(token)
+	return id, ok
+}
+
+// lookupErr is lookup that also reports a database failure, so a caller can
+// tell "not logged in" from "could not check right now".
+func (s *sessionStore) lookupErr(token string) (uint, bool, error) {
 	if token == "" {
-		return 0, false
+		return 0, false, nil
 	}
 	var sess Session
 	now := time.Now()
 	if err := s.db.Where("token_hash = ? AND expires_at > ?", hashToken(token), now).First(&sess).Error; err != nil {
-		return 0, false
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, false, nil
+		}
+		return 0, false, err
 	}
 	// Extend at most once a day, not on every request.
 	if sess.ExpiresAt.Before(now.Add(sessionTTL - 24*time.Hour)) {
 		s.db.Model(&sess).Update("expires_at", now.Add(sessionTTL))
 	}
-	return sess.UserID, true
+	return sess.UserID, true, nil
 }
 
 func (s *sessionStore) revoke(token string) {
@@ -482,7 +492,14 @@ func loadAuthUser(db *gorm.DB, u User) authUser {
 // active user, and puts that user in the context for currentUser.
 func authMiddleware(db *gorm.DB, sessions *sessionStore) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		u, ok := requestUser(db, sessions, c)
+		u, ok, err := requestUserErr(db, sessions, c)
+		if err != nil {
+			// Not 401: the browser forgets the login on a 401, and the
+			// login is fine - the database just didn't answer in time.
+			log.Printf("auth: could not check the session: %v", err)
+			c.AbortWithStatusJSON(503, gin.H{"error": "The server is busy. Please try again in a moment."})
+			return
+		}
 		if !ok {
 			c.AbortWithStatusJSON(401, gin.H{"error": "Authentication required"})
 			return
