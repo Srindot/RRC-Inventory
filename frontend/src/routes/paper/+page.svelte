@@ -1,10 +1,13 @@
 <script>
     import PageHeader from '$lib/ui/PageHeader.svelte';
+    import EmptyState from '$lib/ui/EmptyState.svelte';
+    import StatusBadge from '$lib/ui/StatusBadge.svelte';
+    import PrintDialog from '$lib/paper/PrintDialog.svelte';
+    import { toast } from '$lib/toast.js';
     import { onMount, onDestroy } from 'svelte';
-    import { api, can, getUser, refreshUser } from '$lib/auth.js';
+    import { api, can, getUser, loginUrl, refreshUser } from '$lib/auth.js';
     import IconPrinter from '@tabler/icons-svelte-runes/icons/printer';
     import IconUpload from '@tabler/icons-svelte-runes/icons/cloud-upload';
-    import IconFile from '@tabler/icons-svelte-runes/icons/file-text';
     import IconX from '@tabler/icons-svelte-runes/icons/x';
     import IconLock from '@tabler/icons-svelte-runes/icons/lock';
     import IconWarn from '@tabler/icons-svelte-runes/icons/alert-circle';
@@ -15,61 +18,43 @@
     const MAX_MB = 25;
     const ACCEPT = '.pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg';
 
+    let ready = false;
     let user = null;
     let status = null;
+    let caps = null;
     let jobs = [];
     let showAll = false;
-    let error = '';
-    let notice = '';
 
-    // The form
+    // The document in the print dialog
     let file = null;
-    let copies = 1;
-    let color = false;
-    let sides = 'one-sided';
-    let pages = '';
-    let sending = false;
+    let upload = null;
+    let uploading = false;
     let dragOver = false;
     let fileInput;
 
     let statusTimer;
     let jobsTimer;
 
-    // Preview: { loading } while drawing, then { pages, images } or { error }.
-    // PDFs are drawn by the server; photos are shown straight from the file.
-    let preview = null;
-    let previewSeq = 0;
-    let imageURL = '';
-    let bigPage = -1; // index of the page shown large, -1 for none
-
-    $: loggedIn = !!user;
     $: canPrint = can(user, 'print_paper');
     $: canManage = can(user, 'manage_printers');
-    $: isPdf = !!file && (file.type === 'application/pdf' || /\.pdf$/i.test(file.name));
     $: busy = jobs.some((j) => j.state === 'queued' || j.state === 'printing');
-    $: if (status && !status.color) color = false;
-    $: if (status && !status.duplex) sides = 'one-sided';
-
-    function say(message, kind = 'error') {
-        if (kind === 'error') {
-            error = message;
-            setTimeout(() => {
-                if (error === message) error = '';
-            }, 6000);
-        } else {
-            notice = message;
-            setTimeout(() => {
-                if (notice === message) notice = '';
-            }, 4000);
-        }
-    }
 
     async function loadStatus() {
         try {
             const res = await api('/api/paper');
+            if (res.status === 401) return signedOut();
             if (res.ok) status = await res.json();
         } catch {
             // offline: keep the last status
+        }
+    }
+
+    async function loadCaps() {
+        try {
+            const res = await api('/api/paper/options');
+            if (res.ok) caps = await res.json();
+        } catch {
+            // the dialog waits for them
         }
     }
 
@@ -77,15 +62,22 @@
         if (!user) return;
         try {
             const res = await api(`/api/paper/jobs${showAll ? '?all=1' : ''}`);
+            if (res.status === 401) return signedOut();
             if (res.ok) jobs = await res.json();
         } catch {
             // try again next round
         }
     }
 
+    // The session ended while the page was open
+    function signedOut() {
+        user = null;
+        stopPolling();
+    }
+
     function scheduleJobs() {
         clearTimeout(jobsTimer);
-        if (document.hidden) return;
+        if (document.hidden || !user) return;
         jobsTimer = setTimeout(async () => {
             await loadJobs();
             scheduleJobs();
@@ -104,7 +96,7 @@
     }
 
     function onVisible() {
-        if (document.hidden) {
+        if (document.hidden || !user) {
             stopPolling();
         } else {
             loadStatus();
@@ -115,88 +107,61 @@
 
     onMount(async () => {
         user = getUser();
-        user = (await refreshUser()) ?? user;
+        user = (await refreshUser()) ?? null;
+        ready = true;
+        // Everything here needs an account: no requests at all without one
+        if (!user) return;
         await Promise.all([loadStatus(), loadJobs()]);
+        if (status?.configured && canPrint) loadCaps();
         startPolling();
         document.addEventListener('visibilitychange', onVisible);
     });
 
     onDestroy(() => {
         stopPolling();
-        if (imageURL) URL.revokeObjectURL(imageURL);
         if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
     });
 
-    function choose(f) {
-        if (!f) return;
+    async function choose(f) {
+        if (!f || uploading) return;
         if (!/\.(pdf|png|jpe?g)$/i.test(f.name)) {
-            say('Only PDF, PNG and JPEG files can be printed. Save other documents as PDF first.');
+            toast.error('Only PDF, PNG and JPEG files can be printed. Save other documents as PDF first.');
             return;
         }
         if (f.size > MAX_MB * 1024 * 1024) {
-            say(`Files can be at most ${MAX_MB} MB`);
+            toast.error(`Files can be at most ${MAX_MB} MB.`);
             return;
         }
-        file = f;
-        pages = '';
-        showPreview(f);
-    }
-
-    function clearPreview() {
-        previewSeq++;
-        if (imageURL) URL.revokeObjectURL(imageURL);
-        imageURL = '';
-        preview = null;
-        bigPage = -1;
-    }
-
-    async function showPreview(f) {
-        clearPreview();
-        if (!(f.type === 'application/pdf' || /\.pdf$/i.test(f.name))) {
-            imageURL = URL.createObjectURL(f);
-            preview = { pages: 1, images: [imageURL] };
-            return;
-        }
-        const seq = previewSeq;
-        preview = { loading: true };
+        if (!caps) await loadCaps();
+        uploading = true;
         const form = new FormData();
         form.append('file', f);
         try {
-            const res = await api('/api/paper/preview', { method: 'POST', body: form });
+            const res = await api('/api/paper/uploads', { method: 'POST', body: form });
             const body = await res.json().catch(() => ({}));
-            if (seq !== previewSeq) return; // another file was chosen meanwhile
-            preview = res.ok
-                ? { pages: body.pages, images: body.images || [] }
-                : { error: body.error || 'No preview for this file - you can still print it', pages: body.pages || 0, images: [] };
+            if (!res.ok) {
+                toast.error(body.error || 'Could not read this file. Please try again.');
+                return;
+            }
+            file = f;
+            upload = body;
         } catch {
-            if (seq === previewSeq) preview = { error: 'Could not reach the server for a preview', images: [] };
+            toast.error('Could not reach the server. Check your connection.');
+        } finally {
+            uploading = false;
+            if (fileInput) fileInput.value = '';
         }
     }
 
-    // The pages a range like "1-3,5" picks, or null for all of them. Mirrors
-    // the server's check; anything it cannot read counts as all pages here
-    // and the server says what is wrong when you print.
-    function pickedPages(text, total) {
-        const t = (text || '').replace(/\s+/g, '');
-        if (!t || !total) return null;
-        if (!/^\d+(-\d+)?(,\d+(-\d+)?)*$/.test(t)) return null;
-        const picked = new Set();
-        for (const part of t.split(',')) {
-            const [a, b = a] = part.split('-').map(Number);
-            for (let p = a; p <= Math.min(b, total); p++) if (p >= 1) picked.add(p);
-        }
-        return picked;
+    function closeDialog() {
+        file = null;
+        upload = null;
     }
 
-    $: picked = isPdf ? pickedPages(pages, preview?.pages) : null;
-    $: pageCount = preview?.pages ? (picked ? picked.size : preview.pages) : 0;
-    $: sheets = pageCount ? Math.ceil(pageCount / (sides === 'one-sided' ? 1 : 2)) * Math.max(1, Number(copies) || 1) : 0;
-
-    function onKey(e) {
-        if (bigPage < 0) return;
-        if (e.key === 'Escape') bigPage = -1;
-        else if (e.key === 'ArrowRight' && bigPage < preview.images.length - 1) bigPage++;
-        else if (e.key === 'ArrowLeft' && bigPage > 0) bigPage--;
+    async function printed() {
+        closeDialog();
+        await loadJobs();
+        scheduleJobs();
     }
 
     function onDrop(e) {
@@ -204,45 +169,14 @@
         choose(e.dataTransfer?.files?.[0]);
     }
 
-    async function send() {
-        if (!file || sending) return;
-        sending = true;
-        const form = new FormData();
-        form.append('file', file);
-        form.append('copies', String(copies));
-        form.append('color', color ? 'true' : 'false');
-        form.append('sides', sides);
-        if (isPdf && pages.trim()) form.append('pages', pages.trim());
-        try {
-            const res = await api('/api/paper/jobs', { method: 'POST', body: form });
-            const body = await res.json().catch(() => ({}));
-            if (!res.ok) {
-                say(body.error || 'The printer did not take the document');
-            } else {
-                say(`Sent ${body.file_name} to the printer`, 'success');
-                file = null;
-                copies = 1;
-                pages = '';
-                clearPreview();
-                if (fileInput) fileInput.value = '';
-                await loadJobs();
-                scheduleJobs();
-            }
-        } catch {
-            say('Could not reach the server');
-        } finally {
-            sending = false;
-        }
-    }
-
     async function cancel(job) {
         try {
             const res = await api(`/api/paper/jobs/${job.id}/cancel`, { method: 'POST' });
             const body = await res.json().catch(() => ({}));
-            if (!res.ok) say(body.error || 'Could not cancel');
-            else say(`Cancelled ${job.file_name}`, 'success');
+            if (!res.ok) toast.error(body.error || 'Could not cancel. Please try again.');
+            else toast.success(`Cancelled ${job.file_name}`);
         } catch {
-            say('Could not reach the server');
+            toast.error('Could not reach the server. Check your connection.');
         }
         loadJobs();
     }
@@ -254,13 +188,6 @@
 
     const STATE_LABEL = { idle: 'Ready', printing: 'Printing', stopped: 'Needs attention', offline: 'Offline' };
     const STATE_CHIP = { idle: 'bg-green-lt', printing: 'bg-blue-lt', stopped: 'bg-red-lt', offline: 'bg-secondary-lt' };
-    const JOB_CHIP = {
-        queued: 'bg-yellow-lt',
-        printing: 'bg-blue-lt',
-        done: 'bg-green-lt',
-        failed: 'bg-red-lt',
-        cancelled: 'bg-secondary-lt'
-    };
 
     // The printer's IPP state keywords, in words
     const REASONS = {
@@ -291,181 +218,100 @@
                   d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     }
 
-    function sidesText(s) {
-        return s === 'one-sided' ? '1-sided' : s === 'two-sided-short-edge' ? '2-sided, flip on short edge' : '2-sided';
+    function settingsText(job) {
+        const parts = [`${job.copies} ${job.copies === 1 ? 'copy' : 'copies'}`, job.color ? 'colour' : 'black and white'];
+        if (job.sides === 'two-sided-long-edge') parts.push('two-sided');
+        if (job.sides === 'two-sided-short-edge') parts.push('two-sided, flip on short edge');
+        if (job.pages && job.pages !== 'odd' && job.pages !== 'even') parts.push(`pages ${job.pages}`);
+        if (job.summary) parts.push(job.summary);
+        return parts.join(', ');
     }
 </script>
 
-<svelte:window on:keydown={onKey} />
+<svelte:head><title>Paper Printer · RRC</title></svelte:head>
 
 <PageHeader page="paper">
     <svelte:fragment slot="subtitle">
-        Print documents on {status?.name || "the lab's printer"}{status?.model ? ` (${status.model})` : ''}.
+        {#if user}
+            Print documents and photos on {status?.name || "the lab's printer"}{status?.model ? ` (${status.model})` : ''}.
+        {:else}
+            Print documents and photos on the lab's printer.
+        {/if}
     </svelte:fragment>
 </PageHeader>
 
-{#if error}
-    <div class="toast-msg error" role="status">{error}</div>
-{/if}
-{#if notice}
-    <div class="toast-msg success" class:stacked={!!error} role="status">{notice}</div>
-{/if}
-
-{#if !status}
-    <div class="card"><div class="card-body text-secondary">Loading the printer...</div></div>
+{#if !ready}
+    <div class="text-secondary">Loading…</div>
+{:else if !user}
+    <EmptyState card icon={IconLock} title="Log in to use the Paper Printer" subtitle="Printing needs an account, so every print is logged against the person who sent it.">
+        <a slot="action" class="btn btn-primary" href={loginUrl()}>Log in</a>
+    </EmptyState>
+{:else if !status}
+    <div class="card"><div class="card-body text-secondary">Loading the printer…</div></div>
 {:else if !status.configured}
-    <div class="card">
-        <div class="empty">
-            <div class="empty-icon"><IconPrinter size={48} class="icon" /></div>
-            <p class="empty-title">No paper printer is set up yet</p>
-            <p class="empty-subtitle text-secondary">A staff member adds it in the server's settings.</p>
-        </div>
-    </div>
+    <EmptyState card icon={IconPrinter} title="No paper printer is set up yet" subtitle="A staff member adds it in the server's settings." />
 {:else}
     <div class="row row-cards">
-        <div class="col-lg-7">
-            <div class="card">
-                <div class="card-header"><h3 class="card-title">Print a document</h3></div>
-                <div class="card-body">
-                    {#if !loggedIn}
-                        <div class="d-flex align-items-center gap-2 text-secondary">
-                            <IconLock size={18} class="icon" />
-                            <span><a href="/login?next=/paper">Log in</a> to print. Prints are logged against your account.</span>
-                        </div>
-                    {:else if !canPrint}
-                        <div class="d-flex align-items-center gap-2 text-secondary">
-                            <IconLock size={18} class="icon" />
-                            <span>Your account is not allowed to print documents. Ask a staff member.</span>
-                        </div>
-                    {:else}
-                        <input
-                            bind:this={fileInput}
-                            type="file"
-                            accept={ACCEPT}
-                            class="d-none"
-                            on:change={(e) => choose(e.currentTarget.files?.[0])}
-                        />
-                        <div
-                            class="dropzone"
-                            class:over={dragOver}
-                            role="button"
-                            tabindex="0"
-                            on:click={() => fileInput.click()}
-                            on:keydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), fileInput.click())}
-                            on:dragover|preventDefault={() => (dragOver = true)}
-                            on:dragleave={() => (dragOver = false)}
-                            on:drop|preventDefault={onDrop}
-                        >
-                            {#if file}
-                                <IconFile size={28} class="icon text-secondary" />
-                                <div class="fw-medium text-break">{file.name}</div>
-                                <div class="text-secondary small"><span class="tabular">{(file.size / 1024 / 1024).toFixed(1)}</span> MB. Click to choose another</div>
-                            {:else}
-                                <IconUpload size={28} class="icon text-secondary" />
-                                <div class="fw-medium">Drop a file here or click to choose</div>
-                                <div class="text-secondary small">PDF, PNG or JPEG, up to {MAX_MB} MB. Save Word or slides as PDF first.</div>
-                            {/if}
-                        </div>
+        {#if upload && caps}
+            <div class="col-12">
+                <PrintDialog {caps} {status} {upload} {file} on:printed={printed} on:cancel={closeDialog} />
+            </div>
+        {/if}
 
-                        <div class="row g-3 mt-1">
-                            <div class="col-6 col-md-3">
-                                <label class="form-label" for="copies">Copies</label>
-                                <input id="copies" class="form-control tabular" type="number" min="1" max="20" bind:value={copies} />
+        {#if !upload || !caps}
+            <div class="col-lg-7">
+                <div class="card">
+                    <div class="card-header"><h2 class="card-title">Print a Document</h2></div>
+                    <div class="card-body">
+                        {#if !canPrint}
+                            <div class="d-flex align-items-center gap-2 text-secondary">
+                                <IconLock size={18} class="icon" />
+                                <span>Your account is not allowed to print documents. Ask a staff member.</span>
                             </div>
-                            <div class="col-6 col-md-4">
-                                <label class="form-label" for="sides">Sides</label>
-                                <select id="sides" class="form-select" bind:value={sides} disabled={!status.duplex}>
-                                    <option value="one-sided">1-sided</option>
-                                    {#if status.duplex}
-                                        <option value="two-sided-long-edge">2-sided</option>
-                                        <option value="two-sided-short-edge">2-sided, flip on short edge</option>
-                                    {/if}
-                                </select>
-                            </div>
-                            <div class="col-12 col-md-5">
-                                <label class="form-label" for="pages">Pages</label>
-                                <input
-                                    id="pages"
-                                    class="form-control"
-                                    placeholder={isPdf || !file ? 'All, or e.g. 1-3,5' : 'Images print as one page'}
-                                    bind:value={pages}
-                                    disabled={!!file && !isPdf}
-                                />
-                            </div>
-                        </div>
-
-                        <label class="form-check form-switch mt-3">
-                            <input class="form-check-input" type="checkbox" bind:checked={color} disabled={!status.color} />
-                            <span class="form-check-label">
-                                Colour
-                                <span class="text-secondary small">- leave off for text; colour uses all four inks</span>
-                            </span>
-                        </label>
-
-                        {#if preview}
-                            <div class="mt-3">
-                                <div class="d-flex justify-content-between align-items-baseline mb-2">
-                                    <span class="small text-secondary">Preview{color ? '' : ', black and white'}</span>
-                                    {#if pageCount}
-                                        <span class="small">
-                                            <span class="tabular">{pageCount}</span> page{pageCount === 1 ? '' : 's'}{#if Number(copies) > 1}, <span class="tabular">{copies}</span> copies{/if}
-                                            = <strong class="tabular">{sheets}</strong> sheet{sheets === 1 ? '' : 's'} of A4
-                                        </span>
-                                    {/if}
-                                </div>
-                                {#if preview.loading}
-                                    <div class="text-secondary small">Drawing the pages...</div>
+                        {:else}
+                            <input
+                                bind:this={fileInput}
+                                type="file"
+                                accept={ACCEPT}
+                                class="d-none"
+                                tabindex="-1"
+                                on:change={(e) => choose(e.currentTarget.files?.[0])}
+                            />
+                            <div
+                                class="dropzone"
+                                class:over={dragOver}
+                                role="button"
+                                tabindex="0"
+                                aria-busy={uploading}
+                                aria-label="Choose a file to print"
+                                on:click={() => fileInput.click()}
+                                on:keydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), fileInput.click())}
+                                on:dragover|preventDefault={() => (dragOver = true)}
+                                on:dragleave={() => (dragOver = false)}
+                                on:drop|preventDefault={onDrop}
+                            >
+                                {#if uploading}
+                                    <div class="spinner-border text-secondary" aria-hidden="true"></div>
+                                    <div class="fw-medium">Reading the file…</div>
                                 {:else}
-                                    {#if preview.error}
-                                        <div class="text-secondary small mb-2">{preview.error}</div>
-                                    {/if}
-                                    {#if preview.images.length}
-                                        <div class="thumbs">
-                                            {#each preview.images as src, i (i)}
-                                                <button
-                                                    type="button"
-                                                    class="thumb"
-                                                    class:skipped={picked && !picked.has(i + 1)}
-                                                    on:click={() => (bigPage = i)}
-                                                    aria-label="Show page {i + 1} large"
-                                                >
-                                                    <img {src} alt="Page {i + 1}" class:gray={!color} loading="lazy" />
-                                                    <span class="tabular">{i + 1}</span>
-                                                </button>
-                                            {/each}
-                                        </div>
-                                        {#if preview.pages > preview.images.length}
-                                            <div class="small text-secondary mt-1">
-                                                Showing the first <span class="tabular">{preview.images.length}</span> of <span class="tabular">{preview.pages}</span> pages
-                                            </div>
-                                        {/if}
-                                    {/if}
+                                    <IconUpload size={28} class="icon text-secondary" />
+                                    <div class="fw-medium">Drop a file here or click to choose</div>
+                                    <div class="text-secondary small">PDF, PNG or JPEG, up to {MAX_MB} MB. Save Word or slides as PDF first.</div>
                                 {/if}
                             </div>
+                            <p class="text-secondary small mt-3 mb-0">
+                                You see every sheet before it prints, and can choose copies, pages, paper, two-sided, colour, quality and pages per sheet.
+                            </p>
                         {/if}
-
-                        <div class="d-flex align-items-center gap-3 mt-3">
-                            <button class="btn btn-primary" disabled={!file || sending || !status.queue_ready} on:click={send}>
-                                <IconPrinter size={18} class="icon" />
-                                {sending ? 'Sending...' : 'Print'}
-                            </button>
-                            {#if !status.queue_ready}
-                                <span class="text-secondary small">The print queue is starting up. Try again in a minute.</span>
-                            {:else if !status.online}
-                                <span class="text-secondary small">The printer is offline. Your document will wait in the queue until it is back.</span>
-                            {:else}
-                                <span class="text-secondary small">A4 paper</span>
-                            {/if}
-                        </div>
-                    {/if}
+                    </div>
                 </div>
             </div>
-        </div>
+        {/if}
 
-        <div class="col-lg-5">
+        <div class={upload && caps ? 'col-lg-4' : 'col-lg-5'}>
             <div class="card">
                 <div class="card-header">
-                    <h3 class="card-title">Printer</h3>
+                    <h2 class="card-title">Printer</h2>
                     <div class="card-actions">
                         <span class="badge {STATE_CHIP[status.state] || 'bg-secondary-lt'}">{STATE_LABEL[status.state] || status.state}</span>
                     </div>
@@ -489,7 +335,7 @@
                                     <span>{ink.name}</span>
                                     <span class="tabular text-secondary">{ink.level >= 0 ? `${ink.level}%` : 'unknown'}</span>
                                 </div>
-                                <div class="progress progress-sm">
+                                <div class="progress progress-sm" role="progressbar" aria-label="{ink.name} ink" aria-valuenow={Math.max(ink.level, 0)} aria-valuemin="0" aria-valuemax="100">
                                     <div
                                         class="progress-bar"
                                         style="width: {Math.max(ink.level, 0)}%; background-color: {/^#[0-9a-f]{6}$/i.test(ink.color) ? ink.color : 'var(--tblr-secondary)'}"
@@ -506,160 +352,76 @@
             </div>
         </div>
 
-        {#if loggedIn}
-            <div class="col-12">
-                <div class="card">
-                    <div class="card-header">
-                        <h3 class="card-title">{showAll ? 'All prints' : 'Your prints'}</h3>
-                        {#if canManage}
-                            <div class="card-actions">
-                                <button class="btn btn-sm" on:click={toggleAll}>{showAll ? 'Show only mine' : 'Show everyone'}</button>
-                            </div>
-                        {/if}
-                    </div>
-                    {#if jobs.length === 0}
-                        <div class="card-body text-secondary">Nothing printed yet.</div>
-                    {:else}
-                        <div class="table-responsive">
-                            <table class="table table-vcenter card-table">
-                                <thead>
-                                    <tr>
-                                        <th>File</th>
-                                        {#if showAll}<th>By</th>{/if}
-                                        <th>Sent</th>
-                                        <th>Settings</th>
-                                        <th>Status</th>
-                                        <th></th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {#each jobs as job (job.id)}
-                                        <tr>
-                                            <td class="text-break">{job.file_name}</td>
-                                            {#if showAll}<td>{job.user_name}</td>{/if}
-                                            <td class="tabular text-nowrap">{when(job.created_at)}</td>
-                                            <td class="text-secondary small">
-                                                <span class="tabular">{job.copies}</span> cop{job.copies === 1 ? 'y' : 'ies'}, {job.color ? 'colour' : 'black and white'}, {sidesText(job.sides)}{job.pages ? `, pages ${job.pages}` : ''}
-                                            </td>
-                                            <td>
-                                                <span class="badge {JOB_CHIP[job.state] || 'bg-secondary-lt'}">{job.state}</span>
-                                                {#if job.detail}<div class="small text-secondary mt-1">{job.detail}</div>{/if}
-                                            </td>
-                                            <td class="text-end">
-                                                {#if job.state === 'queued' || job.state === 'printing'}
-                                                    <button class="btn btn-sm btn-ghost-danger" on:click={() => cancel(job)} aria-label="Cancel {job.file_name}">
-                                                        <IconX size={16} class="icon" /> Cancel
-                                                    </button>
-                                                {/if}
-                                            </td>
-                                        </tr>
-                                    {/each}
-                                </tbody>
-                            </table>
+        <div class={upload && caps ? 'col-lg-8' : 'col-12'}>
+            <div class="card">
+                <div class="card-header">
+                    <h2 class="card-title">{showAll ? 'All Prints' : 'Your Prints'}</h2>
+                    {#if canManage}
+                        <div class="card-actions">
+                            <button class="btn btn-sm" on:click={toggleAll}>{showAll ? 'Show only mine' : 'Show everyone'}</button>
                         </div>
                     {/if}
                 </div>
-            </div>
-        {/if}
-    </div>
-{/if}
-
-{#if preview?.images && bigPage >= 0 && bigPage < preview.images.length}
-    <div
-        class="lightbox"
-        role="dialog"
-        tabindex="-1"
-        aria-modal="true"
-        aria-label="Page {bigPage + 1}"
-        on:click|self={() => (bigPage = -1)}
-        on:keydown={(e) => e.key === 'Escape' && (bigPage = -1)}
-    >
-        <div class="lightbox-body">
-            <img src={preview.images[bigPage]} alt="Page {bigPage + 1}" class:gray={!color} />
-            <div class="d-flex justify-content-between align-items-center mt-2 gap-2">
-                <button class="btn btn-sm" disabled={bigPage === 0} on:click={() => bigPage--}>Previous</button>
-                <span class="tabular small">Page {bigPage + 1} of {preview.pages}{picked && !picked.has(bigPage + 1) ? ' - not printed' : ''}</span>
-                <button class="btn btn-sm" disabled={bigPage >= preview.images.length - 1} on:click={() => bigPage++}>Next</button>
-                <button class="btn btn-sm" on:click={() => (bigPage = -1)} aria-label="Close"><IconX size={16} class="icon" /></button>
+                {#if jobs.length === 0}
+                    <EmptyState title="Nothing printed yet" subtitle="Documents you print show here, and you can cancel one until it prints." />
+                {:else}
+                    <div class="table-responsive">
+                        <table class="table table-vcenter card-table">
+                            <thead>
+                                <tr>
+                                    <th>File</th>
+                                    {#if showAll}<th>By</th>{/if}
+                                    <th>Sent</th>
+                                    <th>Settings</th>
+                                    <th>Sheets</th>
+                                    <th>Status</th>
+                                    <th><span class="visually-hidden">Actions</span></th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {#each jobs as job (job.id)}
+                                    <tr>
+                                        <td class="text-break">{job.file_name}</td>
+                                        {#if showAll}<td>{job.user_name}</td>{/if}
+                                        <td class="tabular text-nowrap">{when(job.created_at)}</td>
+                                        <td class="text-secondary small">{settingsText(job)}</td>
+                                        <td class="tabular">{job.sheets || job.planned}</td>
+                                        <td>
+                                            <StatusBadge status={job.state} />
+                                            {#if job.detail}<div class="small text-secondary mt-1">{job.detail}</div>{/if}
+                                        </td>
+                                        <td class="text-end">
+                                            {#if job.state === 'queued' || job.state === 'printing'}
+                                                <button class="btn btn-sm btn-ghost-danger" on:click={() => cancel(job)} aria-label="Cancel {job.file_name}">
+                                                    <IconX size={16} class="icon" /> Cancel
+                                                </button>
+                                            {/if}
+                                        </td>
+                                    </tr>
+                                {/each}
+                            </tbody>
+                        </table>
+                    </div>
+                {/if}
             </div>
         </div>
     </div>
 {/if}
 
 <style>
-    .thumbs {
-        display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
-        gap: 0.5rem;
-        max-height: 420px;
-        overflow-y: auto;
-    }
-
-    .thumb {
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 0.2rem;
-        padding: 0.25rem;
-        border: 1px solid var(--tblr-border-color);
-        border-radius: var(--tblr-border-radius, 4px);
-        background: transparent;
-        cursor: zoom-in;
-        font-size: 0.75rem;
-        color: inherit;
-    }
-
-    .thumb img {
-        width: 100%;
-        background: #fff;
-        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
-    }
-
-    .thumb.skipped {
-        opacity: 0.3;
-    }
-
-    .gray {
-        filter: grayscale(1);
-    }
-
-    .lightbox {
-        position: fixed;
-        inset: 0;
-        z-index: 1050;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 1rem;
-        background: rgba(0, 0, 0, 0.6);
-    }
-
-    .lightbox-body {
-        max-width: min(640px, 100%);
-        max-height: 100%;
-        overflow: auto;
-        padding: 0.75rem;
-        border-radius: var(--tblr-border-radius-lg, 8px);
-        background: var(--tblr-bg-surface);
-    }
-
-    .lightbox-body img {
-        display: block;
-        width: 100%;
-        background: #fff;
-    }
-
     .dropzone {
         display: flex;
         flex-direction: column;
         align-items: center;
         gap: 0.15rem;
-        padding: 1.5rem 1rem;
+        padding: 2rem 1rem;
         border: 2px dashed var(--tblr-border-color);
         border-radius: var(--tblr-border-radius-lg, 8px);
         text-align: center;
         cursor: pointer;
-        transition: border-color 0.15s, background-color 0.15s;
+        transition:
+            border-color 0.15s,
+            background-color 0.15s;
     }
 
     .dropzone:hover,
@@ -668,9 +430,5 @@
         border-color: var(--tblr-primary);
         background: color-mix(in srgb, var(--tblr-primary) 8%, transparent);
         outline: none;
-    }
-
-    .toast-msg.stacked {
-        bottom: 80px;
     }
 </style>

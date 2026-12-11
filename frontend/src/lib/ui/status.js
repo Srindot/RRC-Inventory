@@ -70,6 +70,12 @@ export const STATUS = {
     import_unchanged: ['bg-secondary-lt', 'No change'],
     import_error: ['bg-red-lt', 'Error'],
 
+    // Paper printer jobs
+    queued: ['bg-warning-lt', 'Waiting'],
+    printing: ['bg-blue-lt', 'Printing'],
+    done: ['bg-green-lt', 'Printed'],
+    failed: ['bg-red-lt', 'Failed'],
+
     // Generic
     inactive: ['bg-secondary-lt', 'Inactive']
 };

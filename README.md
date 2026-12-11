@@ -535,19 +535,27 @@ printer's code in `PRINTERS`, which then wins on the next restart.
 ## Paper printer
 
 The **Paper printer** page sends documents to the lab's Brother DCP-T730DW.
-Log in, drop a PDF, PNG or JPEG (up to 25 MB), choose copies, colour, sides
-(two-sided only if the printer can) and, for a PDF, which pages, then press
-Print. Word documents and slides must be saved as PDF first. The page shows
-whether the printer is ready, any paper, ink or cover problems, ink levels and
-how many documents are waiting. Below that is your print history, where you
-can cancel a document that has not printed yet. If a print fails (paper jam,
-out of paper), you get a notification.
+It needs an account: logged-out visitors are asked to log in, and every
+`/api/paper` call answers 401 without one. Drop a PDF, PNG or JPEG (up to 25
+MB) and a print dialog opens: a large preview of each sheet on the left (with
+"Sheet 3 of 12" arrows and thumbnails) and the settings on the right. The
+settings offer only what the printer reports it supports: copies and collate,
+pages (all, odd, even or a range, optionally reversed), orientation, paper
+size and type, two-sided (long or short edge), colour, quality (draft, normal,
+high), pages per sheet (1, 2, 4, 6, 9 or 16, with order and borders), scale
+(fit, actual size or a percentage) and, on photo sizes, borderless. Photos get
+a smaller set. The footer counts the sheets of paper and warns before the
+limits. Word documents and slides must be saved as PDF first. The page also
+shows whether the printer is ready, any paper, ink or cover problems and how
+many documents are waiting, and your print history, where you can cancel a
+document that has not printed yet. If a print fails (paper jam, out of
+paper), you get a notification.
 
-Before printing, the page shows a preview: every page of a PDF (drawn by the
-server), or the photo. Pages outside the chosen range are dimmed and everything
-is grey when colour is off, with a count such as "3 pages, 2 copies = 3 sheets
-of A4". Black-and-white documents are converted to grey before printing, so
-they use only black ink.
+The server lays out the sheets itself (Ghostscript) and sends CUPS a PDF with
+one page per printed side, so the preview is drawn from exactly what the
+printer gets. Black-and-white documents are converted to grey in the same pass,
+so they use only black ink. Paper size, paper type, quality, two-sided and
+borderless go to CUPS as job attributes.
 
 Printing needs an account with *print documents* (every group that can send 3D
 prints gets it). Each account can send 10 documents per 15 minutes, at most 60
