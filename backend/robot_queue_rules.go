@@ -1,7 +1,7 @@
 package main
 
 // The rules for using a robot on the spot and queueing for it, on robots with
-// "Use and queue on the site" switched on. They are plain functions over
+// walk-in use and queue switched on. They are plain functions over
 // plain structs with the time passed in, so they can be tested without a
 // database. robot_queue.go loads a robot's state, applies them under the
 // robot's booking lock and saves the result.
@@ -689,7 +689,7 @@ func (st *queueState) staffRemove(entryID uint, by string, now time.Time) (strin
 	})
 }
 
-// switchOff is "Use and queue on the site" being turned off: a walk-in
+// switchOff is walk-in use and queue being switched off: a walk-in
 // session stops at once and the queue is cleared. A booked session's record
 // ends quietly; the booking itself carries on as an ordinary booking.
 func (st *queueState) switchOff(now time.Time) {

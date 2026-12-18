@@ -483,6 +483,14 @@ type Booking struct {
 	// The approved booking this request was declined in favour of, so its
 	// owner can be told if that booking is cancelled and the slot frees up.
 	DeclinedFor *uint `json:"-" gorm:"index"`
+	// Walk-in use and queue (robot_queue.go); empty on other robots.
+	QueueWaitingAt  *time.Time `json:"-"` // the owner arrived while the robot was in use
+	QueueCalledAt   *time.Time `json:"-"` // the robot became free for the owner, who was waiting
+	QueueRemindedAt *time.Time `json:"-"`
+	QueueNoticeAt   *time.Time `json:"-"`                         // told at the start time
+	ReleasedAt      *time.Time `json:"released_at,omitempty"`     // nobody started it in time
+	SessionID       *uint      `json:"-" gorm:"index"`            // the robot session that used it
+	BookedEndTime   *time.Time `json:"booked_end_time,omitempty"` // the end it was booked with, when it was released or stopped early
 }
 
 // parseReturnDate reads the expected return date. It is stored as a plain
@@ -571,7 +579,7 @@ func main() {
 	if err := db.AutoMigrate(&Item{}, &Loan{}, &Admin{}, &Booking{}, &PrinterCredential{}, &PrintJob{}, &PrintUpload{},
 		&User{}, &Group{}, &GroupPermission{}, &UserPermission{}, &Session{},
 		&Resource{}, &Notification{}, &Thread{}, &ThreadMember{}, &ThreadResource{}, &PermRollout{}, &PaperJob{},
-		&Location{}, &ItemEvent{}); err != nil {
+		&Location{}, &ItemEvent{}, &RobotSession{}, &RobotQueueEntry{}); err != nil {
 		log.Fatalf("database migration failed: %v", err)
 	}
 
