@@ -457,10 +457,10 @@ func (st *queueState) walkInLimit(userID uint, now time.Time) (time.Duration, *q
 	return limit, nb
 }
 
-// start is Start session, on a free robot. canWalkIn is false when the robot
-// needs approval and the person's bookings need it: they may then only use
-// their own approved booking.
-func (st *queueState) start(userID uint, name string, mins int, canWalkIn bool, now time.Time) (string, error) {
+// start is Start session, on a free robot. walkIn, if given, says whether the
+// person may use the robot without a booking (permission, training, approval,
+// thread); it is asked only when they aren't starting their own booking.
+func (st *queueState) start(userID uint, name string, mins int, walkIn func() error, now time.Time) (string, error) {
 	return st.run(now, func() (string, error) {
 		if s := st.Session; s != nil {
 			if s.UserID == userID {
@@ -468,11 +468,11 @@ func (st *queueState) start(userID uint, name string, mins int, canWalkIn bool, 
 			}
 			return "", fmt.Errorf("%s is using %s.", s.Name, st.Robot)
 		}
-		return st.begin(userID, name, mins, canWalkIn, now)
+		return st.begin(userID, name, mins, walkIn, now)
 	})
 }
 
-func (st *queueState) begin(userID uint, name string, mins int, canWalkIn bool, now time.Time) (string, error) {
+func (st *queueState) begin(userID uint, name string, mins int, walkIn func() error, now time.Time) (string, error) {
 	turn := st.next(now)
 	var booking *queueBooking
 	var entry *queueEntry
@@ -485,8 +485,10 @@ func (st *queueState) begin(userID uint, name string, mins int, canWalkIn bool, 
 	case turn == nil:
 		booking = st.earlyBooking(userID, now)
 	}
-	if booking == nil && !canWalkIn {
-		return "", fmt.Errorf("%s needs approval, so you can only use it in your own approved booking.", st.Robot)
+	if booking == nil && walkIn != nil {
+		if err := walkIn(); err != nil {
+			return "", err
+		}
 	}
 	var nb *queueBooking
 	if booking == nil {
@@ -576,7 +578,9 @@ func (st *queueState) stop(userID uint, now time.Time) (string, error) {
 }
 
 // extend asks for 15 more minutes. It is granted at once unless the next
-// person is already waiting, who is then asked.
+// person is already waiting, who is then asked. It never runs into someone
+// else's booking: it stops at its start, and is refused when less than 5
+// minutes are left before it.
 func (st *queueState) extend(userID uint, now time.Time) (string, error) {
 	return st.run(now, func() (string, error) {
 		s := st.Session
@@ -592,8 +596,19 @@ func (st *queueState) extend(userID uint, now time.Time) (string, error) {
 			st.notify(turn.UserID, "%s asks for 15 more minutes on %s. Answer on the Mech Lab page.", s.Name, st.Robot)
 			return fmt.Sprintf("Asked %s for 15 more minutes.", turn.Name), nil
 		}
-		s.EstEnd = later(s.EstEnd, now).Add(queueExtendBy)
+		from := later(s.EstEnd, now)
+		until := from.Add(queueExtendBy)
+		if nb := st.nextBookingOf(userID, now); nb != nil && until.After(nb.Start) {
+			if nb.Start.Sub(from) < queueMinSession {
+				return "", fmt.Errorf("%s has booked %s from %s.", nb.Name, st.Robot, clock(nb.Start))
+			}
+			until = nb.Start
+		}
+		s.EstEnd = until
 		s.AnswerBy, s.CheckedAt, s.EndNoticeSent = nil, now, false
+		if nb := st.nextBookingOf(userID, now); nb != nil && !until.Before(nb.Start) {
+			return fmt.Sprintf("You have until about %s, when %s's booking starts.", clock(s.EstEnd), nb.Name), nil
+		}
 		if turn != nil && turn.UserID != userID {
 			return fmt.Sprintf("You have until about %s, since %s isn't here yet.", clock(s.EstEnd), turn.Name), nil
 		}

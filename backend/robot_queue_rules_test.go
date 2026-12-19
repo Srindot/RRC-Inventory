@@ -4,6 +4,7 @@ package main
 // queueWorld holds one robot's state and a clock the test moves on.
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -52,7 +53,7 @@ func (w *queueWorld) book(user uint, in, length int) *queueBooking {
 
 // start is user tapping Start session and picking a length.
 func (w *queueWorld) start(user uint, m int) (string, error) {
-	return w.st.start(user, queueNames[user], m, true, w.now)
+	return w.st.start(user, queueNames[user], m, nil, w.now)
 }
 
 // arrive is user tapping Notify while the robot is in use.
@@ -400,6 +401,28 @@ func TestQueueExtend(t *testing.T) {
 	}
 }
 
+// 15 more minutes never runs into someone else's booking.
+func TestQueueExtendStopsAtNextBooking(t *testing.T) {
+	w := newQueueWorld(t)
+	w.book(bala, 40, 60) // 11:40
+	w.must(w.start(asha, 30))
+	msg := w.must(w.st.extend(asha, w.now))
+	if !w.st.Session.EstEnd.Equal(w.now.Add(40*time.Minute)) || !strings.Contains(msg, "until about 11:40, when Bala's booking starts") {
+		t.Fatalf("only up to Bala's booking: %v, %q", w.st.Session.EstEnd, msg)
+	}
+	if _, err := w.st.extend(asha, w.now); err == nil || err.Error() != "Bala has booked Jen 6 station from 11:40." {
+		t.Fatalf("nothing left before Bala's booking: %v", err)
+	}
+	// Her own booking right after isn't in the way.
+	w2 := newQueueWorld(t)
+	w2.book(asha, 70, 60) // 12:10, too far off to start it early
+	w2.must(w2.start(asha, 60))
+	w2.must(w2.st.extend(asha, w2.now))
+	if !w2.st.Session.EstEnd.Equal(w2.now.Add(75 * time.Minute)) {
+		t.Errorf("Asha's own booking: +15, got %v", w2.st.Session.EstEnd)
+	}
+}
+
 func TestQueueExtendRefused(t *testing.T) {
 	w := newQueueWorld(t)
 	w.must(w.start(asha, 30))
@@ -594,11 +617,12 @@ func TestQueueWalkInNotAskedWhileSomeoneWaits(t *testing.T) {
 
 func TestQueueNeedsApproval(t *testing.T) {
 	w := newQueueWorld(t)
-	if _, err := w.st.start(asha, "Asha", 60, false, w.now); err == nil {
-		t.Fatal("no walking in on a robot that needs approval")
+	refuse := func() error { return errors.New("Jen 6 station needs approval.") }
+	if _, err := w.st.start(asha, "Asha", 60, refuse, w.now); err == nil || err.Error() != "Jen 6 station needs approval." {
+		t.Fatalf("no walking in on a robot that needs approval: %v", err)
 	}
 	w.book(asha, 30, 60)
-	w.must(w.st.start(asha, "Asha", 0, false, w.now))
+	w.must(w.st.start(asha, "Asha", 0, refuse, w.now))
 	if w.st.Session.BookingID == 0 {
 		t.Error("Asha's own approved booking is fine")
 	}

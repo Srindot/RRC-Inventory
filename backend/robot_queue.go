@@ -6,7 +6,15 @@ package main
 // switched on per robot (Resource.QueueEnabled); robots without it work as
 // before. The rules are in robot_queue_rules.go; this file stores them.
 
-import "time"
+import (
+	"errors"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
 
 // RobotSession is someone using a robot, from Start session until it
 // stopped. The rows are also the robot's usage history. A partial unique
@@ -47,4 +55,440 @@ type RobotQueueEntry struct {
 	WaitingAt  *time.Time `json:"waiting_at"` // arrived while the robot was in use
 	LeftAt     *time.Time `json:"left_at" gorm:"index"`
 	LeftReason string     `json:"left_reason"`
+}
+
+// queueCheckEvery is how often the server applies the rules: reminders,
+// releasing bookings nobody started, handovers and questions.
+const queueCheckEvery = 30 * time.Second
+
+// queueLoad is one robot's state as loaded, kept so that saving writes only
+// what the rules changed.
+type queueLoad struct {
+	res      Resource
+	st       *queueState
+	session  *RobotSession    // the running session's row, if any
+	bookings map[uint]Booking // the loaded bookings by id
+	before   map[any]any      // each loaded rule struct as it was
+	thread   *Thread          // the research thread of a new walk-in session
+}
+
+func queueSettingsOf(res Resource) queueSettings {
+	return queueSettings{
+		StartWithinMinutes: res.QueueStartWithinMinutes,
+		HandoverMinutes:    res.QueueHandoverMinutes,
+		OverrunMinutes:     res.QueueOverrunMinutes,
+		CheckMinutes:       res.QueueCheckMinutes,
+		AnswerMinutes:      res.QueueAnswerMinutes,
+		MaxHours:           res.MaxHours,
+	}
+}
+
+func idOf(p *uint) uint {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func optID(id uint) *uint {
+	if id == 0 {
+		return nil
+	}
+	return &id
+}
+
+// loadQueue reads res's running session, its queue and the approved bookings
+// the rules need: those running now or starting within the longest session
+// plus the hour a booking may be started early.
+func loadQueue(tx *gorm.DB, res Resource, now time.Time) (*queueLoad, error) {
+	q := &queueLoad{res: res, st: &queueState{Robot: res.Name, Settings: queueSettingsOf(res)},
+		bookings: map[uint]Booking{}, before: map[any]any{}}
+
+	// Find, not First: no running session is the usual case, and First
+	// would log it as an error every time.
+	var rows []RobotSession
+	if err := tx.Where("resource_id = ? AND ended_at IS NULL", res.ID).Limit(1).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) == 1 {
+		row := rows[0]
+		q.session = &row
+		s := &queueSession{ID: row.ID, UserID: row.UserID, Name: row.Name, BookingID: idOf(row.BookingID),
+			StartedAt: row.StartedAt, EstEnd: row.EstEnd, OutOfTurn: row.OutOfTurn, StopsAt: row.StopsAt,
+			CheckedAt: row.CheckedAt, AnswerBy: row.AnswerBy, HalfwayAsked: row.HalfwayAsked,
+			EndNoticeSent: row.EndNoticeSent, ExtendAskedOf: idOf(row.ExtendAskedOf)}
+		if s.BookingID != 0 {
+			var b Booking
+			if tx.Unscoped().First(&b, "id = ?", s.BookingID).Error == nil {
+				s.BookingStart, s.BookingEnd = b.StartTime, b.EndTime
+			}
+		}
+		q.st.Session = s
+		q.before[s] = *s
+	}
+
+	var entries []RobotQueueEntry
+	if err := tx.Where("resource_id = ? AND left_at IS NULL", res.ID).Order("joined_at, id").Find(&entries).Error; err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		qe := &queueEntry{ID: e.ID, UserID: e.UserID, Name: e.Name, JoinedAt: e.JoinedAt, CalledAt: e.CalledAt, WaitingAt: e.WaitingAt}
+		q.st.Queue = append(q.st.Queue, qe)
+		q.before[qe] = *qe
+	}
+
+	maxHours := res.MaxHours
+	if maxHours <= 0 {
+		maxHours = defaultMaxBookingHours
+	}
+	var bookings []Booking
+	if err := tx.Where("resource_id = ? AND status = ? AND end_time > ? AND start_time < ?",
+		res.ID, BookingApproved, now, now.Add(time.Duration(maxHours)*time.Hour+queueEarlyStart)).
+		Order("start_time").Find(&bookings).Error; err != nil {
+		return nil, err
+	}
+	for _, b := range bookings {
+		q.bookings[b.ID] = b
+		qb := &queueBooking{ID: b.ID, UserID: idOf(b.UserID), Name: b.BookedBy, Start: b.StartTime, End: b.EndTime,
+			WaitingAt: b.QueueWaitingAt, CalledAt: b.QueueCalledAt, RemindedAt: b.QueueRemindedAt,
+			NoticeAt: b.QueueNoticeAt, ReleasedAt: b.ReleasedAt, Used: b.SessionID != nil}
+		q.st.Bookings = append(q.st.Bookings, qb)
+		q.before[qb] = *qb
+	}
+	return q, nil
+}
+
+// save writes back what the rules changed and sends their notifications.
+func (q *queueLoad) save(tx *gorm.DB) error {
+	sessions := q.st.Ended
+	if q.st.Session != nil {
+		sessions = append(sessions, q.st.Session)
+	}
+	sessionOf := map[uint]uint{} // booking id -> the session that used it
+	for _, s := range sessions {
+		fields := map[string]interface{}{
+			"booking_id": optID(s.BookingID), "est_end": s.EstEnd, "out_of_turn": s.OutOfTurn, "stops_at": s.StopsAt,
+			"checked_at": s.CheckedAt, "answer_by": s.AnswerBy, "halfway_asked": s.HalfwayAsked,
+			"end_notice_sent": s.EndNoticeSent, "extend_asked_of": optID(s.ExtendAskedOf),
+			"ended_at": s.EndedAt, "end_reason": s.EndReason,
+		}
+		before, loaded := q.before[s].(queueSession)
+		switch {
+		case s.ID == 0:
+			row := RobotSession{ResourceID: q.res.ID, UserID: s.UserID, Name: s.Name, BookingID: optID(s.BookingID),
+				StartedAt: s.StartedAt, EstEnd: s.EstEnd, OutOfTurn: s.OutOfTurn, StopsAt: s.StopsAt, CheckedAt: s.CheckedAt,
+				AnswerBy: s.AnswerBy, HalfwayAsked: s.HalfwayAsked, EndNoticeSent: s.EndNoticeSent,
+				ExtendAskedOf: optID(s.ExtendAskedOf), EndedAt: s.EndedAt, EndReason: s.EndReason}
+			// A session for a booking is for the booking's thread.
+			if b, ok := q.bookings[s.BookingID]; ok {
+				row.ThreadID, row.ThreadName = b.ThreadID, b.ThreadName
+			} else if q.thread != nil {
+				row.ThreadID, row.ThreadName = optID(q.thread.ID), q.thread.Name
+			}
+			if err := tx.Create(&row).Error; err != nil {
+				return err
+			}
+			s.ID = row.ID
+		case !loaded || before != *s:
+			if err := tx.Model(&RobotSession{}).Where("id = ?", s.ID).Updates(fields).Error; err != nil {
+				return err
+			}
+		}
+		if s.BookingID != 0 {
+			sessionOf[s.BookingID] = s.ID
+		}
+		// A booked session stopped before the booking's end frees the rest
+		// of it, so others can book or use that time. The end it was booked
+		// with is kept. Switching the setting off leaves the booking whole.
+		if s.EndedAt != nil && before.EndedAt == nil && s.BookingID != 0 && s.EndReason != QueueEndSwitchedOff &&
+			s.EndedAt.Before(s.BookingEnd) {
+			cut := later(*s.EndedAt, s.BookingStart)
+			if err := tx.Model(&Booking{}).Where("id = ? AND end_time > ?", s.BookingID, cut).
+				Updates(map[string]interface{}{"end_time": cut, "booked_end_time": gorm.Expr("COALESCE(booked_end_time, end_time)")}).Error; err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, e := range append(q.st.Queue, q.st.Left...) {
+		if e.ID == 0 {
+			row := RobotQueueEntry{ResourceID: q.res.ID, UserID: e.UserID, Name: e.Name, JoinedAt: e.JoinedAt,
+				CalledAt: e.CalledAt, WaitingAt: e.WaitingAt, LeftAt: e.LeftAt, LeftReason: e.LeftReason}
+			if q.thread != nil {
+				row.ThreadID, row.ThreadName = optID(q.thread.ID), q.thread.Name
+			}
+			if err := tx.Create(&row).Error; err != nil {
+				return err
+			}
+			e.ID = row.ID
+		} else if before, ok := q.before[e].(queueEntry); !ok || before != *e {
+			if err := tx.Model(&RobotQueueEntry{}).Where("id = ?", e.ID).Updates(map[string]interface{}{
+				"called_at": e.CalledAt, "waiting_at": e.WaitingAt, "left_at": e.LeftAt, "left_reason": e.LeftReason,
+			}).Error; err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, b := range q.st.Bookings {
+		before := q.before[b].(queueBooking)
+		if before == *b {
+			continue
+		}
+		fields := map[string]interface{}{
+			"queue_waiting_at": b.WaitingAt, "queue_called_at": b.CalledAt, "queue_reminded_at": b.RemindedAt,
+			"queue_notice_at": b.NoticeAt, "released_at": b.ReleasedAt,
+		}
+		if b.Used && !before.Used {
+			fields["session_id"] = optID(sessionOf[b.ID])
+		}
+		// A released booking frees the rest of its time; the end it was
+		// booked with is kept, and a no-show can still be reported until then.
+		if b.ReleasedAt != nil && before.ReleasedAt == nil && b.ReleasedAt.Before(b.End) {
+			fields["end_time"] = later(*b.ReleasedAt, b.Start)
+			fields["booked_end_time"] = b.End
+		}
+		if err := tx.Model(&Booking{}).Where("id = ?", b.ID).Updates(fields).Error; err != nil {
+			return err
+		}
+	}
+
+	for _, n := range q.st.Notices {
+		if err := tx.Create(&Notification{UserID: n.UserID, Text: n.Text, Link: labPage(q.res)}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runQueue loads res's state under its booking lock, so it never races a
+// booking being made, runs act on it and saves the result. A refusal from
+// act (refused) is still saved: the rules applied before it stand.
+func runQueue(db *gorm.DB, res Resource, act func(q *queueLoad, now time.Time) (string, error)) (msg string, refused, err error) {
+	err = db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(?::int, ?::int)", bookingLockKey, res.ID).Error; err != nil {
+			return err
+		}
+		now := time.Now()
+		q, err := loadQueue(tx, res, now)
+		if err != nil {
+			return err
+		}
+		msg, refused = act(q, now)
+		return q.save(tx)
+	})
+	return msg, refused, err
+}
+
+// applyQueueRules applies the due rules on every robot with walk-in use and
+// queue switched on.
+func applyQueueRules(db *gorm.DB) {
+	var robots []Resource
+	if err := db.Where("queue_enabled = ? AND active = ? AND lab = ?", true, true, LabMech).Find(&robots).Error; err != nil {
+		log.Printf("robot queue: %v", err)
+		return
+	}
+	for _, res := range robots {
+		if _, _, err := runQueue(db, res, func(q *queueLoad, now time.Time) (string, error) {
+			q.st.applyDueRules(now)
+			return "", nil
+		}); err != nil {
+			log.Printf("robot queue %s: %v", res.Slug, err)
+		}
+	}
+}
+
+func runRobotQueueLoop(db *gorm.DB) {
+	for {
+		applyQueueRules(db)
+		time.Sleep(queueCheckEvery)
+	}
+}
+
+// switchOffQueue ends a walk-in session and clears the queue when walk-in use
+// and queue is switched off on res.
+func switchOffQueue(db *gorm.DB, res Resource) error {
+	_, _, err := runQueue(db, res, func(q *queueLoad, now time.Time) (string, error) {
+		q.st.switchOff(now)
+		return "", nil
+	})
+	return err
+}
+
+// walkInCheck says whether me may use res without a booking: the same checks
+// as booking it, and on a robot that needs approval only people whose
+// bookings are approved at once. Thread hours are not counted for walk-ins.
+// It returns the research thread the session is for, if any.
+func walkInCheck(db *gorm.DB, res Resource, me authUser, threadID uint, now time.Time) (*Thread, error) {
+	if !me.can(PermBookMech) {
+		return nil, errors.New("Your account can't book this. Ask a staff member.")
+	}
+	if reason := userBlock(db, me.ID, now); reason != "" {
+		return nil, errors.New(reason)
+	}
+	if err := trainingGate(db, me, res.RequiredTrainingID, PermManageBookings); err != nil {
+		return nil, errors.New(trainingMessage(err, "use this"))
+	}
+	if res.RequiresApproval && !me.can(PermAutoApprove) {
+		return nil, fmt.Errorf("%s needs approval, so you can only use it in your own approved booking.", res.Name)
+	}
+	if !res.RequiresThread && threadID == 0 {
+		return nil, nil
+	}
+	if threadID == 0 {
+		return nil, errors.New("Pick the research thread this session is for.")
+	}
+	var thread Thread
+	if db.Where("active = ?", true).First(&thread, threadID).Error != nil {
+		return nil, errors.New("No such research thread.")
+	}
+	if !isThreadMember(db, thread.ID, me.ID) {
+		return nil, fmt.Errorf("You're not a member of %s. Ask its lead to add you.", thread.Name)
+	}
+	if res.RequiresThread {
+		var n int64
+		db.Model(&ThreadResource{}).Where("thread_id = ? AND resource_id = ? AND status = ?", thread.ID, res.ID, AccessApproved).Count(&n)
+		if n == 0 {
+			return nil, fmt.Errorf("%s doesn't have access to %s yet. The thread lead can request it; a staff member signs it off.", thread.Name, res.Name)
+		}
+	}
+	return &thread, nil
+}
+
+func registerRobotQueueRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.HandlerFunc) {
+	api = api.Group("", limitBody(defaultBodyLimit))
+
+	// queueRobot is the Mech Lab robot named in the path, with walk-in use
+	// and queue switched on.
+	queueRobot := func(c *gin.Context) (Resource, bool) {
+		var res Resource
+		if err := db.Where("slug = ? AND lab = ? AND active = ? AND queue_enabled = ?", c.Param("slug"), LabMech, true, true).
+			First(&res).Error; err != nil {
+			c.JSON(404, gin.H{"error": "This robot has no walk-in use."})
+			return res, false
+		}
+		return res, true
+	}
+
+	// Who is using the robot, who goes next and its bookings coming up. Open
+	// to everyone, like the booking calendar; the page polls it.
+	api.GET("/resources/:slug/status", func(c *gin.Context) {
+		res, ok := queueRobot(c)
+		if !ok {
+			return
+		}
+		now := time.Now()
+		q, err := loadQueue(db, res, now)
+		if err != nil {
+			c.JSON(500, gin.H{"error": "Could not load the robot's status. Please try again."})
+			return
+		}
+		st := q.st
+		out := gin.H{"now": now, "start_within_minutes": st.Settings.StartWithinMinutes,
+			"handover_minutes": st.Settings.HandoverMinutes, "session": nil, "next": nil}
+		if s := st.Session; s != nil {
+			out["session"] = gin.H{"user_id": s.UserID, "name": s.Name, "thread_name": q.session.ThreadName,
+				"booking_id": s.BookingID, "started_at": s.StartedAt, "est_end": s.EstEnd, "stops_at": s.StopsAt,
+				"answer_by": s.AnswerBy, "out_of_turn": s.OutOfTurn}
+		}
+		if t := st.next(now); t != nil {
+			next := gin.H{"user_id": t.UserID, "name": t.Name, "waiting": t.waiting(), "booking_id": 0}
+			if t.Booking != nil {
+				next["booking_id"] = t.Booking.ID
+			}
+			if st.Session == nil || t.waiting() {
+				next["start_by"] = t.startBy(st.Settings, now)
+			}
+			out["next"] = next
+		}
+		queue := []gin.H{}
+		for _, e := range st.Queue {
+			queue = append(queue, gin.H{"id": e.ID, "user_id": e.UserID, "name": e.Name, "joined_at": e.JoinedAt,
+				"called_at": e.CalledAt, "waiting_at": e.WaitingAt})
+		}
+		out["queue"] = queue
+		upcoming := []gin.H{}
+		for _, b := range st.Bookings {
+			if b.ReleasedAt == nil && !b.Used {
+				upcoming = append(upcoming, gin.H{"id": b.ID, "user_id": b.UserID, "name": b.Name,
+					"start_time": b.Start, "end_time": b.End})
+			}
+		}
+		out["bookings"] = upcoming
+		maxHours := res.MaxHours
+		if maxHours <= 0 {
+			maxHours = defaultMaxBookingHours
+		}
+		out["max_minutes"] = maxHours * 60
+		c.JSON(200, out)
+	})
+
+	user := api.Group("/resources/:slug/session", requireLogin)
+
+	// respond runs an action and answers with its message or refusal.
+	respond := func(c *gin.Context, res Resource, act func(q *queueLoad, now time.Time) (string, error)) {
+		msg, refused, err := runQueue(db, res, act)
+		switch {
+		case err != nil:
+			log.Printf("robot queue %s: %v", res.Slug, err)
+			c.JSON(500, gin.H{"error": "Something went wrong. Please try again."})
+		case refused != nil:
+			c.JSON(409, gin.H{"error": refused.Error()})
+		default:
+			c.JSON(200, gin.H{"message": msg})
+		}
+	}
+
+	// Start session: a walk-in for so many minutes, or the person's own
+	// booking (the minutes are then ignored).
+	user.POST("/start", func(c *gin.Context) {
+		var req struct {
+			Minutes  int  `json:"minutes"`
+			ThreadID uint `json:"thread_id"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(400, gin.H{"error": "Invalid data"})
+			return
+		}
+		res, ok := queueRobot(c)
+		if !ok {
+			return
+		}
+		me := currentUser(c)
+		thread, walkInErr := walkInCheck(db, res, me, req.ThreadID, time.Now())
+		respond(c, res, func(q *queueLoad, now time.Time) (string, error) {
+			q.thread = thread
+			return q.st.start(me.ID, me.Name, req.Minutes, func() error { return walkInErr }, now)
+		})
+	})
+
+	user.POST("/stop", func(c *gin.Context) {
+		if res, ok := queueRobot(c); ok {
+			me := currentUser(c)
+			respond(c, res, func(q *queueLoad, now time.Time) (string, error) { return q.st.stop(me.ID, now) })
+		}
+	})
+
+	// Notify: whoever goes next has arrived while the robot is in use.
+	user.POST("/notify", func(c *gin.Context) {
+		if res, ok := queueRobot(c); ok {
+			me := currentUser(c)
+			respond(c, res, func(q *queueLoad, now time.Time) (string, error) { return q.st.notifyArrival(me.ID, now) })
+		}
+	})
+
+	user.POST("/extend", func(c *gin.Context) {
+		if res, ok := queueRobot(c); ok {
+			me := currentUser(c)
+			respond(c, res, func(q *queueLoad, now time.Time) (string, error) { return q.st.extend(me.ID, now) })
+		}
+	})
+
+	// The answer "yes" to "Are you still using it?"
+	user.POST("/still-using", func(c *gin.Context) {
+		if res, ok := queueRobot(c); ok {
+			me := currentUser(c)
+			respond(c, res, func(q *queueLoad, now time.Time) (string, error) { return q.st.stillUsing(me.ID, now) })
+		}
+	})
 }

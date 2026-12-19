@@ -630,6 +630,7 @@ func main() {
 	}
 	go runReminders(db)
 	go runLabPeopleLoop(db)
+	go runRobotQueueLoop(db) // robot_queue.go
 
 	// Connect to the lab's 3D printers, if any are configured
 	printers := loadPrinterManager(db)
@@ -665,6 +666,10 @@ func quietRequest(c *gin.Context) bool {
 	}
 	path := c.Request.URL.Path
 	if path == "/api/paper" || path == "/api/paper/jobs" {
+		return true
+	}
+	// The Mech Lab page asks for a robot's status every 30 s (robot_queue.go).
+	if strings.HasPrefix(path, "/api/resources/") && strings.HasSuffix(path, "/status") {
 		return true
 	}
 	return path == "/api/printers" || (strings.HasPrefix(path, "/api/printers/") && strings.HasSuffix(path, "/snapshot"))
@@ -951,6 +956,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 		// --- ADMIN ROUTES ---
 		registerAccountRoutes(api, db, sessions, loginLimits, requireLogin)
 		registerBookingRoutes(api, db, requireLogin)
+		registerRobotQueueRoutes(api, db, requireLogin) // walk-in use and queue (robot_queue.go)
 		registerInventoryRoutes(api, db, sessions, requireLogin)
 		registerThreadRoutes(api, db, requireLogin)
 		registerDashboardRoutes(api, db, requireLogin)

@@ -106,6 +106,10 @@ type PublicBooking struct {
 	NoShow     bool      `json:"no_show"`
 	Lapsed     bool      `json:"lapsed,omitempty"` // a request nobody approved before it started
 	CreatedAt  time.Time `json:"created_at"`       // the no-show rule compares booking times to it
+	// Walk-in use and queue (robot_queue.go): released because nobody
+	// started it in time, and the end it was booked with.
+	ReleasedAt    *time.Time `json:"released_at,omitempty"`
+	BookedEndTime *time.Time `json:"booked_end_time,omitempty"`
 }
 
 func toPublicBookings(bookings []Booking) []PublicBooking {
@@ -126,6 +130,9 @@ func toPublicBookings(bookings []Booking) []PublicBooking {
 			NoShow:     b.NoShow,
 			Lapsed:     lapsed(b, now),
 			CreatedAt:  b.CreatedAt,
+
+			ReleasedAt:    b.ReleasedAt,
+			BookedEndTime: b.BookedEndTime,
 		})
 	}
 	return out
@@ -165,9 +172,14 @@ func checkBookingTimes(start, end, now time.Time, maxHours int) error {
 
 // canReportNoShow: only an approved booking that started a while ago and has
 // not ended can be reported, so a no-show is not reported before the person
-// had a chance to turn up.
+// had a chance to turn up. A booking released because nobody started it
+// (robot_queue.go) can be reported until the end it was booked with.
 func canReportNoShow(b Booking, now time.Time) bool {
-	return b.Status == BookingApproved && !b.NoShow && now.After(b.StartTime.Add(noShowGrace)) && now.Before(b.EndTime)
+	end := b.EndTime
+	if b.ReleasedAt != nil && b.BookedEndTime != nil {
+		end = *b.BookedEndTime
+	}
+	return b.Status == BookingApproved && !b.NoShow && now.After(b.StartTime.Add(noShowGrace)) && now.Before(end)
 }
 
 // bookingBlock returns why userID may not make new bookings, or "".
@@ -381,6 +393,8 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 				"id": r.ID, "slug": r.Slug, "name": r.Name, "lab": r.Lab,
 				"requires_approval": r.RequiresApproval, "requires_thread": r.RequiresThread,
 				"max_hours": r.MaxHours, "max_future_bookings": r.MaxFutureBookings,
+				"queue_enabled": r.QueueEnabled, "queue_start_within_minutes": r.QueueStartWithinMinutes,
+				"queue_handover_minutes": r.QueueHandoverMinutes,
 			})
 		}
 		c.JSON(200, out)
@@ -826,6 +840,7 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 			c.JSON(400, gin.H{"error": "Invalid data"})
 			return
 		}
+		queueWasOn := res.QueueEnabled
 		req.Slug = strings.ToLower(strings.TrimSpace(req.Slug))
 		req.Name = strings.TrimSpace(req.Name)
 		if res.ID == 0 && !slugPattern.MatchString(req.Slug) {
@@ -893,6 +908,12 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 		if err != nil {
 			c.JSON(409, gin.H{"error": "Could not save - is that id already used?"})
 			return
+		}
+		// Switched off: a walk-in session stops and the queue is cleared.
+		if queueWasOn && !res.QueueEnabled {
+			if err := switchOffQueue(db, *res); err != nil {
+				log.Printf("robot queue %s: switching off: %v", res.Slug, err)
+			}
 		}
 		c.JSON(200, gin.H{"message": "Saved", "resource": res})
 	}

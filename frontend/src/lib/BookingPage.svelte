@@ -5,6 +5,8 @@
     // research thread (see /threads). Who may book, cancel or approve is
     // decided by the server; the page only hides buttons that would be refused.
     import PageHeader from '$lib/ui/PageHeader.svelte';
+    import RobotStatus from '$lib/RobotStatus.svelte';
+    import StatusBadge from '$lib/ui/StatusBadge.svelte';
     import { onMount, tick } from 'svelte';
     import { api, can, getUser, loginUrl, refreshUser } from '$lib/auth.js';
     import { AREA, hueFor } from '$lib/palette.js';
@@ -30,6 +32,7 @@
     import IconList from '@tabler/icons-svelte-runes/icons/list-details';
     import IconInfo from '@tabler/icons-svelte-runes/icons/info-circle';
     import IconUserX from '@tabler/icons-svelte-runes/icons/user-x';
+    import IconPlayerPlay from '@tabler/icons-svelte-runes/icons/player-play';
 
     export let lab; // 'mocap' | 'mech'
     export let title;
@@ -445,7 +448,8 @@
     function mayReportNoShow(b) {
         const now = Date.now();
         const start = new Date(b.start_time).getTime();
-        const end = new Date(b.end_time).getTime();
+        // A released booking can be reported until the end it was booked with
+        const end = new Date(b.released_at && b.booked_end_time ? b.booked_end_time : b.end_time).getTime();
         if (!user || isMine(b) || !can(user, bookPerm) || b.status !== 'approved' || b.no_show ||
             now <= start + NO_SHOW_GRACE_MS || now >= end) return false;
         if (can(user, 'manage_bookings') || can(user, 'approve_mech_bookings')) return true;
@@ -638,6 +642,10 @@
             </div>
         {/if}
 
+        {#if lab === 'mech' && resource.queue_enabled}
+            <RobotStatus {resource} threads={bookableThreads} onchange={loadBookings} />
+        {/if}
+
         <div class="row g-3">
             <div class="col-12 col-xl-8">
                 <div class="card">
@@ -732,6 +740,7 @@
                                             <span class="block-name">{#if isMine(booking)}<span class="visually-hidden">Yours: </span><IconStar size={11} class="me-1" />{/if}{booking.booked_by}{booking.thread_name ? ` · ${booking.thread_name}` : ''}</span>
                                             {#if booking.status === 'pending'}<span class="block-status">Pending</span>{/if}
                                             {#if booking.no_show}<span class="block-status">No-show</span>{/if}
+                                            {#if booking.released_at}<span class="block-status">Released</span>{/if}
                                             <span class="block-purpose">{booking.purpose}</span>
                                         </button>
                                     {/each}
@@ -911,6 +920,15 @@
                                         {#if selectedBooking.no_show}<span class="badge bg-danger-lt"><IconUserX size={14} class="icon me-1" />Reported as a no-show</span>{/if}
                                     </div>
                                 {/if}
+                                {#if selectedBooking.released_at}
+                                    <div class="mt-3">
+                                        <StatusBadge status="released" />
+                                        <div class="small text-secondary mt-1">
+                                            Nobody started a session within {Math.round((new Date(selectedBooking.released_at).getTime() - new Date(selectedBooking.start_time).getTime()) / 60000)} min,
+                                            so the rest of the time was freed. It was booked until {formatTime(selectedBooking.booked_end_time)}.
+                                        </div>
+                                    </div>
+                                {/if}
                             </div>
                             <div class="card-footer">
                                 <div class="btn-list">
@@ -983,12 +1001,17 @@
                         </div>
                     {/if}
 
-                    {#if resource.requires_approval || resource.requires_thread || resource.max_hours || resource.max_future_bookings}
+                    {#if resource.requires_approval || resource.requires_thread || resource.max_hours || resource.max_future_bookings || resource.queue_enabled}
                         <div class="card">
                             <div class="card-header">
                                 <h3 class="card-title d-flex align-items-center gap-2"><IconInfo size={18} class="icon" />How booking works here</h3>
                             </div>
                             <div class="list-group list-group-flush">
+                                {#if resource.queue_enabled}
+                                    <div class="list-group-item d-flex align-items-center gap-2"><IconPlayerPlay size={18} class="icon text-secondary" />Free? Start a session, no booking needed</div>
+                                    <div class="list-group-item d-flex align-items-center gap-2"><IconHourglass size={18} class="icon text-secondary" />When the next person arrives, the session stops {resource.queue_handover_minutes} min later</div>
+                                    <div class="list-group-item d-flex align-items-center gap-2"><IconCalendar size={18} class="icon text-secondary" />A booking not started within {resource.queue_start_within_minutes} min is released</div>
+                                {/if}
                                 {#if resource.requires_thread}
                                     <div class="list-group-item d-flex align-items-center gap-2"><IconFlask size={18} class="icon text-secondary" />Booked by research threads with access</div>
                                 {/if}

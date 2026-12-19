@@ -76,6 +76,12 @@ export const STATUS = {
     done: ['bg-green-lt', 'Printed'],
     failed: ['bg-red-lt', 'Failed'],
 
+    // Robots with walk-in use (RobotStatus.svelte) and their bookings
+    turn_now: ['bg-yellow-lt', 'Goes next'],
+    turn_here: ['bg-green-lt', 'Here'],
+    in_queue: ['bg-secondary-lt', 'Waiting'],
+    released: ['bg-secondary-lt', 'Released'],
+
     // Generic
     inactive: ['bg-secondary-lt', 'Inactive']
 };
