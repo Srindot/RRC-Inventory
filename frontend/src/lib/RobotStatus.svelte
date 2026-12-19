@@ -16,12 +16,13 @@
     import IconLogin from '@tabler/icons-svelte-runes/icons/login-2';
     import IconInfo from '@tabler/icons-svelte-runes/icons/info-circle';
     import IconAlert from '@tabler/icons-svelte-runes/icons/alert-triangle';
+    import IconUsers from '@tabler/icons-svelte-runes/icons/users';
 
     /**
      * @typedef {{ id: number, user_id: number, name: string, start_time: string, end_time: string }} UpcomingBooking
      * @typedef {{ id: number, user_id: number, name: string, joined_at: string, called_at: string | null, waiting_at: string | null }} QueuePlace
      * @typedef {{ user_id: number, name: string, thread_name: string, booking_id: number, started_at: string,
-     *     est_end: string, stops_at: string | null, answer_by: string | null, out_of_turn: boolean }} Session
+     *     est_end: string, stops_at: string | null, answer_by: string | null, out_of_turn: boolean, extend_asked_of: number }} Session
      * @typedef {{ user_id: number, name: string, waiting: boolean, booking_id: number, start_by: string }} Turn
      * @typedef {{ now: string, start_within_minutes: number, handover_minutes: number, max_minutes: number,
      *     session: Session | null, next: Turn | null, queue: QueuePlace[], bookings: UpcomingBooking[] }} Status
@@ -49,6 +50,7 @@
     let clockNow = Date.now();
     let busy = false;
     let picking = false; // the length picker is open
+    let joining = false; // picking a thread to join the queue with
     /** @type {number | ''} */
     let threadId = '';
     let loadedSlug = '';
@@ -56,7 +58,7 @@
     $: if (resource && resource.slug !== loadedSlug) {
         loadedSlug = resource.slug;
         status = null;
-        picking = false;
+        picking = joining = false;
         threadId = '';
         load();
     }
@@ -83,6 +85,19 @@
     $: walkIn = !session && !(myTurn && next?.booking_id) && !myEarly && !(next && next.user_id !== me && next.waiting);
     $: canWalkIn = can(user, 'book_mech') && (!resource.requires_approval || can(user, 'auto_approve')) && (!resource.requires_thread || threads.length > 0);
     $: needThread = resource.requires_thread && !threadId;
+
+    // Your place in the queue (1 is first), or 0
+    $: myPlace = me ? (status?.queue || []).findIndex((q) => q.user_id === me) + 1 : 0;
+    // You may join the queue: the robot is busy, or someone else goes next
+    $: mayJoin = !!user && !mine && !myPlace && !myTurn && canWalkIn && (!!session || (!!next && next.user_id !== me));
+    // The person using it asked you for 15 more minutes
+    $: askedMe = !!session && !!me && session.extend_asked_of === me;
+    // When the session would stop if the next person tapped Notify now: a few
+    // minutes later, but not before the time they gave (unless it is a
+    // booking's time or they started out of turn)
+    $: notifyStops = session
+        ? (next?.booking_id || session.out_of_turn ? nowMs : Math.max(nowMs, ms(session.est_end))) + (status?.handover_minutes || 5) * 60000
+        : 0;
 
     // Whoever goes next heads the Up Next list
     $: showNext = !!next && (!session || next.user_id !== session.user_id);
@@ -126,11 +141,11 @@
         }
     }
 
-    /** @param {string} action @param {object} [body] */
+    /** @param {string} action e.g. 'session/start' @param {object} [body] */
     async function send(action, body = {}) {
         busy = true;
         try {
-            const response = await api(`/api/resources/${resource.slug}/session/${action}`, {
+            const response = await api(`/api/resources/${resource.slug}/${action}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(body)
@@ -142,7 +157,7 @@
             const result = await response.json().catch(() => ({}));
             if (response.ok) {
                 toast.success(result.message || 'Done');
-                picking = false;
+                picking = joining = false;
             } else {
                 toast.error(result.error || 'Could not reach the server. Please try again.');
             }
@@ -156,7 +171,7 @@
     }
 
     /** @param {number} minutes */
-    const startWalkIn = (minutes) => send('start', { minutes, thread_id: Number(threadId) || 0 });
+    const startWalkIn = (minutes) => send('session/start', { minutes, thread_id: Number(threadId) || 0 });
 
     /** @param {Session} s @param {number} now */
     function sessionBar(s, now) {
@@ -188,7 +203,7 @@
     /** @param {string} t */
     const ms = (t) => new Date(t).getTime();
 
-    /** @param {string | null | undefined} t */
+    /** @param {string | number | null | undefined} t */
     function clock(t) {
         return t ? new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) : '';
     }
@@ -278,21 +293,36 @@
                     {/if}
 
                     <!-- What it means for you -->
-                    {#if mine && session?.answer_by}
+                    {#if askedMe && session}
+                        <div class="alert alert-info mt-3 mb-0" role="alert">
+                            <div class="d-flex gap-2">
+                                <IconInfo size={20} class="icon alert-icon" />
+                                <div>
+                                    {session.name} asks for 15 more minutes before you start.
+                                    <div class="btn-list mt-2">
+                                        <button class="btn btn-primary" type="button" disabled={busy} on:click={() => send('session/answer-extend', { yes: true })}>Give 15 minutes</button>
+                                        <button class="btn" type="button" disabled={busy} on:click={() => send('session/answer-extend', { yes: false })}>I need it now</button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    {:else if mine && session?.answer_by}
                         <div class="alert alert-warning mt-3 mb-0" role="alert">
                             <div class="d-flex gap-2">
                                 <IconAlert size={20} class="icon alert-icon" />
                                 <div>
                                     Are you still using it? Answer by <span class="tabular">{clock(session.answer_by)}</span>, or your session stops.
                                     <div class="mt-2">
-                                        <button class="btn btn-warning" type="button" disabled={busy} on:click={() => send('still-using')}>Yes, still using it</button>
+                                        <button class="btn btn-warning" type="button" disabled={busy} on:click={() => send('session/still-using')}>Yes, still using it</button>
                                     </div>
                                 </div>
                             </div>
                         </div>
-                    {:else if mine && next && !myTurn && !session?.stops_at}
+                    {:else if mine && session?.extend_asked_of}
+                        <p class="text-secondary mt-3 mb-0">Waiting for {next?.name || 'the next person'} to answer your request for 15 more minutes.</p>
+                    {:else if mine && session && next && !myTurn && !session.stops_at}
                         <p class="text-secondary mt-3 mb-0">
-                            {next.name} goes next. When they arrive, your session stops {status.handover_minutes} min later{next.booking_id ? '' : ', or once your time is up if that is later'}.
+                            {next.name} goes next. When they arrive, your session stops {status.handover_minutes} min later{#if !next.booking_id && !session.out_of_turn && ms(session.est_end) > nowMs}, but not before <span class="tabular">{clock(ms(session.est_end) + status.handover_minutes * 60000)}</span>{/if}.
                         </p>
                     {:else if mine && !next && blocking && ms(blocking.start_time) - nowMs < HEADS_UP_MS}
                         <p class="text-secondary mt-3 mb-0">{blocking.name} has booked it from <span class="tabular">{clock(blocking.start_time)}</span>.</p>
@@ -302,11 +332,11 @@
                                 <IconInfo size={20} class="icon alert-icon" />
                                 <div>
                                     {#if next.waiting}
-                                        {session.name} knows you're here. The robot is yours when their session stops.
+                                        {session.name} knows you're here. The robot is yours {session.stops_at ? `from ${clock(session.stops_at)}` : 'when their session stops'}.
                                     {:else}
-                                        {next.booking_id ? 'Your booking has started.' : "It's your turn."}
-                                        When you're at the robot, tap Notify {session.name}. Their session then stops
-                                        {next.booking_id ? `${status.handover_minutes} min later` : 'a few minutes later'}.
+                                        {next.booking_id ? 'Your booking has started.' : "You're next."}
+                                        When you're at the robot, tap Notify {session.name}. Their session then stops at about
+                                        <span class="tabular">{clock(notifyStops)}</span>.
                                     {/if}
                                 </div>
                             </div>
@@ -329,6 +359,8 @@
                                 <div>Your booking starts at <span class="tabular">{clock(myEarly.start_time)}</span>. The robot is free, so you can start now.</div>
                             </div>
                         </div>
+                    {:else if myPlace}
+                        <p class="mt-3 mb-0">You're number <strong>{myPlace}</strong> in the queue. You'll get a notification when it's your turn.</p>
                     {:else if !session && next}
                         <p class="text-secondary mb-0">
                             {#if next.waiting}
@@ -349,18 +381,18 @@
                                 <a class="btn btn-primary btn-lg" href={loginUrl()}><IconLogin size={20} class="icon" />Log in to start a session</a>
                             {/if}
                         {:else if mine}
-                            <button class="btn btn-primary btn-lg" type="button" disabled={busy} on:click={() => confirm('Stop your session?') && send('stop')}>
+                            <button class="btn btn-primary btn-lg" type="button" disabled={busy} on:click={() => confirm('Stop your session?') && send('session/stop')}>
                                 <IconPlayerStop size={20} class="icon" />Stop session
                             </button>
-                            <button class="btn btn-lg" type="button" disabled={busy} on:click={() => send('extend')}>
+                            <button class="btn btn-lg" type="button" disabled={busy} on:click={() => send('session/extend')}>
                                 <IconClock size={20} class="icon" />15 more minutes
                             </button>
                         {:else if myTurn && session && !next?.waiting}
-                            <button class="btn btn-primary btn-lg" type="button" disabled={busy} on:click={() => send('notify')}>
+                            <button class="btn btn-primary btn-lg" type="button" disabled={busy} on:click={() => send('session/notify')}>
                                 <IconBell size={20} class="icon" />Notify {session.name}
                             </button>
                         {:else if !session && (myTurn || myEarly) && !walkIn}
-                            <button class="btn btn-primary btn-lg" type="button" disabled={busy} on:click={() => send('start')}>
+                            <button class="btn btn-primary btn-lg" type="button" disabled={busy} on:click={() => send('session/start')}>
                                 <IconPlayerPlay size={20} class="icon" />Start session
                             </button>
                         {:else if !session && walkIn && canWalkIn && !picking}
@@ -372,7 +404,31 @@
                                 </button>
                             {/if}
                         {/if}
+                        {#if mayJoin && !joining}
+                            <button class="btn btn-lg {session ? 'btn-primary' : ''}" type="button" disabled={busy}
+                                on:click={() => (resource.requires_thread ? (joining = true) : send('queue/join', {}))}>
+                                <IconUsers size={20} class="icon" />Join queue
+                            </button>
+                        {/if}
+                        {#if myPlace}
+                            <button class="btn btn-lg" type="button" disabled={busy} on:click={() => confirm('Leave the queue?') && send('queue/leave')}>Leave queue</button>
+                        {/if}
                     </div>
+
+                    <!-- Joining a robot booked through research threads -->
+                    {#if joining && mayJoin}
+                        <div class="border rounded p-3 mt-3">
+                            <label class="form-label" for="rs-join-thread-{resource.slug}">Research thread</label>
+                            <select id="rs-join-thread-{resource.slug}" class="form-select mb-2" bind:value={threadId}>
+                                <option value="">Pick a thread</option>
+                                {#each threads as t (t.ID)}<option value={t.ID}>{t.name}</option>{/each}
+                            </select>
+                            <div class="btn-list">
+                                <button class="btn btn-primary" type="button" disabled={busy || needThread} on:click={() => send('queue/join', { thread_id: Number(threadId) || 0 })}>Join queue</button>
+                                <button class="btn btn-ghost-secondary" type="button" on:click={() => (joining = false)}>Cancel</button>
+                            </div>
+                        </div>
+                    {/if}
 
                     {#if user && !session && walkIn && !canWalkIn && !myTurn}
                         <p class="text-secondary small mt-2 mb-0">

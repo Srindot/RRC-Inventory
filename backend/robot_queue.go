@@ -389,7 +389,7 @@ func registerRobotQueueRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gi
 		if s := st.Session; s != nil {
 			out["session"] = gin.H{"user_id": s.UserID, "name": s.Name, "thread_name": q.session.ThreadName,
 				"booking_id": s.BookingID, "started_at": s.StartedAt, "est_end": s.EstEnd, "stops_at": s.StopsAt,
-				"answer_by": s.AnswerBy, "out_of_turn": s.OutOfTurn}
+				"answer_by": s.AnswerBy, "out_of_turn": s.OutOfTurn, "extend_asked_of": s.ExtendAskedOf}
 		}
 		if t := st.next(now); t != nil {
 			next := gin.H{"user_id": t.UserID, "name": t.Name, "waiting": t.waiting(), "booking_id": 0}
@@ -489,6 +489,57 @@ func registerRobotQueueRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gi
 		if res, ok := queueRobot(c); ok {
 			me := currentUser(c)
 			respond(c, res, func(q *queueLoad, now time.Time) (string, error) { return q.st.stillUsing(me.ID, now) })
+		}
+	})
+
+	// The next person's answer when the person using the robot asks them
+	// for 15 more minutes.
+	user.POST("/answer-extend", func(c *gin.Context) {
+		var req struct {
+			Yes bool `json:"yes"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(400, gin.H{"error": "Invalid data"})
+			return
+		}
+		if res, ok := queueRobot(c); ok {
+			me := currentUser(c)
+			respond(c, res, func(q *queueLoad, now time.Time) (string, error) { return q.st.answerExtend(me.ID, req.Yes, now) })
+		}
+	})
+
+	queue := api.Group("/resources/:slug/queue", requireLogin)
+
+	// Join the queue while the robot is busy. Joining is for using it
+	// without a booking, so the walk-in checks apply.
+	queue.POST("/join", func(c *gin.Context) {
+		var req struct {
+			ThreadID uint `json:"thread_id"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(400, gin.H{"error": "Invalid data"})
+			return
+		}
+		res, ok := queueRobot(c)
+		if !ok {
+			return
+		}
+		me := currentUser(c)
+		thread, err := walkInCheck(db, res, me, req.ThreadID, time.Now())
+		if err != nil {
+			c.JSON(409, gin.H{"error": err.Error()})
+			return
+		}
+		respond(c, res, func(q *queueLoad, now time.Time) (string, error) {
+			q.thread = thread
+			return q.st.join(me.ID, me.Name, now)
+		})
+	})
+
+	queue.POST("/leave", func(c *gin.Context) {
+		if res, ok := queueRobot(c); ok {
+			me := currentUser(c)
+			respond(c, res, func(q *queueLoad, now time.Time) (string, error) { return q.st.leave(me.ID, now) })
 		}
 	})
 }

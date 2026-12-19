@@ -658,6 +658,9 @@ func TestQueueIgnoresBookingsWithoutAccount(t *testing.T) {
 
 func TestQueueJoinAndLeave(t *testing.T) {
 	w := newQueueWorld(t)
+	if _, err := w.join(bala); err == nil || !strings.Contains(err.Error(), "is free. Tap Start session.") {
+		t.Errorf("no queue for a free robot, got %v", err)
+	}
 	w.must(w.start(asha, 60))
 	if _, err := w.join(asha); err == nil {
 		t.Error("no queueing for a robot you're using")

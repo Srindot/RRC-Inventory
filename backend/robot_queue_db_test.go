@@ -409,3 +409,186 @@ func TestDBQueueSwitchOffStopsWalkIn(t *testing.T) {
 		t.Fatalf("asha's notifications: %v", notes)
 	}
 }
+
+func queuePath(res Resource, action string) string {
+	return fmt.Sprintf("/api/resources/%s/queue/%s", res.Slug, action)
+}
+
+func TestDBQueueJoinAndLeave(t *testing.T) {
+	lt := newLabTest(t)
+	robot := lt.queueRobot("jen6", false)
+	_, ashaTok := lt.user("asha", "Student")
+	bala, balaTok := lt.user("bala", "Student")
+	_, chitraTok := lt.user("chitra", "Student")
+
+	if code, body := lt.do("POST", queuePath(robot, "join"), balaTok, map[string]interface{}{}); code != 409 || body["error"] != "jen6 is free. Tap Start session." {
+		t.Fatalf("joining while free: %d %v", code, body)
+	}
+	lt.do("POST", sessionPath(robot, "start"), ashaTok, map[string]interface{}{"minutes": 60})
+	if code, body := lt.do("POST", queuePath(robot, "join"), balaTok, map[string]interface{}{}); code != 200 ||
+		!strings.Contains(fmt.Sprint(body["message"]), "number 1") {
+		t.Fatalf("join: %d %v", code, body)
+	}
+	if code, _ := lt.do("POST", queuePath(robot, "join"), balaTok, map[string]interface{}{}); code != 409 {
+		t.Fatal("joined twice")
+	}
+	lt.do("POST", queuePath(robot, "join"), chitraTok, map[string]interface{}{})
+	_, status := lt.do("GET", "/api/resources/jen6/status", "", nil)
+	queue, _ := status["queue"].([]interface{})
+	next, _ := status["next"].(map[string]interface{})
+	if len(queue) != 2 || next == nil || next["name"] != "bala" || next["waiting"] != false {
+		t.Fatalf("status: %v", status)
+	}
+	if code, _ := lt.do("POST", queuePath(robot, "leave"), balaTok, nil); code != 200 {
+		t.Fatal("leave")
+	}
+	var e RobotQueueEntry
+	lt.db.Where("user_id = ?", bala.ID).First(&e)
+	if e.LeftAt == nil || e.LeftReason != QueueLeftByThemselves {
+		t.Fatalf("bala's entry: %+v", e)
+	}
+	if code, _ := lt.do("POST", queuePath(robot, "leave"), balaTok, nil); code != 409 {
+		t.Fatal("left twice")
+	}
+	// Joining again after leaving is fine.
+	if code, _ := lt.do("POST", queuePath(robot, "join"), balaTok, map[string]interface{}{}); code != 200 {
+		t.Fatal("joining again")
+	}
+}
+
+func TestDBQueueJoinChecks(t *testing.T) {
+	lt := newLabTest(t)
+	robot := lt.queueRobot("jen6", true)
+	_, profTok := lt.user("pria", "Prof")
+	_, ashaTok := lt.user("asha", "Student")
+	lt.do("POST", sessionPath(robot, "start"), profTok, map[string]interface{}{"minutes": 60})
+	code, body := lt.do("POST", queuePath(robot, "join"), ashaTok, map[string]interface{}{})
+	if code != 409 || body["error"] != "jen6 needs approval, so you can only use it in your own approved booking." {
+		t.Fatalf("student joining a robot that needs approval: %d %v", code, body)
+	}
+	if code, _ := lt.do("POST", queuePath(robot, "join"), "", map[string]interface{}{}); code != 401 {
+		t.Fatal("joined without logging in")
+	}
+}
+
+// The queue end to end: Bala is called when the robot frees, starts, and the
+// next person who doesn't start in time loses the turn.
+func TestDBQueueCalledThenMissedTurn(t *testing.T) {
+	lt := newLabTest(t)
+	robot := lt.queueRobot("jen6", false)
+	_, ashaTok := lt.user("asha", "Student")
+	bala, balaTok := lt.user("bala", "Student")
+	chitra, chitraTok := lt.user("chitra", "Student")
+
+	lt.do("POST", sessionPath(robot, "start"), ashaTok, map[string]interface{}{"minutes": 60})
+	lt.do("POST", queuePath(robot, "join"), balaTok, map[string]interface{}{})
+	lt.do("POST", queuePath(robot, "join"), chitraTok, map[string]interface{}{})
+	lt.do("POST", sessionPath(robot, "stop"), ashaTok, nil)
+	if notes := lt.notes(bala.ID); len(notes) != 1 || !strings.HasPrefix(notes[0], "Your turn: jen6 is free.") {
+		t.Fatalf("bala's notifications: %v", notes)
+	}
+	if code, body := lt.do("POST", sessionPath(robot, "start"), balaTok, map[string]interface{}{"minutes": 30}); code != 200 {
+		t.Fatalf("bala starts: %d %v", code, body)
+	}
+	var e RobotQueueEntry
+	lt.db.Where("user_id = ?", bala.ID).First(&e)
+	if e.LeftReason != QueueLeftStarted {
+		t.Fatalf("bala's entry: %+v", e)
+	}
+	lt.do("POST", sessionPath(robot, "stop"), balaTok, nil)
+
+	// Chitra is called now; 20 minutes pass without her starting.
+	lt.db.Model(&RobotQueueEntry{}).Where("user_id = ? AND left_at IS NULL", chitra.ID).Update("called_at", time.Now().Add(-20*time.Minute))
+	applyQueueRules(lt.db)
+	var ce RobotQueueEntry
+	lt.db.Where("user_id = ?", chitra.ID).First(&ce)
+	if ce.LeftAt == nil || ce.LeftReason != QueueLeftMissedTurn {
+		t.Fatalf("chitra's entry: %+v", ce)
+	}
+	if notes := lt.notes(chitra.ID); !strings.Contains(notes[len(notes)-1], "Your turn on jen6 passed") {
+		t.Fatalf("chitra's notifications: %v", notes)
+	}
+}
+
+// Notify, then the handover: the session stops a few minutes later and the
+// waiting person is told the robot is free.
+func TestDBQueueHandover(t *testing.T) {
+	lt := newLabTest(t)
+	robot := lt.queueRobot("jen6", false)
+	asha, ashaTok := lt.user("asha", "Student")
+	bala, balaTok := lt.user("bala", "Student")
+
+	lt.do("POST", sessionPath(robot, "start"), ashaTok, map[string]interface{}{"minutes": 30})
+	lt.do("POST", queuePath(robot, "join"), balaTok, map[string]interface{}{})
+	// Asha is past the time she gave.
+	lt.db.Model(&RobotSession{}).Where("ended_at IS NULL").Update("est_end", time.Now().Add(-time.Minute))
+	if code, body := lt.do("POST", sessionPath(robot, "notify"), balaTok, nil); code != 200 {
+		t.Fatalf("notify: %d %v", code, body)
+	}
+	var s RobotSession
+	lt.db.First(&s)
+	if s.StopsAt == nil || s.StopsAt.Sub(time.Now()) > 5*time.Minute || s.StopsAt.Sub(time.Now()) < 4*time.Minute {
+		t.Fatalf("session stops at %v", s.StopsAt)
+	}
+	if notes := lt.notes(asha.ID); !strings.Contains(notes[len(notes)-1], "bala is waiting for jen6. Your session stops at") {
+		t.Fatalf("asha's notifications: %v", notes)
+	}
+
+	// Asha asks for 15 more minutes; Bala, who is waiting, is asked and says yes.
+	if code, body := lt.do("POST", sessionPath(robot, "extend"), ashaTok, nil); code != 200 || body["message"] != "Asked bala for 15 more minutes." {
+		t.Fatalf("extend: %d %v", code, body)
+	}
+	_, status := lt.do("GET", "/api/resources/jen6/status", "", nil)
+	if session, _ := status["session"].(map[string]interface{}); session["extend_asked_of"] != float64(bala.ID) {
+		t.Fatalf("status: %v", status)
+	}
+	if code, _ := lt.do("POST", sessionPath(robot, "answer-extend"), ashaTok, map[string]interface{}{"yes": true}); code != 409 {
+		t.Fatal("asha answered her own request")
+	}
+	if code, body := lt.do("POST", sessionPath(robot, "answer-extend"), balaTok, map[string]interface{}{"yes": true}); code != 200 {
+		t.Fatalf("answer: %d %v", code, body)
+	}
+	before := *s.StopsAt
+	lt.db.First(&s)
+	if s.StopsAt == nil || !sameTime(*s.StopsAt, before.Add(15*time.Minute)) || s.ExtendAskedOf != nil {
+		t.Fatalf("after yes: %+v", s)
+	}
+
+	// The handover time passes: Asha's session stops and Bala is told.
+	lt.db.Model(&RobotSession{}).Where("id = ?", s.ID).Update("stops_at", time.Now().Add(-time.Second))
+	applyQueueRules(lt.db)
+	lt.db.First(&s)
+	if s.EndedAt == nil || s.EndReason != QueueEndHandedOver {
+		t.Fatalf("session after the handover: %+v", s)
+	}
+	if notes := lt.notes(bala.ID); !strings.Contains(notes[len(notes)-1], "jen6 is free. Tap Start session by") {
+		t.Fatalf("bala's notifications: %v", notes)
+	}
+	if code, body := lt.do("POST", sessionPath(robot, "start"), balaTok, map[string]interface{}{"minutes": 30}); code != 200 {
+		t.Fatalf("bala starts: %d %v", code, body)
+	}
+}
+
+// 15 more minutes stops at someone else's booking.
+func TestDBQueueExtendStopsAtBooking(t *testing.T) {
+	lt := newLabTest(t)
+	robot := lt.queueRobot("jen6", false)
+	_, profTok := lt.user("pria", "Prof")
+	asha, _ := lt.user("asha", "Student")
+	b := lt.approvedBooking(robot, asha, time.Now().Add(40*time.Minute).Truncate(time.Minute), time.Hour)
+	if code, body := lt.do("POST", sessionPath(robot, "start"), profTok, map[string]interface{}{"minutes": 30}); code != 200 {
+		t.Fatalf("start: %d %v", code, body)
+	}
+	code, body := lt.do("POST", sessionPath(robot, "extend"), profTok, nil)
+	if code != 200 || !strings.Contains(fmt.Sprint(body["message"]), "when asha's booking starts") {
+		t.Fatalf("extend: %d %v", code, body)
+	}
+	var s RobotSession
+	lt.db.First(&s)
+	if !sameTime(s.EstEnd, b.StartTime) {
+		t.Fatalf("est end %v, booking at %v", s.EstEnd, b.StartTime)
+	}
+	if code, _ := lt.do("POST", sessionPath(robot, "extend"), profTok, nil); code != 409 {
+		t.Fatal("extended into asha's booking")
+	}
+}

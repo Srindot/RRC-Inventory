@@ -661,6 +661,9 @@ func (st *queueState) join(userID uint, name string, now time.Time) (string, err
 		if n := st.queuePosition(userID); n > 0 {
 			return "", fmt.Errorf("You're already number %d in the queue.", n)
 		}
+		if st.Session == nil && st.next(now) == nil {
+			return "", fmt.Errorf("%s is free. Tap Start session.", st.Robot)
+		}
 		st.Queue = append(st.Queue, &queueEntry{UserID: userID, Name: name, JoinedAt: now})
 		return fmt.Sprintf("You're number %d in the queue. You'll get a notification when it's your turn.", len(st.Queue)), nil
 	})
