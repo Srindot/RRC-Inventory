@@ -53,6 +53,8 @@
     let resourcesState = 'loading'; // 'loading' | 'ready' | 'error'
     let resource = null;
     let bookings = [];
+    /** @type {any[]} Walk-in sessions this week, on robots with walk-in use and queue */
+    let walkIns = [];
     let bookingsError = false;
     let pending = [];
     let threads = [];
@@ -66,6 +68,11 @@
     // Monday of the week currently on screen
     let weekStart = startOfWeek(new Date());
     let selectedBooking = null;
+    /** @type {any} The walk-in opened on the calendar */
+    let selectedWalkIn = null;
+    let walkInEnd = ''; // how it ended, for the person and staff
+    /** @type {HTMLElement | undefined} */
+    let walkInEl;
     let showForm = false;
     let formEl;
     let detailsEl;
@@ -86,7 +93,7 @@
     $: weekDays = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
     // One column per day, with its bookings already positioned. Depends on both
     // weekDays and bookings so the grid re-renders whenever either changes.
-    $: columns = weekDays.map((day) => ({ day, blocks: layOutDay(day, bookings) }));
+    $: columns = weekDays.map((day) => ({ day, blocks: layOutDay(day, bookings), walkIns: layOutDay(day, walkIns) }));
     $: weekLabel = `${weekDays[0].toLocaleDateString(undefined, { day: 'numeric', month: 'short' })} - ` +
                    `${weekDays[6].toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}`;
     $: labHue = AREA[lab];
@@ -240,7 +247,7 @@
     function selectResource(r) {
         resource = r;
         form.thread_id = '';
-        selectedBooking = null;
+        selectedBooking = selectedWalkIn = null;
         showForm = false;
         if (r) loadBookings();
     }
@@ -252,9 +259,16 @@
         try {
             const from = new Date(weekStart);
             const to = addDays(weekStart, 7);
-            const response = await fetch(`/api/bookings?resource=${resource.slug}&from=${from.toISOString()}&to=${to.toISOString()}`);
+            const range = `from=${from.toISOString()}&to=${to.toISOString()}`;
+            // Mech robots: walk-ins stay on the calendar after walk-in use is switched off
+            const sessions = resource.lab === 'mech'
+                ? fetch(`/api/resources/${resource.slug}/sessions?${range}`).then((r) => (r.ok ? r.json() : [])).catch(() => [])
+                : Promise.resolve([]);
+            const response = await fetch(`/api/bookings?resource=${resource.slug}&${range}`);
             const data = response.ok ? await response.json() : null;
+            const sessionList = await sessions;
             if (request !== bookingsRequest) return;
+            walkIns = sessionList;
             bookingsError = !data;
             if (data) bookings = data;
             else showMessage('Failed to load bookings', 'error');
@@ -405,16 +419,50 @@
             end_hour: `${String(Math.min(hour + 2, DAY_END)).padStart(2, '0')}:00`
         };
         showForm = true;
-        selectedBooking = null;
+        selectedBooking = selectedWalkIn = null;
         await tick();
         formEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     }
 
     async function showBooking(b) {
         selectedBooking = b;
+        selectedWalkIn = null;
         showForm = false;
         await tick();
         detailsEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+
+    /** @param {string} reason @param {any} s */
+    function endedHow(reason, s) {
+        return {
+            stopped: `Stopped by ${isMine(s) ? 'you' : s.name}`,
+            handed_over: 'Stopped for the next person in the queue',
+            for_booking: "Stopped for someone's booking",
+            no_answer: 'Stopped: no answer to "Still using it?"',
+            booking_over: 'Stopped after the booked time',
+            ended_by_staff: 'Stopped by a staff member',
+            switched_off: 'Stopped: walk-in use was switched off'
+        }[reason] || '';
+    }
+
+    // A walk-in block: who, when, and how it ended (that only for the person and staff)
+    /** @param {any} s */
+    async function showWalkIn(s) {
+        selectedWalkIn = s;
+        selectedBooking = null;
+        showForm = false;
+        walkInEnd = '';
+        await tick();
+        walkInEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        // Staff see how anyone's walk-in ended; others only their own
+        const me = getUser();
+        if (s.running || s.before_booking || !(isMine(s) || can(me, 'manage_bookings') || can(me, 'approve_mech_bookings'))) return;
+        try {
+            const response = await api(`/api/robot-sessions/${s.id}`);
+            if (response.ok && selectedWalkIn === s) walkInEnd = endedHow((await response.json()).end_reason, s);
+        } catch {
+            // the rest of the details still show
+        }
     }
 
     // From "Your upcoming bookings": go to that robot and week, then open it
@@ -663,7 +711,7 @@
                             <span class="text-secondary week-label">{weekLabel}</span>
                         </div>
                         {#if mayBook}
-                            <button class="btn {showForm ? 'btn-outline-secondary' : 'btn-primary'}" type="button" on:click={() => { showForm = !showForm; selectedBooking = null; }}>
+                            <button class="btn {showForm ? 'btn-outline-secondary' : 'btn-primary'}" type="button" on:click={() => { showForm = !showForm; selectedBooking = selectedWalkIn = null; }}>
                                 {#if showForm}<IconX size={18} class="icon" />Close{:else}<IconPlus size={18} class="icon" />Book a slot{/if}
                             </button>
                         {/if}
@@ -744,6 +792,20 @@
                                             <span class="block-purpose">{booking.purpose}</span>
                                         </button>
                                     {/each}
+                                    {#each column.walkIns as s (s.id)}
+                                        <button
+                                            type="button"
+                                            class="booking-block walk-in"
+                                            class:mine={isMine(s)}
+                                            style="top: {s.top}%; height: {s.height}%; --hue: {blockHue(s)};"
+                                            title="Walk-in: {s.name}, {formatTime(s.start)} - {s.running ? 'now' : formatTime(s.end)}"
+                                            on:click={() => showWalkIn(s)}
+                                        >
+                                            <span class="block-time">{formatTime(s.start)} - {s.running ? 'now' : formatTime(s.end)}{s.outside ? ` (${s.outside})` : ''}</span>
+                                            <span class="block-name">{#if isMine(s)}<span class="visually-hidden">Yours: </span><IconStar size={11} class="me-1" />{/if}{s.name}{s.thread_name ? ` · ${s.thread_name}` : ''}</span>
+                                            <span class="block-status">{s.running ? 'In use' : 'Walk-in'}</span>
+                                        </button>
+                                    {/each}
                                 </div>
                             {/each}
                         </div>
@@ -759,12 +821,13 @@
                                 Couldn't load this week's bookings.
                                 <button class="btn btn-link btn-sm p-0 align-baseline" type="button" on:click={loadBookings}>Try again</button>
                             </div>
-                        {:else if bookings.length === 0}
+                        {:else if bookings.length === 0 && walkIns.length === 0}
                             <div class="text-secondary small mb-2">No bookings this week - the {lab === 'mech' ? 'robot' : 'lab'} is all yours.</div>
                         {/if}
                         <div class="legend small text-secondary">
                             <span><span class="swatch"></span>Booked</span>
                             <span><span class="swatch pending"></span>Pending approval</span>
+                            {#if lab === 'mech' && (resource?.queue_enabled || walkIns.length)}<span><span class="swatch walk-in"></span>Walk-in</span>{/if}
                             {#if user}<span><IconStar size={12} class="icon" />Yours</span>{/if}
                             <span><span class="swatch past"></span>Past</span>
                             {#if mayBook || !user}<span>Tap a free hour to {user ? 'book it' : 'log in and book'}</span>{/if}
@@ -958,6 +1021,63 @@
                         </div>
                     {/if}
 
+                    {#if selectedWalkIn}
+                        <div class="card hue-edge" bind:this={walkInEl} style="--hue: {blockHue(selectedWalkIn)}">
+                            <div class="card-header">
+                                <h3 class="card-title">Walk-in</h3>
+                                <div class="card-actions">
+                                    <button class="btn btn-ghost-secondary btn-icon" type="button" aria-label="Close" on:click={() => (selectedWalkIn = null)}>
+                                        <IconX size={18} class="icon" />
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="card-body">
+                                <div class="datagrid">
+                                    <div class="datagrid-item">
+                                        <div class="datagrid-title">Used by</div>
+                                        <div class="datagrid-content">{selectedWalkIn.name}{isMine(selectedWalkIn) ? ' (you)' : ''}</div>
+                                    </div>
+                                    {#if selectedWalkIn.thread_name}
+                                        <div class="datagrid-item">
+                                            <div class="datagrid-title">Thread</div>
+                                            <div class="datagrid-content d-flex align-items-center">
+                                                <span class="dot" style="--hue: {blockHue(selectedWalkIn)}"></span>{selectedWalkIn.thread_name}
+                                            </div>
+                                        </div>
+                                    {/if}
+                                    <div class="datagrid-item">
+                                        <div class="datagrid-title">When</div>
+                                        <div class="datagrid-content">
+                                            {#if selectedWalkIn.running}
+                                                {new Date(selectedWalkIn.start_time).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'short' })}, {formatTime(selectedWalkIn.start_time)} - now
+                                            {:else}
+                                                {formatWhen(selectedWalkIn)}
+                                            {/if}
+                                        </div>
+                                    </div>
+                                    {#if selectedWalkIn.running}
+                                        <div class="datagrid-item">
+                                            <div class="datagrid-title">Status</div>
+                                            <div class="datagrid-content">
+                                                {selectedWalkIn.before_booking ? `In use, carrying on into their booking at ${formatTime(selectedWalkIn.end_time)}` : `In use, expected until ${formatTime(selectedWalkIn.end_time)}`}
+                                            </div>
+                                        </div>
+                                    {:else if selectedWalkIn.before_booking}
+                                        <div class="datagrid-item">
+                                            <div class="datagrid-title">Then</div>
+                                            <div class="datagrid-content">Carried on into their booking</div>
+                                        </div>
+                                    {:else if walkInEnd}
+                                        <div class="datagrid-item">
+                                            <div class="datagrid-title">How it ended</div>
+                                            <div class="datagrid-content">{walkInEnd}</div>
+                                        </div>
+                                    {/if}
+                                </div>
+                            </div>
+                        </div>
+                    {/if}
+
                     {#if user || myUpcoming.length > 0}
                         <div class="card">
                             <div class="card-header">
@@ -1009,7 +1129,7 @@
                             <div class="list-group list-group-flush">
                                 {#if resource.queue_enabled}
                                     <div class="list-group-item d-flex align-items-center gap-2"><IconPlayerPlay size={18} class="icon text-secondary" />Free? Start a session, no booking needed</div>
-                                    <div class="list-group-item d-flex align-items-center gap-2"><IconHourglass size={18} class="icon text-secondary" />When the next person arrives, the session stops {resource.queue_handover_minutes} min later</div>
+                                    <div class="list-group-item d-flex align-items-center gap-2"><IconHourglass size={18} class="icon text-secondary" />A session stops when someone's booking starts, or {resource.queue_handover_minutes} min after the next person arrives</div>
                                     <div class="list-group-item d-flex align-items-center gap-2"><IconCalendar size={18} class="icon text-secondary" />A booking not started within {resource.queue_start_within_minutes} min is released</div>
                                 {/if}
                                 {#if resource.requires_thread}
@@ -1359,6 +1479,19 @@
     .swatch.past {
         border: 1px solid var(--tblr-border-color);
         background: repeating-linear-gradient(135deg, transparent 0 3px, var(--tblr-border-color) 3px 4px);
+    }
+
+    /* A session started without a booking: it held the robot, but wasn't booked */
+    .booking-block.walk-in,
+    .swatch.walk-in {
+        border: 1px solid var(--hue);
+        background: color-mix(in srgb, var(--hue) 30%, var(--tblr-bg-surface));
+        color: var(--tblr-body-color);
+    }
+
+    :global(:root[data-theme='light']) .booking-block.walk-in,
+    :global(:root[data-theme='light']) .swatch.walk-in:not(.past) {
+        background: color-mix(in srgb, var(--hue) 22%, var(--tblr-bg-surface));
     }
 
     /* Phones: one day column, picked from the strip above */

@@ -309,15 +309,11 @@ func TestQueueNoCuttingShortBeforeTheEstimate(t *testing.T) {
 
 func TestQueueBookingTimeBeatsTheEstimate(t *testing.T) {
 	w := newQueueWorld(t)
-	b := w.book(chitra, 30, 60)
-	w.must(w.start(asha, 25))
-	w.must(w.st.extend(asha, w.now)) // runs into Chitra's booking
-	w.wait(30)
-	if !strings.Contains(w.last(asha), "Chitra's booking") {
-		t.Error("Asha should be told Chitra's booking has started")
-	}
+	b := w.book(chitra, 0, 60) // started, but Chitra isn't here
+	w.must(w.start(asha, 60))  // out of turn
+	w.wait(10)
 	w.must(w.arrive(chitra))
-	if w.st.Session.StopsAt == nil {
+	if w.st.Session.StopsAt == nil || !w.st.Session.StopsAt.Equal(w.now.Add(5*time.Minute)) {
 		t.Fatal("a booking's time comes before Asha's estimate")
 	}
 	w.wait(5)
@@ -327,25 +323,159 @@ func TestQueueBookingTimeBeatsTheEstimate(t *testing.T) {
 	}
 }
 
+func TestQueueBookingStopsTheSession(t *testing.T) {
+	w := newQueueWorld(t)
+	b := w.book(chitra, 30, 60) // 11:30
+	w.must(w.start(asha, 20))
+	w.wait(24)
+	if w.st.Session.StopsAt != nil {
+		t.Fatal("11:24: too early to wrap up")
+	}
+	w.wait(1)
+	s := w.st.Session
+	if s.StopsAt == nil || !s.StopsAt.Equal(b.Start) || s.StopsFor != b.ID ||
+		w.last(asha) != "Chitra's booking of Jen 6 station starts at 11:30. Your session stops then." {
+		t.Fatalf("11:25: Asha wraps up: %v, %q", s.StopsAt, w.last(asha))
+	}
+	if _, err := w.st.extend(asha, w.now); err == nil {
+		t.Error("no more time into Chitra's booking")
+	}
+	w.wait(4)
+	if w.using() != asha {
+		t.Fatal("not before 11:30")
+	}
+	w.wait(1)
+	if w.using() != 0 || w.st.Ended[0].EndReason != QueueEndForBooking ||
+		w.last(asha) != "Your session on Jen 6 station stopped because Chitra's booking started." {
+		t.Fatalf("11:30: Asha's session stops: %q", w.last(asha))
+	}
+	if !strings.Contains(w.last(chitra), "is free. Tap Start session by 11:45") {
+		t.Errorf("Chitra is told the robot is free: %q", w.last(chitra))
+	}
+	for _, n := range w.st.Notices {
+		if n.UserID == chitra && strings.Contains(n.Text, "Notify") {
+			t.Errorf("Chitra needn't tap Notify: %q", n.Text)
+		}
+	}
+	w.must(w.start(chitra, 0))
+	if w.st.Session.BookingID != b.ID {
+		t.Error("Chitra starts her booking")
+	}
+}
+
+func TestQueueBookingStopsABookedSession(t *testing.T) {
+	w := newQueueWorld(t)
+	w.book(bala, 0, 60)
+	w.book(chitra, 60, 60) // straight after Bala's
+	w.must(w.start(bala, 0))
+	w.wait(55)
+	if w.st.Session.StopsFor == 0 {
+		t.Fatal("11:55: Bala wraps up")
+	}
+	w.wait(5)
+	if w.using() != 0 || w.st.Ended[0].EndReason != QueueEndForBooking {
+		t.Error("12:00: Bala's session stops, without the usual 10 min overrun")
+	}
+}
+
+func TestQueueBookingStopOff(t *testing.T) {
+	// The booking is cancelled before it starts.
+	w := newQueueWorld(t)
+	w.book(chitra, 30, 60)
+	w.must(w.start(asha, 20))
+	w.wait(26)
+	w.st.Bookings = nil
+	w.wait(1)
+	s := w.st.Session
+	if s == nil || s.StopsAt != nil || s.StopsFor != 0 || !strings.Contains(w.last(asha), "cancelled or moved, so you can carry on") {
+		t.Fatalf("Asha carries on: %q", w.last(asha))
+	}
+	w.wait(10)
+	if w.using() != asha {
+		t.Error("nothing stops Asha now")
+	}
+
+	// It is moved an hour later: Asha is told again in time for it.
+	w = newQueueWorld(t)
+	b := w.book(chitra, 30, 60)
+	w.must(w.start(asha, 20))
+	w.wait(26)
+	b.Start, b.End = b.Start.Add(time.Hour), b.End.Add(time.Hour)
+	w.wait(1)
+	if w.st.Session.StopsAt != nil {
+		t.Fatal("moved: Asha carries on")
+	}
+	w.wait(33) // 12:00: the hourly "Still using it?"
+	w.must(w.st.stillUsing(asha, w.now))
+	w.wait(25) // 12:25
+	if w.st.Session.StopsFor != b.ID {
+		t.Error("5 min before the new time, Asha wraps up again")
+	}
+
+	// It is moved 2 min later, still within the handover time: Asha stops
+	// at the new time.
+	w = newQueueWorld(t)
+	b = w.book(chitra, 30, 60)
+	w.must(w.start(asha, 20))
+	w.wait(28)
+	b.Start, b.End = b.Start.Add(2*time.Minute), b.End.Add(2*time.Minute)
+	w.wait(2) // 11:30
+	if w.using() != asha || !w.st.Session.StopsAt.Equal(b.Start) {
+		t.Fatal("Asha carries on until 11:32")
+	}
+	w.wait(2)
+	if w.using() != 0 {
+		t.Error("11:32: Asha's session stops for Chitra's booking")
+	}
+}
+
+func TestQueueBookingStopForSomeoneWithoutAnAccount(t *testing.T) {
+	w := newQueueWorld(t)
+	b := w.book(chitra, 30, 60)
+	b.UserID, b.Name = 0, "A visitor"
+	w.must(w.start(asha, 20))
+	w.wait(30)
+	if w.using() != 0 || w.last(asha) != "Your session on Jen 6 station stopped because A visitor's booking started." {
+		t.Errorf("a booking made on someone's behalf comes first too: %q", w.last(asha))
+	}
+}
+
+func TestQueueGivenTimeStopsAtBooking(t *testing.T) {
+	w := newQueueWorld(t)
+	w.book(chitra, 40, 60) // 11:40
+	w.must(w.start(asha, 25))
+	w.must(w.join(bala))
+	w.must(w.arrive(bala))
+	w.wait(25) // 11:25: Asha's session stops at 11:30
+	w.must(w.st.extend(asha, w.now))
+	msg := w.must(w.st.answerExtend(bala, true, w.now))
+	s := w.st.Session
+	if !s.EstEnd.Equal(w.now.Add(15*time.Minute)) || !s.StopsAt.Equal(w.now.Add(15*time.Minute)) || msg != "Thanks. Asha has until 11:40." {
+		t.Errorf("15 more minutes from 11:30 would run into Chitra's booking: %v %v %q", s.EstEnd, s.StopsAt, msg)
+	}
+	w.wait(15)
+	if w.using() != 0 || w.st.Ended[0].EndReason != QueueEndForBooking {
+		t.Errorf("11:40: Asha's session stops for Chitra's booking, not carry on into it: %q", w.last(asha))
+	}
+}
+
 func TestQueueWaitingBookingKeptUntilFree(t *testing.T) {
 	w := newQueueWorld(t)
 	w.st.Settings.HandoverMinutes = 20 // longer than the 15 min a booking is normally kept
-	b := w.book(chitra, 30, 60)
-	w.must(w.start(asha, 25))
-	w.must(w.st.extend(asha, w.now))
-	w.wait(30)
-	w.must(w.arrive(chitra)) // 11:30: Asha's session stops at 11:50
+	b := w.book(chitra, 0, 60)
+	w.must(w.start(asha, 60)) // out of turn
+	w.must(w.arrive(chitra))  // 11:00: Asha's session stops at 11:20
 	w.wait(19)
 	if b.ReleasedAt != nil || w.using() != asha {
-		t.Fatal("Chitra is waiting, so the booking is kept past 11:45")
+		t.Fatal("Chitra is waiting, so the booking is kept past 11:15")
 	}
 	w.wait(1)
 	if w.using() != 0 || b.ReleasedAt != nil {
-		t.Fatal("at 11:50 the robot is free for Chitra")
+		t.Fatal("at 11:20 the robot is free for Chitra")
 	}
 	w.wait(14)
 	if b.ReleasedAt != nil {
-		t.Fatal("Chitra has until 12:05 to start")
+		t.Fatal("Chitra has until 11:35 to start")
 	}
 	w.wait(1)
 	if b.ReleasedAt == nil {
@@ -367,6 +497,54 @@ func TestQueueOutOfTurnHandsOverAtOnce(t *testing.T) {
 	w.must(w.arrive(bala))
 	if w.st.Session.StopsAt == nil {
 		t.Error("the handover starts as soon as Bala arrives")
+	}
+}
+
+func TestQueueStartOnYourTurnKeepsYourTime(t *testing.T) {
+	w := newQueueWorld(t)
+	w.must(w.start(asha, 30))
+	w.must(w.join(bala))
+	w.must(w.st.stop(asha, w.now)) // Bala is called
+	if msg := w.must(w.start(bala, 30)); strings.Contains(msg, "goes next") {
+		t.Errorf("Bala started on her own turn, got %q", msg)
+	}
+	if w.st.Session.OutOfTurn {
+		t.Fatal("starting on your own turn isn't out of turn")
+	}
+	w.must(w.join(chitra))
+	if msg := w.must(w.arrive(chitra)); msg != "Bala has been told. They said they'd be done at 11:30, so their session stops at 11:35." {
+		t.Errorf("Chitra's Notify should keep Bala's time, got %q", msg)
+	}
+	w.wait(33)
+	if w.using() != bala {
+		t.Fatal("Bala keeps the robot until 11:35")
+	}
+	w.wait(2)
+	if w.using() != 0 {
+		t.Error("at 11:35 Bala's session stops for Chitra")
+	}
+}
+
+func TestQueueHowMuchLonger(t *testing.T) {
+	w := newQueueWorld(t)
+	w.must(w.start(asha, 30))
+	w.wait(35) // 11:35, past the time Asha gave
+	if msg := w.must(w.st.estimate(asha, 60, w.now)); msg != "You have until about 12:35." {
+		t.Errorf("got %q", msg)
+	}
+	w.book(chitra, 40, 30) // 12:15
+	if _, err := w.st.estimate(asha, 60, w.now); err == nil || err.Error() != "Chitra has booked Jen 6 station from 12:15. Pick a length up to 40 min." {
+		t.Errorf("not into Chitra's booking: %v", err)
+	}
+	if msg := w.must(w.st.estimate(asha, 30, w.now)); !strings.HasSuffix(msg, "Chitra has booked it from 12:15, so plan to finish by then.") {
+		t.Errorf("got %q", msg)
+	}
+	if _, err := w.st.estimate(bala, 30, w.now); err == nil {
+		t.Error("only the person using it gives its time")
+	}
+	w.must(w.join(bala))
+	if _, err := w.st.estimate(asha, 30, w.now); err == nil {
+		t.Error("Bala goes next, so only 15 more minutes")
 	}
 }
 
@@ -756,4 +934,81 @@ func TestQueueRulesRunTwiceChangeNothing(t *testing.T) {
 			t.Fatalf("minute %d: running the rules again changed something", i+1)
 		}
 	}
+}
+
+// Your booking can't be started early past someone else's booking: it would
+// stop for theirs and the early start would use your booking up.
+func TestQueueEarlyStartNotPastAnotherBooking(t *testing.T) {
+	w := newQueueWorld(t)
+	w.book(bala, 20, 30) // 11:20
+	w.book(asha, 50, 60) // 11:50
+	if _, err := w.start(asha, 60); err == nil || !strings.Contains(err.Error(), "Bala has booked") {
+		t.Fatalf("an hour runs into Bala's booking: %v", err)
+	}
+	w.must(w.start(asha, 15))
+	if w.st.Session.BookingID != 0 {
+		t.Error("a walk-in until Bala's booking, not Asha's booking")
+	}
+}
+
+// Started early, stopped before the booking began: the booking stays.
+func TestQueueEarlyStartStoppedBeforeBooking(t *testing.T) {
+	w := newQueueWorld(t)
+	b := w.book(asha, 30, 60)
+	w.must(w.start(asha, 0))
+	if w.st.Session.BookingID != b.ID {
+		t.Fatal("Asha starts her booking early")
+	}
+	w.wait(10)
+	w.must(w.st.stop(asha, w.now))
+	if b.Used || w.st.Ended[0].BookingID != 0 {
+		t.Fatal("stopped before 11:30: the booking is still hers to start")
+	}
+	w.wait(20)
+	if turn := w.st.next(w.now); turn == nil || turn.Booking != b {
+		t.Error("at 11:30 Asha's booking goes next")
+	}
+}
+
+// A walk-in carried into your own booking isn't handed over during it.
+func TestQueueWalkInIntoOwnBookingKeepsIt(t *testing.T) {
+	w := newQueueWorld(t)
+	b := w.book(asha, 90, 60) // 12:30, too far off to start early
+	w.must(w.start(asha, 30))
+	w.must(w.join(bala))
+	w.wait(60) // 12:00
+	w.must(w.st.stillUsing(asha, w.now))
+	w.wait(27)
+	w.must(w.arrive(bala))
+	w.wait(1)
+	if w.st.Session.StopsAt == nil {
+		t.Fatal("12:28: Asha's session stops for Bala at 12:33")
+	}
+	w.wait(2) // 12:30
+	s := w.st.Session
+	if s.BookingID != b.ID || s.StopsAt != nil || s.OutOfTurn || !strings.Contains(w.last(bala), "you go next when it ends at 13:30") {
+		t.Fatalf("12:30: Asha's booking: %+v, %q", s, w.last(bala))
+	}
+	w.wait(10)
+	if w.using() != asha {
+		t.Error("Bala doesn't get the robot in Asha's booking")
+	}
+}
+
+// A request for more time lapses when the person asked stops waiting.
+func TestQueueExtendRequestLapses(t *testing.T) {
+	w := newQueueWorld(t)
+	w.must(w.start(asha, 30))
+	w.must(w.join(bala))
+	w.must(w.arrive(bala))
+	w.wait(30)
+	w.must(w.st.extend(asha, w.now)) // asks Bala
+	w.must(w.st.leave(bala, w.now))
+	if w.st.Session.ExtendAskedOf != 0 {
+		t.Fatal("Bala left: the request lapses")
+	}
+	if _, err := w.st.answerExtend(bala, true, w.now); err == nil {
+		t.Error("Bala can't answer after leaving")
+	}
+	w.must(w.st.extend(asha, w.now))
 }

@@ -909,8 +909,8 @@ func registerBookingRoutes(api *gin.RouterGroup, db *gorm.DB, requireLogin gin.H
 			c.JSON(409, gin.H{"error": "Could not save - is that id already used?"})
 			return
 		}
-		// Switched off: a walk-in session stops and the queue is cleared.
-		if queueWasOn && !res.QueueEnabled {
+		// Switched off or made inactive: a walk-in session stops and the queue is cleared.
+		if queueWasOn && (!res.QueueEnabled || !res.Active) {
 			if err := switchOffQueue(db, *res); err != nil {
 				log.Printf("robot queue %s: switching off: %v", res.Slug, err)
 			}

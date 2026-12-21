@@ -16,6 +16,9 @@ package main
 //     they started out of turn, or if it is a booking's time).
 //   - When the robot is free, whoever goes next has a few minutes to tap
 //     Start session, or their booking is released or their turn passes on.
+//   - Bookings come first: the same few minutes before someone else's
+//     booking starts, the person using the robot is told, and their session
+//     stops when the booking starts.
 //
 // Every rule in applyDueRules is safe to run any number of times: each one
 // records that it has fired, so running it again changes nothing.
@@ -48,6 +51,9 @@ const (
 	queueWarnBefore   = 15 * time.Minute // a walk-in ending this close to a booking is warned about it
 	queueAskHalfway   = 2 * time.Hour    // bookings this long or longer are asked "Still using it?" halfway
 	queueCarryOnWait  = 10 * time.Minute // to say you'll carry on when the handover is called off
+	// The Mech Lab page asks a walk-in "How much longer?" this close to the
+	// time they gave (SOON_MS in RobotStatus.svelte).
+	queueAskLongerBefore = 5 * time.Minute
 )
 
 // Why a session ended.
@@ -56,6 +62,7 @@ const (
 	QueueEndHandedOver  = "handed_over"  // stopped for the next person after the handover time
 	QueueEndNoAnswer    = "no_answer"    // nobody answered "Still using it?"
 	QueueEndBookingOver = "booking_over" // a booked session ran past its end time
+	QueueEndForBooking  = "for_booking"  // someone else's booking started
 	QueueEndByStaff     = "ended_by_staff"
 	QueueEndSwitchedOff = "switched_off"
 )
@@ -107,7 +114,8 @@ type queueSession struct {
 	StartedAt                time.Time
 	EstEnd                   time.Time  // when they said they'd be done; for a booking, its end
 	OutOfTurn                bool       // started while someone else went next
-	StopsAt                  *time.Time // the next person is waiting: the session stops then
+	StopsAt                  *time.Time // the next person is waiting, or a booking starts: the session stops then
+	StopsFor                 uint       // the booking StopsAt is for; 0 when it is for the next person
 	CheckedAt                time.Time  // a walk-in is next asked "Still using it?" CheckMinutes after this
 	AnswerBy                 *time.Time // asked whether they are still using it: the session stops then without an answer
 	HalfwayAsked             bool       // a long booking is asked once, halfway through
@@ -222,6 +230,16 @@ func (st *queueState) nextBookingOf(userID uint, now time.Time) *queueBooking {
 	return first
 }
 
+// booking is the loaded booking with this id, or nil.
+func (st *queueState) booking(id uint) *queueBooking {
+	for _, b := range st.Bookings {
+		if b.ID == id {
+			return b
+		}
+	}
+	return nil
+}
+
 func (st *queueState) queuePosition(userID uint) int {
 	for i, e := range st.Queue {
 		if e.UserID == userID {
@@ -253,13 +271,20 @@ func (st *queueState) call(e *queueEntry, now time.Time) {
 func (s *queueSession) useBooking(b *queueBooking) {
 	b.Used = true
 	s.BookingID, s.BookingStart, s.BookingEnd, s.EstEnd = b.ID, b.Start, b.End, b.End
-	s.HalfwayAsked, s.EndNoticeSent = false, false
+	s.HalfwayAsked, s.EndNoticeSent, s.OutOfTurn = false, false, false
+	if s.StopsFor == 0 {
+		s.StopsAt = nil // a handover for the next person doesn't cut into the booking
+	}
 }
 
-// earlyBooking is userID's own booking starting within the next hour.
+// earlyBooking is userID's own booking starting within the next hour, with
+// nobody else's booking before it.
 func (st *queueState) earlyBooking(userID uint, now time.Time) *queueBooking {
 	for _, b := range st.Bookings {
 		if b.UserID == userID && b.ReleasedAt == nil && !b.Used && b.Start.After(now) && b.Start.Sub(now) <= queueEarlyStart {
+			if nb := st.nextBookingOf(userID, now); nb != nil && nb.Start.Before(b.Start) {
+				return nil
+			}
 			return b
 		}
 	}
@@ -277,6 +302,12 @@ func (st *queueState) endSession(reason string, now time.Time) {
 	s.EndedAt, s.EndReason = &now, reason
 	st.Ended = append(st.Ended, s)
 	st.Session = nil
+	// Started early and stopped before the booking began: the booking
+	// stays as it was, to be started at its time.
+	if b := st.booking(s.BookingID); b != nil && now.Before(b.Start) {
+		b.Used = false
+		s.BookingID = 0
+	}
 
 	turn := st.next(now)
 	switch {
@@ -310,10 +341,55 @@ func (st *queueState) ask(s *queueSession, wait time.Duration, question string, 
 	st.notify(s.UserID, "%s Answer by %s, or your session stops.", question, clock(by))
 }
 
+// stopForBooking puts bookings first. The handover time before someone
+// else's booking starts, the person using the robot is told that their
+// session stops when it starts, and it does. If the booking is cancelled,
+// released or moved later meanwhile, they carry on.
+func (st *queueState) stopForBooking(now time.Time) {
+	s := st.Session
+	if s == nil {
+		return
+	}
+	handover := minutes(st.Settings.HandoverMinutes)
+	if s.StopsFor != 0 {
+		b := st.booking(s.StopsFor)
+		if b == nil || b.ReleasedAt != nil || now.Before(b.Start.Add(-handover)) {
+			s.StopsFor, s.StopsAt = 0, nil
+			more := ""
+			if s.BookingID == 0 && len(st.Queue) == 0 && st.next(now) == nil && !s.EstEnd.After(now.Add(queueAskLongerBefore)) {
+				more = " Say how much longer on the Mech Lab page."
+			}
+			st.notify(s.UserID, "The next booking of %s was cancelled or moved, so you can carry on.%s", st.Robot, more)
+			return
+		}
+		at := b.Start // it may have moved a little
+		s.StopsAt = &at
+		if !now.Before(*s.StopsAt) {
+			st.notify(s.UserID, "Your session on %s stopped because %s's booking started.", st.Robot, b.Name)
+			if b.NoticeAt == nil {
+				b.NoticeAt = &now // endSession tells them the robot is free
+			}
+			st.endSession(QueueEndForBooking, now)
+		}
+		return
+	}
+	// Already stopping earlier for the person waiting: that stands.
+	b := st.nextBookingOf(s.UserID, now)
+	if b == nil || !s.StartedAt.Before(b.Start) || now.Before(b.Start.Add(-handover)) ||
+		(s.StopsAt != nil && s.StopsAt.Before(b.Start)) {
+		return
+	}
+	at := b.Start
+	s.StopsFor, s.StopsAt, s.AnswerBy = b.ID, &at, nil
+	st.notify(s.UserID, "%s's booking of %s starts at %s. Your session stops then.", b.Name, st.Robot, clock(b.Start))
+}
+
 // applyDueRules applies every rule that is due at now.
 func (st *queueState) applyDueRules(now time.Time) {
 	set := st.Settings
 	startWithin := minutes(set.StartWithinMinutes)
+
+	st.stopForBooking(now)
 
 	for _, b := range st.Bookings {
 		if b.UserID == 0 || b.ReleasedAt != nil || b.Used {
@@ -323,6 +399,9 @@ func (st *queueState) applyDueRules(now time.Time) {
 		// Someone using the robot when their own booking starts carries on
 		// into it, rather than having it released under them.
 		if s := st.Session; s != nil && s.UserID == b.UserID && started && now.Before(b.End) {
+			if len(st.Queue) > 0 && st.Queue[0].WaitingAt != nil {
+				st.notify(st.Queue[0].UserID, "%s's booking of %s has started, so you go next when it ends at %s.", s.Name, st.Robot, clock(b.End))
+			}
 			s.useBooking(b)
 			continue
 		}
@@ -368,6 +447,9 @@ func (st *queueState) applyDueRules(now time.Time) {
 
 	s := st.Session
 	turn := st.next(now)
+	if s != nil && s.ExtendAskedOf != 0 && (turn == nil || turn.UserID != s.ExtendAskedOf || !turn.waiting()) {
+		s.ExtendAskedOf = 0 // the person asked no longer goes next; they can ask again
+	}
 	if s == nil {
 		if turn != nil && turn.Entry != nil && turn.Entry.CalledAt == nil {
 			st.call(turn.Entry, now)
@@ -387,11 +469,11 @@ func (st *queueState) applyDueRules(now time.Time) {
 	// The person waiting left the queue, or a booking's time came first and
 	// they no longer go next: the handover is off, and the person using the
 	// robot says whether they carry on.
-	if s.StopsAt != nil && (turn == nil || turn.UserID == s.UserID || !turn.waiting()) {
+	if s.StopsAt != nil && s.StopsFor == 0 && (turn == nil || turn.UserID == s.UserID || !turn.waiting()) {
 		s.StopsAt = nil
 		st.ask(s, queueCarryOnWait, fmt.Sprintf("The person waiting for %s no longer goes next. Do you want to carry on?", st.Robot), now)
 	}
-	if s.StopsAt != nil && !now.Before(*s.StopsAt) {
+	if s.StopsAt != nil && s.StopsFor == 0 && !now.Before(*s.StopsAt) {
 		st.notify(s.UserID, "Your session on %s stopped because %s is waiting.", st.Robot, turn.Name)
 		st.endSession(QueueEndHandedOver, now)
 		return
@@ -492,18 +574,9 @@ func (st *queueState) begin(userID uint, name string, mins int, walkIn func() er
 	}
 	var nb *queueBooking
 	if booking == nil {
-		var limit time.Duration
-		limit, nb = st.walkInLimit(userID, now)
-		length := minutes(mins)
-		switch {
-		case limit < queueMinSession:
-			return "", fmt.Errorf("%s has booked %s from %s.", nb.Name, st.Robot, clock(nb.Start))
-		case length < queueMinSession:
-			return "", errors.New("Pick a length of at least 5 min.")
-		case length > limit && nb != nil && nb.Start.Sub(now) == limit:
-			return "", fmt.Errorf("%s has booked %s from %s. Pick a length up to %d min.", nb.Name, st.Robot, clock(nb.Start), int(limit/time.Minute))
-		case length > limit:
-			return "", fmt.Errorf("Pick a length up to %d hours.", int(limit/time.Hour))
+		var err error
+		if nb, err = st.walkInLength(userID, mins, now); err != nil {
+			return "", err
 		}
 	}
 
@@ -511,7 +584,7 @@ func (st *queueState) begin(userID uint, name string, mins int, walkIn func() er
 	if booking != nil {
 		s.useBooking(booking)
 	} else {
-		s.OutOfTurn = turn != nil
+		s.OutOfTurn = turn != nil && turn.UserID != userID
 	}
 	if entry == nil {
 		for _, e := range st.Queue {
@@ -529,10 +602,56 @@ func (st *queueState) begin(userID uint, name string, mins int, walkIn func() er
 		msg = fmt.Sprintf("You're using %s until about %s. %s goes next: when they arrive, your session stops %d min later.",
 			st.Robot, clock(s.EstEnd), turn.Name, st.Settings.HandoverMinutes)
 	}
-	if nb != nil && nb.Start.Sub(s.EstEnd) <= queueWarnBefore {
-		msg += fmt.Sprintf(" %s has booked it from %s, so plan to finish by then.", nb.Name, clock(nb.Start))
+	return msg + finishBy(nb, s.EstEnd), nil
+}
+
+// walkInLength checks a walk-in length picked now: at least a few minutes,
+// and not into someone else's booking or past the robot's longest session.
+// It returns that booking, if any.
+func (st *queueState) walkInLength(userID uint, mins int, now time.Time) (*queueBooking, error) {
+	limit, nb := st.walkInLimit(userID, now)
+	length := minutes(mins)
+	switch {
+	case limit < queueMinSession:
+		return nil, fmt.Errorf("%s has booked %s from %s.", nb.Name, st.Robot, clock(nb.Start))
+	case length < queueMinSession:
+		return nil, errors.New("Pick a length of at least 5 min.")
+	case length > limit && nb != nil && nb.Start.Sub(now) == limit:
+		return nil, fmt.Errorf("%s has booked %s from %s. Pick a length up to %d min.", nb.Name, st.Robot, clock(nb.Start), int(limit/time.Minute))
+	case length > limit:
+		return nil, fmt.Errorf("Pick a length up to %d hours.", int(limit/time.Hour))
 	}
-	return msg, nil
+	return nb, nil
+}
+
+// finishBy warns about someone's booking soon after a walk-in's end.
+func finishBy(nb *queueBooking, end time.Time) string {
+	if nb != nil && nb.Start.Sub(end) <= queueWarnBefore {
+		return fmt.Sprintf(" %s has booked it from %s, so plan to finish by then.", nb.Name, clock(nb.Start))
+	}
+	return ""
+}
+
+// estimate is the answer to "How much longer?": a walk-in says when it will
+// be done, so others see it. Not while someone goes next, who would wait on
+// the new time: 15 more minutes is the way then.
+func (st *queueState) estimate(userID uint, mins int, now time.Time) (string, error) {
+	return st.run(now, func() (string, error) {
+		s := st.Session
+		if s == nil || s.UserID != userID {
+			return "", errors.New("You aren't using this robot.")
+		}
+		if s.BookingID != 0 || s.StopsAt != nil || len(st.Queue) > 0 || st.next(now) != nil {
+			return "", errors.New("Someone goes next, so ask for 15 more minutes instead.")
+		}
+		nb, err := st.walkInLength(userID, mins, now)
+		if err != nil {
+			return "", err
+		}
+		s.EstEnd = now.Add(minutes(mins))
+		s.AnswerBy, s.CheckedAt = nil, now
+		return fmt.Sprintf("You have until about %s.", clock(s.EstEnd)) + finishBy(nb, s.EstEnd), nil
+	})
 }
 
 // notifyArrival is the Notify button: whoever goes next has arrived while
@@ -590,11 +709,8 @@ func (st *queueState) extend(userID uint, now time.Time) (string, error) {
 		if s.ExtendAskedOf != 0 {
 			return "", errors.New("You've already asked. Wait for their answer.")
 		}
-		turn := st.next(now)
-		if turn != nil && turn.UserID != userID && turn.waiting() {
-			s.ExtendAskedOf = turn.UserID
-			st.notify(turn.UserID, "%s asks for 15 more minutes on %s. Answer on the Mech Lab page.", s.Name, st.Robot)
-			return fmt.Sprintf("Asked %s for 15 more minutes.", turn.Name), nil
+		if b := st.booking(s.StopsFor); s.StopsFor != 0 && b != nil {
+			return "", fmt.Errorf("%s has booked %s from %s.", b.Name, st.Robot, clock(b.Start))
 		}
 		from := later(s.EstEnd, now)
 		until := from.Add(queueExtendBy)
@@ -603,6 +719,12 @@ func (st *queueState) extend(userID uint, now time.Time) (string, error) {
 				return "", fmt.Errorf("%s has booked %s from %s.", nb.Name, st.Robot, clock(nb.Start))
 			}
 			until = nb.Start
+		}
+		turn := st.next(now)
+		if turn != nil && turn.UserID != userID && turn.waiting() {
+			s.ExtendAskedOf = turn.UserID
+			st.notify(turn.UserID, "%s asks for 15 more minutes on %s. Answer on the Mech Lab page.", s.Name, st.Robot)
+			return fmt.Sprintf("Asked %s for 15 more minutes.", turn.Name), nil
 		}
 		s.EstEnd = until
 		s.AnswerBy, s.CheckedAt, s.EndNoticeSent = nil, now, false
@@ -633,6 +755,18 @@ func (st *queueState) answerExtend(userID uint, yes bool, now time.Time) (string
 		if s.StopsAt != nil {
 			at := later(*s.StopsAt, now).Add(queueExtendBy)
 			s.StopsAt = &at
+		}
+		// Not into someone else's booking, which may have come closer since they asked.
+		if nb := st.nextBookingOf(s.UserID, now); nb != nil && (s.EstEnd.After(nb.Start) || s.StopsAt != nil && s.StopsAt.After(nb.Start)) {
+			at := nb.Start
+			if s.EstEnd.After(at) {
+				s.EstEnd = at
+			}
+			if s.StopsAt != nil && s.StopsAt.After(at) {
+				s.StopsAt = &at
+			}
+			st.notify(s.UserID, "You were given more time on %s, until %s's booking starts at %s.", st.Robot, nb.Name, clock(at))
+			return fmt.Sprintf("Thanks. %s has until %s.", s.Name, clock(at)), nil
 		}
 		st.notify(s.UserID, "You were given 15 more minutes on %s.", st.Robot)
 		return fmt.Sprintf("Thanks. %s has 15 more minutes.", s.Name), nil

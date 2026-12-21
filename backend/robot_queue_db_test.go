@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -243,11 +245,12 @@ func TestDBQueueWalkInChecks(t *testing.T) {
 		t.Fatalf("student walking in on a robot that needs approval: %d %v", code, body)
 	}
 	// Her own approved booking is fine, from up to an hour before it.
-	lt.approvedBooking(robot, asha, time.Now().Add(30*time.Minute), time.Hour)
+	own := lt.approvedBooking(robot, asha, time.Now().Add(30*time.Minute), time.Hour)
 	if code, body := lt.do("POST", sessionPath(robot, "start"), ashaTok, map[string]interface{}{}); code != 200 {
 		t.Fatalf("own booking: %d %v", code, body)
 	}
 	lt.do("POST", sessionPath(robot, "stop"), ashaTok, nil)
+	lt.db.Delete(&own) // stopped before it began, so it is still hers; out of the way of the checks below
 
 	// A prof's bookings are approved at once, so they may walk in.
 	lt.db.Model(&robot).Update("requires_approval", false)
@@ -590,5 +593,215 @@ func TestDBQueueExtendStopsAtBooking(t *testing.T) {
 	}
 	if code, _ := lt.do("POST", sessionPath(robot, "extend"), profTok, nil); code != 409 {
 		t.Fatal("extended into asha's booking")
+	}
+}
+
+// A booking comes first: the session gets the handover time to wrap up and
+// stops when the booking starts.
+func TestDBQueueBookingStopsSession(t *testing.T) {
+	lt := newLabTest(t)
+	robot := lt.queueRobot("jen6", false)
+	lt.db.Model(&robot).Update("queue_handover_minutes", 10)
+	pria, profTok := lt.user("pria", "Prof")
+	asha, _ := lt.user("asha", "Student")
+	b := lt.approvedBooking(robot, asha, time.Now().Add(8*time.Minute).Truncate(time.Second), time.Hour)
+	if code, body := lt.do("POST", sessionPath(robot, "start"), profTok, map[string]interface{}{"minutes": 5}); code != 200 {
+		t.Fatalf("start: %d %v", code, body)
+	}
+	var s RobotSession
+	lt.db.First(&s)
+	if s.StopsFor == nil || *s.StopsFor != b.ID || s.StopsAt == nil || !sameTime(*s.StopsAt, b.StartTime) {
+		t.Fatalf("within 10 min of asha's booking pria wraps up: %+v", s)
+	}
+	if notes := lt.notes(pria.ID); len(notes) != 1 || !strings.Contains(notes[0], "asha's booking of jen6 starts at") {
+		t.Fatalf("pria's notifications: %v", notes)
+	}
+	_, status := lt.do("GET", fmt.Sprintf("/api/resources/%s/status", robot.Slug), "", nil)
+	if session, _ := status["session"].(map[string]interface{}); session["stops_for"] != "asha" {
+		t.Errorf("status: %v", status["session"])
+	}
+
+	// Asha's booking starts.
+	lt.db.Model(&Booking{}).Where("id = ?", b.ID).Update("start_time", time.Now().Add(-time.Second))
+	applyQueueRules(lt.db)
+	lt.db.First(&s, s.ID)
+	if s.EndedAt == nil || s.EndReason != QueueEndForBooking {
+		t.Fatalf("pria's session stops: %+v", s)
+	}
+	if notes := lt.notes(asha.ID); len(notes) == 0 || !strings.Contains(notes[len(notes)-1], "jen6 is free. Tap Start session by") {
+		t.Errorf("asha's notifications: %v", notes)
+	}
+}
+
+// Staff can stop a session and take someone out of the queue; nobody else can.
+func TestDBQueueStaffControls(t *testing.T) {
+	lt := newLabTest(t)
+	robot := lt.queueRobot("jen6", false)
+	_, staffTok := lt.user("maya", "Lab Admin")
+	asha, ashaTok := lt.user("asha", "Student")
+	bala, balaTok := lt.user("bala", "Student")
+	_, profTok := lt.user("pria", "Prof")
+	lt.do("POST", sessionPath(robot, "start"), ashaTok, map[string]interface{}{"minutes": 60})
+	lt.do("POST", queuePath(robot, "join"), balaTok, map[string]interface{}{})
+	var entry RobotQueueEntry
+	lt.db.First(&entry)
+
+	for _, tok := range []string{balaTok, profTok} {
+		if code, _ := lt.do("POST", sessionPath(robot, "end"), tok, nil); code != 403 {
+			t.Fatalf("ending someone's session without being staff: %d", code)
+		}
+		if code, _ := lt.do("POST", queuePath(robot, "remove"), tok, map[string]interface{}{"id": entry.ID}); code != 403 {
+			t.Fatalf("removing someone without being staff: %d", code)
+		}
+	}
+
+	if code, body := lt.do("POST", queuePath(robot, "remove"), staffTok, map[string]interface{}{"id": entry.ID}); code != 200 || body["message"] != "Took bala out of the queue." {
+		t.Fatalf("remove: %d %v", code, body)
+	}
+	lt.db.First(&entry, entry.ID)
+	if entry.LeftAt == nil || entry.LeftReason != QueueLeftByStaff {
+		t.Errorf("entry %+v", entry)
+	}
+	if notes := lt.notes(bala.ID); len(notes) == 0 || notes[len(notes)-1] != "maya took you out of the queue for jen6." {
+		t.Errorf("bala's notifications: %v", notes)
+	}
+	if code, _ := lt.do("POST", queuePath(robot, "remove"), staffTok, map[string]interface{}{"id": entry.ID}); code != 409 {
+		t.Error("removed twice")
+	}
+
+	if code, body := lt.do("POST", sessionPath(robot, "end"), staffTok, nil); code != 200 || body["message"] != "Stopped asha's session." {
+		t.Fatalf("end: %d %v", code, body)
+	}
+	var s RobotSession
+	lt.db.First(&s)
+	if s.EndedAt == nil || s.EndReason != QueueEndByStaff {
+		t.Errorf("session %+v", s)
+	}
+	if notes := lt.notes(asha.ID); len(notes) == 0 || notes[len(notes)-1] != "maya stopped your session on jen6." {
+		t.Errorf("asha's notifications: %v", notes)
+	}
+	if code, _ := lt.do("POST", sessionPath(robot, "end"), staffTok, nil); code != 409 {
+		t.Error("ended a session that isn't running")
+	}
+}
+
+// The calendar lists walk-in sessions, not sessions in a booking.
+func TestDBQueueSessionsForCalendar(t *testing.T) {
+	lt := newLabTest(t)
+	robot := lt.queueRobot("jen6", false)
+	asha, ashaTok := lt.user("asha", "Student")
+	bala, _ := lt.user("bala", "Student")
+	b := lt.approvedBooking(robot, bala, time.Now().Add(-3*time.Hour), time.Hour)
+	ended := time.Now().Add(-90 * time.Minute)
+	lt.db.Create(&RobotSession{ResourceID: robot.ID, UserID: bala.ID, Name: "bala", BookingID: &b.ID, StartedAt: b.StartTime, EndedAt: &ended})
+	// Started 20 min before its booking: that part shows.
+	b2 := lt.approvedBooking(robot, bala, time.Now().Add(-6*time.Hour), time.Hour)
+	ended2 := b2.EndTime
+	lt.db.Create(&RobotSession{ResourceID: robot.ID, UserID: bala.ID, Name: "bala", BookingID: &b2.ID, StartedAt: b2.StartTime.Add(-20 * time.Minute), EndedAt: &ended2})
+	lt.do("POST", sessionPath(robot, "start"), ashaTok, map[string]interface{}{"minutes": 60})
+
+	from := time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339)
+	to := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	rec := httptest.NewRecorder()
+	lt.router.ServeHTTP(rec, httptest.NewRequest("GET", fmt.Sprintf("/api/resources/jen6/sessions?from=%s&to=%s", from, to), nil))
+	var list []map[string]interface{}
+	json.Unmarshal(rec.Body.Bytes(), &list)
+	if rec.Code != 200 || len(list) != 2 || list[1]["name"] != "asha" || list[1]["running"] != true || list[1]["user_id"] != float64(asha.ID) {
+		t.Fatalf("sessions: %d %v", rec.Code, list)
+	}
+	if end, _ := time.Parse(time.RFC3339Nano, fmt.Sprint(list[0]["end_time"])); list[0]["name"] != "bala" || list[0]["running"] != false || !sameTime(end, b2.StartTime) {
+		t.Errorf("bala's early part ends when the booking starts: %v", list[0])
+	}
+}
+
+// What the panel and calendar need: the overrun time, a started booking's
+// deadline while someone else uses the robot, "How much longer?", how a
+// session ended (for the person and staff), and past walk-ins once the
+// switch is off.
+func TestDBQueuePanelDetails(t *testing.T) {
+	lt := newLabTest(t)
+	robot := lt.queueRobot("jen6", false)
+	_, staffTok := lt.user("maya", "Lab Admin")
+	_, ashaTok := lt.user("asha", "Student")
+	bala, balaTok := lt.user("bala", "Student")
+	b := lt.approvedBooking(robot, bala, time.Now().Add(-time.Minute), time.Hour)
+	if code, body := lt.do("POST", sessionPath(robot, "start"), ashaTok, map[string]interface{}{"minutes": 30}); code != 200 {
+		t.Fatalf("start: %d %v", code, body)
+	}
+	_, status := lt.do("GET", "/api/resources/jen6/status", "", nil)
+	next, _ := status["next"].(map[string]interface{})
+	if status["overrun_minutes"] != float64(10) || next == nil {
+		t.Fatalf("status: %v", status)
+	}
+	if by, _ := time.Parse(time.RFC3339Nano, fmt.Sprint(next["start_by"])); !sameTime(by, b.StartTime.Add(15*time.Minute)) {
+		t.Errorf("bala's booking is released at %v, not %v", next["start_by"], by)
+	}
+	if code, _ := lt.do("POST", sessionPath(robot, "estimate"), ashaTok, map[string]interface{}{"minutes": 60}); code != 409 {
+		t.Error("bala's booking goes next, so no new time")
+	}
+
+	lt.do("POST", sessionPath(robot, "stop"), ashaTok, nil)
+	var s RobotSession
+	lt.db.First(&s)
+	path := fmt.Sprintf("/api/robot-sessions/%d", s.ID)
+	for _, tok := range []string{ashaTok, staffTok} {
+		if code, body := lt.do("GET", path, tok, nil); code != 200 || body["end_reason"] != QueueEndStopped {
+			t.Errorf("how it ended: %d %v", code, body)
+		}
+	}
+	if code, _ := lt.do("GET", path, balaTok, nil); code != 403 {
+		t.Errorf("someone else's session: %d", code)
+	}
+
+	lt.db.Delete(&b)
+	lt.do("POST", sessionPath(robot, "start"), ashaTok, map[string]interface{}{"minutes": 30})
+	if code, body := lt.do("POST", sessionPath(robot, "estimate"), ashaTok, map[string]interface{}{"minutes": 60}); code != 200 || !strings.HasPrefix(fmt.Sprint(body["message"]), "You have until about") {
+		t.Fatalf("estimate: %d %v", code, body)
+	}
+	var s2 RobotSession
+	lt.db.Where("ended_at IS NULL").First(&s2)
+	if d := time.Until(s2.EstEnd); d < 59*time.Minute || d > 61*time.Minute {
+		t.Errorf("new end %v", s2.EstEnd)
+	}
+
+	lt.db.Model(&Resource{}).Where("id = ?", robot.ID).Update("queue_enabled", false)
+	if code, _ := lt.do("GET", "/api/resources/jen6/status", "", nil); code != 404 {
+		t.Errorf("status of a robot switched off: %d", code)
+	}
+	from := time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339)
+	to := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	rec := httptest.NewRecorder()
+	lt.router.ServeHTTP(rec, httptest.NewRequest("GET", fmt.Sprintf("/api/resources/jen6/sessions?from=%s&to=%s", from, to), nil))
+	var list []map[string]interface{}
+	json.Unmarshal(rec.Body.Bytes(), &list)
+	if rec.Code != 200 || len(list) != 2 {
+		t.Errorf("past walk-ins stay on the calendar: %d %v", rec.Code, list)
+	}
+}
+
+// Making a robot inactive stops its walk-in session, like switching off.
+func TestDBQueueInactiveStopsWalkIn(t *testing.T) {
+	lt := newLabTest(t)
+	robot := lt.queueRobot("jen6", false)
+	_, staff := lt.user("maya", "Lab Admin")
+	_, tok := lt.user("asha", "Student")
+	lt.do("POST", sessionPath(robot, "start"), tok, map[string]interface{}{"minutes": 60})
+	if code, _ := lt.do("PUT", fmt.Sprintf("/api/admin/resources/%d", robot.ID), staff, robotForm(robot, map[string]interface{}{"active": false})); code != 200 {
+		t.Fatal("making it inactive")
+	}
+	var s RobotSession
+	lt.db.First(&s)
+	if s.EndedAt == nil || s.EndReason != QueueEndSwitchedOff {
+		t.Errorf("session %+v", s)
+	}
+	// A start that got past the first check is refused under the lock.
+	lt.db.Model(&Resource{}).Where("id = ?", robot.ID).Update("active", true)
+	lt.db.Model(&Resource{}).Where("id = ?", robot.ID).Update("queue_enabled", false)
+	_, refused, err := runQueue(lt.db, robot, func(q *queueLoad, now time.Time) (string, error) {
+		t.Error("ran on a robot switched off")
+		return "", nil
+	})
+	if err != nil || refused == nil {
+		t.Errorf("refused %v, err %v", refused, err)
 	}
 }

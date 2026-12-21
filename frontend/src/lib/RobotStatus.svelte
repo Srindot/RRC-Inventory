@@ -22,17 +22,18 @@
      * @typedef {{ id: number, user_id: number, name: string, start_time: string, end_time: string }} UpcomingBooking
      * @typedef {{ id: number, user_id: number, name: string, joined_at: string, called_at: string | null, waiting_at: string | null }} QueuePlace
      * @typedef {{ user_id: number, name: string, thread_name: string, booking_id: number, started_at: string,
-     *     est_end: string, stops_at: string | null, answer_by: string | null, out_of_turn: boolean, extend_asked_of: number }} Session
+     *     est_end: string, stops_at: string | null, stops_for: string, answer_by: string | null, out_of_turn: boolean, extend_asked_of: number }} Session
      * @typedef {{ user_id: number, name: string, waiting: boolean, booking_id: number, start_by: string }} Turn
-     * @typedef {{ now: string, start_within_minutes: number, handover_minutes: number, max_minutes: number,
+     * @typedef {{ now: string, start_within_minutes: number, handover_minutes: number, overrun_minutes: number, max_minutes: number,
      *     session: Session | null, next: Turn | null, queue: QueuePlace[], bookings: UpcomingBooking[] }} Status
+     * @typedef {{ id: number, text: string, link: string, created_at: string }} Notice
      */
 
     /** @type {{ slug: string, name: string, requires_approval: boolean, requires_thread: boolean }} The robot, as /api/resources lists it */
     export let resource;
     /** @type {{ ID: number, name: string }[]} The user's research threads that may use this robot */
     export let threads = [];
-    /** Called after anything that may change the calendar */
+    /** Called when something on the calendar changed: a session or a booking */
     export let onchange = () => {};
 
     const POLL_MS = 30_000;
@@ -40,6 +41,10 @@
     const EARLY_START_MS = 60 * 60 * 1000; // matches the server
     const HEADS_UP_MS = 2 * 60 * 60 * 1000; // mention a booking this close
     const LENGTHS = [30, 60, 120, 240, 480, 720]; // minutes
+    const MORE = [15, 30, 60, 120]; // "How much longer?", minutes
+    const SOON_MS = 5 * 60 * 1000; // ask "How much longer?" this close to a walk-in's end
+    const NOTICE_MS = 15 * 60 * 1000; // show a notification on the panel this long
+    const HIDDEN_KEY = 'robotNoticesHidden'; // notifications hidden from the panel
 
     /** @type {any} The signed-in user, or null */
     let user = getUser();
@@ -54,12 +59,24 @@
     /** @type {number | ''} */
     let threadId = '';
     let loadedSlug = '';
+    let calendarKey = ''; // what the calendar shows from the status, to notice a change
+    let off = false; // walk-in use was switched off while the page was open
+    /** @type {Notice | null} The user's latest notification about this robot */
+    let notice = null;
+    let noticeKey = ''; // who is using it and who waits, to fetch notifications on a change
+    /** @type {number[]} Ids of the notifications about this robot when last fetched */
+    let noticeIds = [];
+    let polls = 0;
 
     $: if (resource && resource.slug !== loadedSlug) {
         loadedSlug = resource.slug;
         status = null;
         picking = joining = false;
         threadId = '';
+        calendarKey = noticeKey = '';
+        notice = null;
+        noticeIds = [];
+        off = false;
         load();
     }
     $: if (resource?.requires_thread && threads.length === 1) threadId = threads[0].ID;
@@ -74,7 +91,11 @@
     // The booking whose time has come, when it goes next
     $: turnBooking = next?.booking_id ? (status?.bookings || []).find((b) => b.id === next?.booking_id) : null;
     // Your own booking starting within the hour, which you may start early
-    $: myEarly = !session && !next && me ? upcoming.find((b) => b.user_id === me && ms(b.start_time) - nowMs <= EARLY_START_MS) : null;
+    // if nobody else's booking comes first
+    $: myEarly = !session && !next && me
+        ? upcoming.find((b) => b.user_id === me && ms(b.start_time) - nowMs <= EARLY_START_MS &&
+            !upcoming.some((o) => o.user_id !== me && ms(o.start_time) < ms(b.start_time)))
+        : null;
     // The next booking by someone else: a walk-in must end before it
     $: blocking = upcoming.find((b) => !me || b.user_id !== me);
     $: maxMinutes = status?.max_minutes || 720;
@@ -98,9 +119,27 @@
     $: notifyStops = session
         ? (next?.booking_id || session.out_of_turn ? nowMs : Math.max(nowMs, ms(session.est_end))) + (status?.handover_minutes || 5) * 60000
         : 0;
+    // When the robot would be free for you if you go next, and someone's
+    // booking that starts before you could use it: you go after it
+    $: freeAt = session
+        ? session.stops_at ? ms(session.stops_at) : next?.waiting ? ms(session.est_end) + (status?.handover_minutes || 5) * 60000 : notifyStops
+        : 0;
+    $: afterBooking = myTurn && !next?.booking_id && blocking && ms(blocking.start_time) - freeAt < 5 * 60000 ? blocking : null;
 
-    // Whoever goes next heads the Up Next list
+    // Someone else's booking that starts by the time the session ends goes
+    // next, ahead of the queue: the session stops for it
+    $: forBooking = session
+        ? upcoming.find((b) => b.user_id !== session?.user_id && (session?.stops_for || ms(b.start_time) <= ms(session?.stops_at || session?.est_end || '')))
+        : null;
+    // The booking that goes before whoever is next, unless their own started booking does
+    $: ahead = next?.booking_id ? null : forBooking;
+    // Whoever goes next from the queue or their started booking, after that booking
     $: showNext = !!next && (!session || next.user_id !== session.user_id);
+    // Their place in the queue, when they go next from it
+    $: nextPlace = next && !next.booking_id ? (status?.queue || []).find((q) => q.user_id === next?.user_id) : null;
+
+    // Staff can stop anyone's session and take people out of the queue
+    $: isStaff = can(user, 'manage_bookings') || can(user, 'approve_mech_bookings');
 
     // The big line at the top and its colour
     $: state = !session ? 'free' : session.stops_at ? 'stopping' : 'in_use';
@@ -111,6 +150,17 @@
 
     // The time bar of a session: how far through it is, and the words around it
     $: bar = session ? sessionBar(session, nowMs) : null;
+
+    // Your booked time is over: when the session stops on its own
+    $: overrun = mine && session?.booking_id && nowMs >= ms(session.est_end)
+        ? Math.min(ms(session.est_end) + (status?.overrun_minutes || 10) * 60000, session.stops_at ? ms(session.stops_at) : Infinity)
+        : 0;
+    // "How much longer?": your walk-in is near or past the time you gave and
+    // nobody goes next, so you can give a new time
+    $: askMore = mine && !!session && !session.booking_id && !session.stops_at && !session.answer_by && !session.extend_asked_of &&
+        !next && !(status?.queue || []).length && limit >= 15 && ms(session.est_end) - nowMs < SOON_MS;
+    $: moreLengths = MORE.filter((m) => m <= limit);
+    $: moreUntil = blocking && limit >= 5 && limit < maxMinutes && !moreLengths.includes(limit) ? limit : 0;
 
     onMount(() => {
         const poll = setInterval(() => document.visibilityState === 'visible' && load(), POLL_MS);
@@ -130,15 +180,65 @@
         try {
             const response = await fetch(`/api/resources/${slug}/status`);
             if (slug !== resource?.slug) return;
+            // Switched off meanwhile: say so; the calendar keeps what it shows
+            off = response.status === 404;
+            if (off) {
+                status = null;
+                failed = false;
+                return;
+            }
             if (!response.ok) throw new Error();
             const data = await response.json();
             clockNow = Date.now();
             offset = new Date(data.now).getTime() - clockNow;
             status = data;
             failed = false;
+            // Notifications: when something changed for the robot, and every other poll (like the bell)
+            const turn = JSON.stringify([data.session, data.next, data.queue]);
+            if (turn !== noticeKey || polls++ % 2 === 0) loadNotice();
+            noticeKey = turn;
+            // Someone started or stopped a session, or a booking changed
+            const s = data.session;
+            const key = JSON.stringify([s && [s.user_id, s.started_at, s.est_end, s.stops_at], (data.bookings || []).map((/** @type {UpcomingBooking} */ b) => [b.id, b.end_time])]);
+            if (calendarKey && key !== calendarKey) onchange();
+            calendarKey = key;
         } catch {
             failed = true;
         }
+    }
+
+    // The user's latest notification about this robot from the last few
+    // minutes, unless they hid it. The bell keeps them all, read or not.
+    async function loadNotice() {
+        if (!user) return;
+        const slug = resource.slug;
+        try {
+            const response = await api('/api/notifications');
+            if (!response.ok || slug !== resource.slug) return;
+            /** @type {Notice[]} */
+            const list = await response.json();
+            const hidden = hiddenNotices();
+            const about = list.filter((n) => n.link === `/mechlab?robot=${slug}`);
+            noticeIds = about.map((n) => n.id);
+            notice = about.find((n) => Date.now() + offset - ms(n.created_at) < NOTICE_MS && !hidden.includes(n.id)) || null;
+        } catch {
+            // the panel works without them
+        }
+    }
+
+    /** @returns {number[]} */
+    function hiddenNotices() {
+        try {
+            return JSON.parse(localStorage.getItem(HIDDEN_KEY) || '[]');
+        } catch {
+            return [];
+        }
+    }
+
+    /** @param {number[]} ids */
+    function hideNotices(ids) {
+        localStorage.setItem(HIDDEN_KEY, JSON.stringify([...ids, ...hiddenNotices()].slice(0, 50)));
+        notice = null;
     }
 
     /** @param {string} action e.g. 'session/start' @param {object} [body] */
@@ -158,6 +258,7 @@
             if (response.ok) {
                 toast.success(result.message || 'Done');
                 picking = joining = false;
+                hideNotices(noticeIds); // they acted on them; newer ones still show
             } else {
                 toast.error(result.error || 'Could not reach the server. Please try again.');
             }
@@ -166,12 +267,14 @@
         } finally {
             busy = false;
         }
-        await load();
-        onchange();
+        await load(); // reloads the calendar if this changed it
     }
 
     /** @param {number} minutes */
     const startWalkIn = (minutes) => send('session/start', { minutes, thread_id: Number(threadId) || 0 });
+
+    /** @param {QueuePlace} q */
+    const removePlace = (q) => confirm(`Take ${q.name} out of the queue? They get a notification.`) && send('queue/remove', { id: q.id });
 
     /** @param {Session} s @param {number} now */
     function sessionBar(s, now) {
@@ -182,16 +285,18 @@
                 pct: percent(from, to, now),
                 colour: 'bg-yellow',
                 top: to > now ? `${minutesLeft(to - now)} left` : 'Stopping now',
-                left: `Stopping for ${next?.name || 'the next person'}`,
+                left: s.stops_for ? `Stopping for ${s.stops_for}'s booking` : `Stopping for ${next?.name || 'the next person'}`,
                 right: `Free by ${clock(s.stops_at)}`
             };
         }
         const from = ms(s.started_at);
         const to = ms(s.est_end);
+        // A walk-in past the time it was given carries on; a booking past its end stops soon
+        const late = now > to ? (s.booking_id ? `Over by ${minutesLeft(now - to)}` : `${minutesLeft(now - to)} past the expected time`) : '';
         return {
             pct: percent(from, to, now),
-            colour: now > to ? 'bg-yellow' : 'bg-blue',
-            top: now > to ? `Over by ${minutesLeft(now - to)}` : `About ${minutesLeft(to - now)} left`,
+            colour: late && s.booking_id ? 'bg-yellow' : 'bg-blue',
+            top: late || `About ${minutesLeft(to - now)} left`,
             left: `Started ${clock(s.started_at)}`,
             right: `${s.booking_id ? 'Booked until' : 'Expected'} ${clock(s.est_end)}`
         };
@@ -240,7 +345,9 @@
 
     {#if !status}
         <div class="card-body">
-            {#if failed}
+            {#if off}
+                <p class="text-secondary mb-0">Walk-in use of {resource.name} was switched off. You can still book it as usual.</p>
+            {:else if failed}
                 <p class="text-secondary mb-0">
                     Couldn't load the robot's status.
                     <button class="btn btn-link p-0 align-baseline" type="button" on:click={load}>Try again</button>
@@ -253,6 +360,15 @@
         </div>
     {:else}
         <div class="card-body">
+            {#if notice}
+                <div class="alert alert-info alert-dismissible mb-3" role="status">
+                    <div class="d-flex gap-2">
+                        <IconBell size={20} class="icon alert-icon" />
+                        <div>{notice.text} <span class="text-secondary small tabular">{clock(notice.created_at)}</span></div>
+                    </div>
+                    <button type="button" class="btn-close" aria-label="Hide this message" on:click={() => notice && hideNotices([notice.id])}></button>
+                </div>
+            {/if}
             <div class="row g-4">
                 <!-- Now -->
                 <div class="col-12 col-lg-7" aria-live="polite">
@@ -320,6 +436,44 @@
                         </div>
                     {:else if mine && session?.extend_asked_of}
                         <p class="text-secondary mt-3 mb-0">Waiting for {next?.name || 'the next person'} to answer your request for 15 more minutes.</p>
+                    {:else if overrun && session}
+                        <div class="alert alert-warning mt-3 mb-0" role="alert">
+                            <div class="d-flex gap-2">
+                                <IconAlert size={20} class="icon alert-icon" />
+                                <div>
+                                    Your booked time ended at <span class="tabular">{clock(session.est_end)}</span>. Tap Stop session, or ask for 15 more minutes.
+                                    Otherwise your session stops at <strong class="tabular">{clock(overrun)}</strong>.
+                                </div>
+                            </div>
+                        </div>
+                    {:else if askMore && session}
+                        <div class="alert alert-info mt-3 mb-0" role="alert">
+                            <div class="d-flex gap-2">
+                                <IconClock size={20} class="icon alert-icon" />
+                                <div>
+                                    {nowMs > ms(session.est_end) ? 'You are past the time you gave' : "You said you'd be done at"} <span class="tabular">{clock(session.est_end)}</span>.
+                                    How much longer? Others see the new time.
+                                    <div class="btn-list mt-2">
+                                        {#each moreLengths as m}
+                                            <button type="button" class="btn btn-outline-primary" disabled={busy} on:click={() => send('session/estimate', { minutes: m })}>{lengthLabel(m)}</button>
+                                        {/each}
+                                        {#if moreUntil && blocking}
+                                            <button type="button" class="btn btn-outline-primary" disabled={busy} on:click={() => send('session/estimate', { minutes: moreUntil })}>
+                                                Until {clock(blocking.start_time)} ({blocking.name}'s booking)
+                                            </button>
+                                        {/if}
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    {:else if mine && forBooking && !session?.stops_at}
+                        <p class="text-secondary mt-3 mb-0">
+                            {forBooking.name} has booked it from <span class="tabular">{clock(forBooking.start_time)}</span>, so your session stops then.
+                        </p>
+                    {:else if mine && session?.stops_for && session.stops_at}
+                        <p class="text-secondary mt-3 mb-0">
+                            {session.stops_for} has booked it from <span class="tabular">{clock(session.stops_at)}</span>, so your session stops then.
+                        </p>
                     {:else if mine && session && next && !myTurn && !session.stops_at}
                         <p class="text-secondary mt-3 mb-0">
                             {next.name} goes next. When they arrive, your session stops {status.handover_minutes} min later{#if !next.booking_id && !session.out_of_turn && ms(session.est_end) > nowMs}, but not before <span class="tabular">{clock(ms(session.est_end) + status.handover_minutes * 60000)}</span>{/if}.
@@ -331,12 +485,18 @@
                             <div class="d-flex gap-2">
                                 <IconInfo size={20} class="icon alert-icon" />
                                 <div>
-                                    {#if next.waiting}
+                                    {#if afterBooking}
+                                        {afterBooking.name} has booked it from <span class="tabular">{clock(afterBooking.start_time)}</span> to
+                                        <span class="tabular">{clock(afterBooking.end_time)}</span>, so the robot is yours after that.
+                                    {:else if next.waiting}
                                         {session.name} knows you're here. The robot is yours {session.stops_at ? `from ${clock(session.stops_at)}` : 'when their session stops'}.
                                     {:else}
                                         {next.booking_id ? 'Your booking has started.' : "You're next."}
                                         When you're at the robot, tap Notify {session.name}. Their session then stops at about
                                         <span class="tabular">{clock(notifyStops)}</span>.
+                                        {#if next.booking_id && next.start_by}
+                                            If you don't tap Notify by <strong class="tabular">{clock(next.start_by)}</strong>, your booking is released.
+                                        {/if}
                                     {/if}
                                 </div>
                             </div>
@@ -369,7 +529,7 @@
                                 <strong>{next.name}</strong>'s booking has started. If they don't start by <span class="tabular">{clock(next.start_by)}</span>, it's released.
                                 You can use the robot meanwhile: when {next.name} arrives, your session stops {status.handover_minutes} min later.
                             {:else}
-                                It's <strong>{next.name}</strong>'s turn, until <span class="tabular">{clock(next.start_by)}</span>.
+                                It's <strong>{next.name}</strong>'s turn. They have until <span class="tabular">{clock(next.start_by)}</span> to tap Start session.
                             {/if}
                         </p>
                     {/if}
@@ -414,6 +574,15 @@
                             <button class="btn btn-lg" type="button" disabled={busy} on:click={() => confirm('Leave the queue?') && send('queue/leave')}>Leave queue</button>
                         {/if}
                     </div>
+
+                    {#if isStaff && session && !mine}
+                        <div class="mt-2">
+                            <button class="btn btn-sm btn-ghost-danger" type="button" disabled={busy}
+                                on:click={() => session && confirm(`Stop ${session.name}'s session? They get a notification.`) && send('session/end')}>
+                                Stop {session.name}'s session
+                            </button>
+                        </div>
+                    {/if}
 
                     <!-- Joining a robot booked through research threads -->
                     {#if joining && mayJoin}
@@ -475,19 +644,33 @@
                 <div class="col-12 col-lg-5">
                     <div class="subheader mb-2">Up Next</div>
                     <div class="list-group list-group-flush">
+                        {#if ahead}
+                            <div class="list-group-item px-0 d-flex align-items-center gap-2">
+                                <span class="avatar avatar-sm">{initials(ahead.name)}</span>
+                                <div class="flex-fill min-w-0">
+                                    <div class="fw-medium text-truncate">{ahead.name}{you(ahead.user_id)}</div>
+                                    <div class="small text-secondary tabular">Booked {clock(ahead.start_time)} - {clock(ahead.end_time)}</div>
+                                </div>
+                                <StatusBadge status="turn_now" />
+                            </div>
+                        {/if}
                         {#if showNext && next}
                             <div class="list-group-item px-0 d-flex align-items-center gap-2">
                                 <span class="avatar avatar-sm">{initials(next.name)}</span>
                                 <div class="flex-fill min-w-0">
                                     <div class="fw-medium text-truncate">{next.name}{you(next.user_id)}</div>
                                     <div class="small text-secondary tabular">
-                                        {turnBooking ? `Booked ${clock(turnBooking.start_time)} - ${clock(turnBooking.end_time)}` : 'In the queue'}
+                                        {ahead ? `After ${ahead.name}'s booking` : turnBooking ? `Booked ${clock(turnBooking.start_time)} - ${clock(turnBooking.end_time)}` : 'In the queue'}
                                     </div>
                                 </div>
-                                <StatusBadge status={next.waiting ? 'turn_here' : 'turn_now'} />
+                                <StatusBadge status={next.waiting ? 'turn_here' : ahead ? 'in_queue' : 'turn_now'} />
+                                {#if isStaff && nextPlace}
+                                    <button class="btn btn-sm btn-ghost-danger" type="button" disabled={busy} aria-label="Take {next.name} out of the queue"
+                                        on:click={() => nextPlace && removePlace(nextPlace)}>Remove</button>
+                                {/if}
                             </div>
                         {/if}
-                        {#each (status.queue || []).filter((q) => !next || q.user_id !== next.user_id) as q (q.id)}
+                        {#each (status.queue || []).filter((q) => !showNext || !next || q.user_id !== next.user_id) as q (q.id)}
                             <div class="list-group-item px-0 d-flex align-items-center gap-2">
                                 <span class="avatar avatar-sm">{initials(q.name)}</span>
                                 <div class="flex-fill min-w-0">
@@ -495,9 +678,13 @@
                                     <div class="small text-secondary tabular">In the queue since {clock(q.joined_at)}</div>
                                 </div>
                                 <StatusBadge status="in_queue" />
+                                {#if isStaff}
+                                    <button class="btn btn-sm btn-ghost-danger" type="button" disabled={busy} aria-label="Take {q.name} out of the queue"
+                                        on:click={() => removePlace(q)}>Remove</button>
+                                {/if}
                             </div>
                         {/each}
-                        {#each upcoming.slice(0, 3) as b (b.id)}
+                        {#each upcoming.filter((b) => b !== ahead).slice(0, 3) as b (b.id)}
                             <div class="list-group-item px-0 d-flex align-items-center gap-2">
                                 <span class="avatar avatar-sm">{initials(b.name)}</span>
                                 <div class="flex-fill min-w-0">
@@ -506,7 +693,7 @@
                                 </div>
                             </div>
                         {/each}
-                        {#if !showNext && !(status.queue || []).length && !upcoming.length}
+                        {#if !showNext && !ahead && !(status.queue || []).length && !upcoming.length}
                             <div class="list-group-item px-0 text-secondary">Nobody waiting, nothing booked soon.</div>
                         {/if}
                     </div>
