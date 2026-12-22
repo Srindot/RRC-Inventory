@@ -483,6 +483,14 @@ type Booking struct {
 	// The approved booking this request was declined in favour of, so its
 	// owner can be told if that booking is cancelled and the slot frees up.
 	DeclinedFor *uint `json:"-" gorm:"index"`
+	// Walk-in use and queue (robot_queue.go); empty on other robots.
+	QueueWaitingAt  *time.Time `json:"-"` // the owner arrived while the robot was in use
+	QueueCalledAt   *time.Time `json:"-"` // the robot became free for the owner, who was waiting
+	QueueRemindedAt *time.Time `json:"-"`
+	QueueNoticeAt   *time.Time `json:"-"`                         // told at the start time
+	ReleasedAt      *time.Time `json:"released_at,omitempty"`     // nobody started it in time
+	SessionID       *uint      `json:"-" gorm:"index"`            // the robot session that used it
+	BookedEndTime   *time.Time `json:"booked_end_time,omitempty"` // the end it was booked with, when it was released or stopped early
 }
 
 // parseReturnDate reads the expected return date. It is stored as a plain
@@ -571,7 +579,7 @@ func main() {
 	if err := db.AutoMigrate(&Item{}, &Loan{}, &Admin{}, &Booking{}, &PrinterCredential{}, &PrintJob{}, &PrintUpload{},
 		&User{}, &Group{}, &GroupPermission{}, &UserPermission{}, &Session{},
 		&Resource{}, &Notification{}, &Thread{}, &ThreadMember{}, &ThreadResource{}, &PermRollout{}, &PaperJob{},
-		&Location{}, &ItemEvent{}); err != nil {
+		&Location{}, &ItemEvent{}, &RobotSession{}, &RobotQueueEntry{}); err != nil {
 		log.Fatalf("database migration failed: %v", err)
 	}
 
@@ -622,6 +630,7 @@ func main() {
 	}
 	go runReminders(db)
 	go runLabPeopleLoop(db)
+	go runRobotQueueLoop(db) // robot_queue.go
 
 	// Connect to the lab's 3D printers, if any are configured
 	printers := loadPrinterManager(db)
@@ -657,6 +666,10 @@ func quietRequest(c *gin.Context) bool {
 	}
 	path := c.Request.URL.Path
 	if path == "/api/paper" || path == "/api/paper/jobs" {
+		return true
+	}
+	// The Mech Lab page asks for a robot's status every 30 s (robot_queue.go).
+	if strings.HasPrefix(path, "/api/resources/") && strings.HasSuffix(path, "/status") {
 		return true
 	}
 	return path == "/api/printers" || (strings.HasPrefix(path, "/api/printers/") && strings.HasSuffix(path, "/snapshot"))
@@ -943,6 +956,7 @@ func newRouter(db *gorm.DB, printers *PrinterManager, sessions *sessionStore, lo
 		// --- ADMIN ROUTES ---
 		registerAccountRoutes(api, db, sessions, loginLimits, requireLogin)
 		registerBookingRoutes(api, db, requireLogin)
+		registerRobotQueueRoutes(api, db, requireLogin) // walk-in use and queue (robot_queue.go)
 		registerInventoryRoutes(api, db, sessions, requireLogin)
 		registerThreadRoutes(api, db, requireLogin)
 		registerDashboardRoutes(api, db, requireLogin)

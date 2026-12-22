@@ -102,6 +102,7 @@ type Report struct {
 	Spending    PurchaseSpending `json:"spending"`
 	Consumables ConsumableReport `json:"consumables"`
 	Presence    PresenceReport   `json:"presence"`
+	Robots      []RobotUsage     `json:"robots"` // robot_report.go
 }
 
 // inRange limits q to rows whose column falls in [from, to); zero = open.
@@ -226,6 +227,11 @@ func buildReport(db *gorm.DB, from, to, now time.Time) (Report, error) {
 		r.Presence.Hours += p.Hours
 		r.Presence.AfterHours += p.AfterHours
 	}
+
+	// Mech Lab robots
+	robots, robotErr := robotReport(db, from, to, now)
+	step(robotErr)
+	r.Robots = robots
 	return r, err
 }
 
@@ -287,6 +293,13 @@ func reportCSV(r Report, section string) (rows [][]string, ok bool) {
 		rows = [][]string{{"Lab", "Sessions", "Person-hours", "After-hours sessions"}}
 		for _, x := range r.Presence.ByLab {
 			rows = append(rows, []string{x.Lab, itoa(x.Sessions), f1(x.Hours), itoa(x.AfterHours)})
+		}
+	case "robots":
+		rows = [][]string{{"Robot", "Period from", "Booked hours", "Walk-in hours"}}
+		for _, x := range r.Robots {
+			for _, p := range x.Periods {
+				rows = append(rows, []string{x.Name, p.Start, f1(p.BookedHours), f1(p.WalkInHours)})
+			}
 		}
 	default:
 		return nil, false

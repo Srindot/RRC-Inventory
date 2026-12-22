@@ -97,7 +97,10 @@
         (i) => i.name.toLowerCase().includes(itemSearch.trim().toLowerCase()) && ITEM_FILTERS[itemFilter](i)
     );
     $: personName = (id) => people.find((p) => p.id === id)?.name || (id ? `#${id}` : 'None');
-    const blankResource = { slug: '', name: '', lab: 'mech', requires_approval: false, requires_thread: true, max_hours: 4, max_future_bookings: 3, active: true };
+    const blankResource = {
+        slug: '', name: '', lab: 'mech', requires_approval: false, requires_thread: true, max_hours: 4, max_future_bookings: 3, active: true,
+        queue_enabled: false, queue_start_within_minutes: 15, queue_handover_minutes: 5, queue_overrun_minutes: 10, queue_check_minutes: 60, queue_answer_minutes: 15
+    };
 
     // Printer control, mirrored from the public page so admins never have to
     // leave the dashboard to stop a job or fix an access code.
@@ -586,7 +589,17 @@
         const response = await apiFetch(r.ID ? `/api/admin/resources/${r.ID}` : '/api/admin/resources', {
             method: r.ID ? 'PUT' : 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...r, max_hours: Number(r.max_hours), max_future_bookings: Number(r.max_future_bookings) })
+            body: JSON.stringify({
+                ...r,
+                max_hours: Number(r.max_hours),
+                max_future_bookings: Number(r.max_future_bookings),
+                queue_enabled: r.lab === 'mech' && !!r.queue_enabled,
+                queue_start_within_minutes: Number(r.queue_start_within_minutes),
+                queue_handover_minutes: Number(r.queue_handover_minutes),
+                queue_overrun_minutes: Number(r.queue_overrun_minutes),
+                queue_check_minutes: Number(r.queue_check_minutes),
+                queue_answer_minutes: Number(r.queue_answer_minutes)
+            })
         });
         if (!response) return;
         const result = await readJSON(response);
@@ -2417,6 +2430,7 @@
                                                 <div class="d-flex flex-wrap gap-1">
                                                     {#if r.requires_thread}<span class="badge bg-azure-lt">threads only</span>{/if}
                                                     {#if r.requires_approval}<span class="badge bg-yellow-lt">needs approval</span>{/if}
+                                                    {#if r.queue_enabled}<span class="badge bg-green-lt">walk-in and queue</span>{/if}
                                                     {#if r.max_hours}<span class="badge bg-secondary-lt">up to {r.max_hours} h</span>{/if}
                                                     {#if r.max_future_bookings}<span class="badge bg-secondary-lt">up to {r.max_future_bookings} upcoming</span>{/if}
                                                 </div>
@@ -3433,6 +3447,43 @@
                             <div class="form-hint">0 means no limit</div>
                         </div>
                     </div>
+                    {#if editingResource.lab === 'mech'}
+                        <div class="mt-3">
+                            <label class="form-check mb-0">
+                                <input class="form-check-input" type="checkbox" bind:checked={editingResource.queue_enabled} />
+                                <span class="form-check-label">Walk-in use and queue</span>
+                            </label>
+                            <div class="form-hint">
+                                People can start a session whenever the robot is free, join a queue when it's busy, and must start their
+                                booked time within {editingResource.queue_start_within_minutes} min or the booking is released.
+                            </div>
+                        </div>
+                        {#if editingResource.queue_enabled}
+                            <div class="row g-3 mt-0">
+                                <div class="col-12 col-sm-6">
+                                    <label class="form-label" for="res-q-start">Time to press Start session, minutes</label>
+                                    <input class="form-control" id="res-q-start" type="number" min="1" max="1440" required bind:value={editingResource.queue_start_within_minutes} />
+                                    <div class="form-hint">After the queue calls someone or their booking starts</div>
+                                </div>
+                                <div class="col-12 col-sm-6">
+                                    <label class="form-label" for="res-q-handover">Notice before a session stops for the next person, minutes</label>
+                                    <input class="form-control" id="res-q-handover" type="number" min="1" max="1440" required bind:value={editingResource.queue_handover_minutes} />
+                                </div>
+                                <div class="col-12 col-sm-6">
+                                    <label class="form-label" for="res-q-overrun">Time a booked session can run past its end, minutes</label>
+                                    <input class="form-control" id="res-q-overrun" type="number" min="1" max="1440" required bind:value={editingResource.queue_overrun_minutes} />
+                                </div>
+                                <div class="col-12 col-sm-6">
+                                    <label class="form-label" for="res-q-check">Ask walk-ins "Still using it?" every, minutes</label>
+                                    <input class="form-control" id="res-q-check" type="number" min="1" max="1440" required bind:value={editingResource.queue_check_minutes} />
+                                </div>
+                                <div class="col-12 col-sm-6">
+                                    <label class="form-label" for="res-q-answer">Time to answer "Still using it?", minutes</label>
+                                    <input class="form-control" id="res-q-answer" type="number" min="1" max="1440" required bind:value={editingResource.queue_answer_minutes} />
+                                </div>
+                            </div>
+                        {/if}
+                    {/if}
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-outline-secondary" on:click={() => (editingResource = null)}>Cancel</button>

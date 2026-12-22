@@ -4,6 +4,7 @@
     import PageHeader from '$lib/ui/PageHeader.svelte';
     import EmptyState from '$lib/ui/EmptyState.svelte';
     import StatusBadge from '$lib/ui/StatusBadge.svelte';
+    import RobotUsage from '$lib/RobotUsage.svelte';
     import { onMount } from 'svelte';
     import { api, can, loginUrl, refreshUser } from '$lib/auth.js';
     import { todayISO } from '$lib/labcare.js';
@@ -232,6 +233,11 @@
                     </div>
                 </div>
             </div>
+
+            <!-- Mech Lab robots with walk-in use and queue -->
+            {#each data.robots || [] as robot (robot.name)}
+                <div class="col-12"><RobotUsage {robot} ondownload={() => download('robots')} /></div>
+            {/each}
 
             <!-- 3D printing -->
             <div class="col-12 col-lg-6">
